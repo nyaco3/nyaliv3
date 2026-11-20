@@ -1,0 +1,567 @@
+/* 暗黑表面补丁：在 personalization.css 后加载。
+   只补组件颜色、边界和光影；经典主题、布局、尺寸、动效与交互均沿用原规则。
+   登录 / PWA / App Block 沙箱不在本文件范围；Token 与工具详情保留原专用 token。
+   选择器依据 style.css、extras.css、workbench.css 与动态 DOM 构造代码。 */
+:root[data-theme=dark] {
+  --ds-scrim: rgba(0, 0, 0, .56);
+  --ds-danger-surface: #503331;
+  --ds-danger-border: #a8756e;
+  --ds-violet: #d1b9f2;
+  --ds-violet-surface: #3e3549;
+}
+
+/* 1. 新对话：角色选择。标题、说明与 key 沿用 brown 层级，不碰卡片排布。 */
+:root[data-theme=dark] .pick-card {
+  background: var(--card-bg);
+  border-color: var(--cream-300);
+  box-shadow: var(--shadow-soft);
+}
+:root[data-theme=dark] .pick-card:hover,
+:root[data-theme=dark] .pick-card:focus-visible {
+  background: var(--mint-50);
+  border-color: var(--mint-300);
+  box-shadow: var(--shadow-medium);
+}
+:root[data-theme=dark] .pick-card:disabled {
+  background: var(--cream-200);
+  border-color: var(--cream-300);
+}
+:root[data-theme=dark] .pick-name { color: var(--brown-700); }
+:root[data-theme=dark] .pick-desc { color: var(--brown-500); }
+:root[data-theme=dark] .pick-key { color: var(--brown-400); }
+/* new_conv.png 本身是薄荷贴图，保留轮廓，明确使用深色墨水而非反转后的 --white。 */
+:root[data-theme=dark] .btn-new { color: var(--theme-on-accent); }
+
+/* 2. 工作目录 / 服务器文件：共用外壳、位置栏、最近列表与页脚。 */
+:root[data-theme=dark] .cwd-picker-overlay { background: var(--ds-scrim); }
+:root[data-theme=dark] .cwd-picker {
+  background: var(--card-bg);
+  border-color: var(--cream-300);
+  box-shadow: var(--shadow-strong);
+  color: var(--brown-700);
+}
+:root[data-theme=dark] .cwd-picker-close {
+  background: var(--theme-surface-raised);
+  border-color: var(--cream-300);
+  color: var(--brown-500);
+}
+:root[data-theme=dark] .cwd-picker-close:hover {
+  background: var(--mint-50);
+  border-color: var(--mint-300);
+  color: var(--brown-800);
+}
+:root[data-theme=dark] .cwd-picker-sidebar {
+  background:
+    radial-gradient(circle at 8% 8%, var(--mint-100), transparent 34%),
+    linear-gradient(155deg, var(--mint-50), var(--cream-200) 68%);
+  border-color: var(--cream-300);
+}
+:root[data-theme=dark] .cwd-picker-sidebar::after {
+  background: linear-gradient(var(--mint-200), transparent);
+}
+:root[data-theme=dark] .cwd-browser-places {
+  background: linear-gradient(165deg, var(--mint-50), var(--cream-200));
+  border-color: var(--cream-300);
+}
+:root[data-theme=dark] .cwd-picker-recents,
+:root[data-theme=dark] .cwd-browser-main { background: var(--card-bg); }
+:root[data-theme=dark] .cwd-picker-location,
+:root[data-theme=dark] .cwd-picker-open {
+  background: var(--card-bg);
+  color: var(--brown-700);
+}
+:root[data-theme=dark] .cwd-picker-location:hover:not(:disabled),
+:root[data-theme=dark] .cwd-picker-open:hover:not(:disabled),
+:root[data-theme=dark] .cwd-browser-place:hover:not(:disabled) {
+  background: var(--theme-surface-raised);
+  border-color: var(--mint-200);
+}
+:root[data-theme=dark] .cwd-picker-location.active {
+  background: var(--mint-50);
+  border-color: var(--mint-300);
+  box-shadow: var(--shadow-soft);
+}
+:root[data-theme=dark] .cwd-picker-location-icon,
+:root[data-theme=dark] .cwd-browser-place-glyph {
+  background: var(--mint-100);
+  color: var(--mint-500);
+  border-color: var(--mint-200);
+}
+:root[data-theme=dark] .cwd-picker-open .cwd-picker-location-icon {
+  background: var(--mint-400);
+  border-color: var(--mint-400);
+  color: var(--theme-on-accent);
+}
+/* 最近条目的图标是竖条而非徽标，不改变其识别形状。 */
+:root[data-theme=dark] .cwd-picker-item .cwd-picker-location-icon { background: var(--cream-300); }
+:root[data-theme=dark] .cwd-picker-item.active .cwd-picker-location-icon { background: var(--mint-400); }
+:root[data-theme=dark] .cwd-picker-selection {
+  background: var(--cream-200);
+  border-color: var(--mint-200);
+}
+:root[data-theme=dark] .cwd-picker-item,
+:root[data-theme=dark] .cwd-browser-folder {
+  background: var(--state-block-bg);
+  border-color: var(--cream-300);
+  color: var(--brown-700);
+}
+:root[data-theme=dark] .cwd-picker-item:hover,
+:root[data-theme=dark] .cwd-picker-item.active,
+:root[data-theme=dark] .cwd-browser-folder:hover,
+:root[data-theme=dark] .cwd-browser-folder.is-file.is-selected {
+  background: var(--mint-50);
+  border-color: var(--mint-300);
+}
+:root[data-theme=dark] .cwd-browser-place { color: var(--brown-700); }
+:root[data-theme=dark] .cwd-picker-path,
+:root[data-theme=dark] .cwd-picker-selection-path,
+:root[data-theme=dark] .cwd-browser-folder-path,
+:root[data-theme=dark] .cwd-picker-selection-label,
+:root[data-theme=dark] .cwd-picker-section-title,
+:root[data-theme=dark] .cwd-browser-roots-title { color: var(--brown-500); }
+:root[data-theme=dark] .cwd-picker-badge,
+:root[data-theme=dark] .cwd-picker-count,
+:root[data-theme=dark] .cwd-browser-meta,
+:root[data-theme=dark] .file-picker-note { color: var(--brown-400); }
+:root[data-theme=dark] .cwd-picker-label,
+:root[data-theme=dark] .cwd-browser-folder-name { color: var(--brown-700); }
+:root[data-theme=dark] .cwd-picker-selection-name,
+:root[data-theme=dark] .cwd-picker-title,
+:root[data-theme=dark] .cwd-picker-recents-title,
+:root[data-theme=dark] .cwd-browser-title,
+:root[data-theme=dark] .cwd-browser-places-title { color: var(--brown-800); }
+:root[data-theme=dark] .cwd-picker-sub,
+:root[data-theme=dark] .cwd-picker-empty,
+:root[data-theme=dark] .cwd-browser-empty { color: var(--brown-500); }
+:root[data-theme=dark] .cwd-picker-empty strong,
+:root[data-theme=dark] .cwd-browser-empty strong { color: var(--brown-700); }
+:root[data-theme=dark] .cwd-browser-address-input {
+  background: var(--cream-200);
+  border-color: var(--cream-300);
+  color: var(--brown-700);
+  caret-color: var(--mint-400);
+}
+:root[data-theme=dark] .cwd-browser-address-input::placeholder { color: var(--brown-400); }
+:root[data-theme=dark] .cwd-browser-up,
+:root[data-theme=dark] .cwd-browser-go,
+:root[data-theme=dark] .cwd-picker-btn {
+  background: var(--theme-surface-raised);
+  border-color: var(--cream-300);
+  color: var(--brown-600);
+}
+:root[data-theme=dark] .cwd-browser-up:hover:not(:disabled),
+:root[data-theme=dark] .cwd-browser-go:hover:not(:disabled),
+:root[data-theme=dark] .cwd-picker-btn:hover:not(:disabled) {
+  background: var(--mint-50);
+  border-color: var(--mint-300);
+  color: var(--mint-500);
+}
+:root[data-theme=dark] .cwd-picker-btn-primary {
+  background: var(--mint-400);
+  border-color: var(--mint-400);
+  color: var(--theme-on-accent);
+}
+:root[data-theme=dark] .cwd-picker-btn-primary:hover:not(:disabled) {
+  background: var(--mint-500);
+  border-color: var(--mint-500);
+  color: var(--theme-on-accent);
+}
+:root[data-theme=dark] .cwd-picker-foot {
+  background: var(--cream-200);
+  border-color: var(--cream-300);
+}
+:root[data-theme=dark] .cwd-browser-status {
+  background: var(--mint-50);
+  border-color: var(--mint-200);
+  color: var(--brown-500);
+}
+:root[data-theme=dark] .cwd-browser-status.is-error {
+  background: var(--ds-danger-surface);
+  border-color: var(--ds-danger-border);
+  color: var(--coral);
+}
+:root[data-theme=dark] .file-picker-note.is-error { color: var(--coral); }
+:root[data-theme=dark] .cwd-browser-file-glyph {
+  background: var(--card-bg);
+  border-color: var(--brown-400);
+}
+:root[data-theme=dark] .cwd-browser-file-check { border-color: var(--brown-400); }
+:root[data-theme=dark] .cwd-browser-folder.is-file.is-selected .cwd-browser-file-check {
+  background: var(--mint-300);
+  border-color: var(--mint-400);
+  color: var(--theme-on-accent);
+}
+/* 禁用透明度/鼠标语义沿用原规则；不让 hover 伪装成可操作。 */
+:root[data-theme=dark] .cwd-picker-location:disabled,
+:root[data-theme=dark] .cwd-picker-open:disabled,
+:root[data-theme=dark] .cwd-browser-place:disabled,
+:root[data-theme=dark] .cwd-browser-up:disabled,
+:root[data-theme=dark] .cwd-browser-go:disabled,
+:root[data-theme=dark] .cwd-picker-btn:disabled {
+  background: var(--cream-200);
+  border-color: var(--cream-300);
+  color: var(--brown-500);
+}
+:root[data-theme=dark] .cwd-picker button:focus-visible,
+:root[data-theme=dark] .cwd-picker input:focus-visible,
+:root[data-theme=dark] .cwd-browser-address-input:focus {
+  border-color: var(--mint-400);
+  outline-color: var(--mint-400);
+}
+
+/* 3. 输入云朵：普通 / 聚焦 / 展开。沿用现有暗黑云朵修复，不恢复浅色 PNG。 */
+:root[data-theme=dark] .composer::before,
+:root[data-theme=dark] .composer.is-expanded::before {
+  background: var(--card-bg);
+  border-color: var(--cream-300);
+}
+:root[data-theme=dark] .composer:focus-within::before,
+:root[data-theme=dark] .composer.is-expanded:focus-within::before {
+  background: var(--card-bg);
+  border-color: var(--mint-300);
+  box-shadow: var(--shadow-medium);
+  filter: none;
+}
+:root[data-theme=dark] .composer textarea {
+  color: var(--brown-700);
+  caret-color: var(--mint-400);
+}
+:root[data-theme=dark] .composer textarea::placeholder { color: var(--brown-400); }
+:root[data-theme=dark] .composer textarea:disabled { color: var(--brown-500); }
+:root[data-theme=dark] .composer-attach-pop,
+:root[data-theme=dark] .skill-slash-menu {
+  background: linear-gradient(180deg, var(--theme-surface-raised), var(--card-bg));
+  border-color: var(--mint-200);
+  box-shadow: var(--shadow-strong);
+}
+:root[data-theme=dark] .composer-attach-item:hover,
+:root[data-theme=dark] .composer-attach-item:focus-visible,
+:root[data-theme=dark] .skill-slash-option:hover {
+  background: var(--mint-50);
+}
+:root[data-theme=dark] .skill-slash-head { border-color: var(--cream-300); }
+:root[data-theme=dark] .skill-slash-option.is-active {
+  background: linear-gradient(100deg, var(--mint-100), var(--mint-50));
+}
+:root[data-theme=dark] .skill-slash-option.is-active::before {
+  background: var(--mint-100);
+  color: var(--mint-500);
+}
+:root[data-theme=dark] .skill-slash-option.is-command::before,
+:root[data-theme=dark] .skill-slash-option.is-command.is-active::before {
+  background: var(--yellow-50);
+  color: var(--yellow-200);
+}
+:root[data-theme=dark] .attach-chip,
+:root[data-theme=dark] .attach-chip.is-image,
+:root[data-theme=dark] .user-meta-file,
+:root[data-theme=dark] .user-meta-skill,
+:root[data-theme=dark] .composer-skill-chip {
+  border-color: var(--mint-200);
+  box-shadow: var(--shadow-soft);
+}
+:root[data-theme=dark] .attach-chip-remove,
+:root[data-theme=dark] .composer-skill-chip button {
+  background: var(--theme-surface-raised);
+  color: var(--brown-500);
+}
+:root[data-theme=dark] .attach-chip-remove:hover,
+:root[data-theme=dark] .composer-skill-chip button:hover {
+  background: var(--coral-soft);
+  color: var(--coral);
+}
+:root[data-theme=dark] .attach-error,
+:root[data-theme=dark] .composer-status.is-error {
+  background: var(--ds-danger-surface);
+  border-color: var(--ds-danger-border);
+  color: var(--coral);
+}
+:root[data-theme=dark] .composer-status { border-color: var(--mint-200); }
+:root[data-theme=dark] .btn-stop { border-color: var(--ds-danger-border); }
+
+/* 4. 模型选择 / 采样 / 强度浮层。保留档位色与轨道的语义。 */
+:root[data-theme=dark] .model-dialog-backdrop,
+:root[data-theme=dark] .source-dialog-backdrop,
+:root[data-theme=dark] .sheet-overlay { background: var(--ds-scrim); }
+:root[data-theme=dark] .effort-pop,
+:root[data-theme=dark] .model-dialog-panel,
+:root[data-theme=dark] .fold-popover {
+  background: var(--card-bg);
+  border-color: var(--cream-300);
+  box-shadow: var(--shadow-strong);
+}
+:root[data-theme=dark] .model-dialog-close,
+:root[data-theme=dark] .model-dialog-cancel,
+:root[data-theme=dark] .sampling-reset,
+:root[data-theme=dark] .fast-toggle {
+  background: var(--theme-surface-raised);
+  border-color: var(--cream-300);
+  color: var(--brown-600);
+}
+:root[data-theme=dark] .model-dialog-close:hover,
+:root[data-theme=dark] .model-dialog-cancel:hover,
+:root[data-theme=dark] .sampling-reset:hover:not(:disabled) {
+  background: var(--mint-50);
+  border-color: var(--mint-300);
+}
+:root[data-theme=dark] .effort-fast-mark,
+:root[data-theme=dark] .fast-toggle:hover:not(:disabled) { color: var(--yellow-200); }
+:root[data-theme=dark] .fast-toggle[aria-pressed="true"] {
+  background: var(--yellow-50);
+  border-color: var(--yellow-200);
+  color: var(--yellow-200);
+  box-shadow: var(--shadow-soft);
+}
+:root[data-theme=dark] .effort-track-fill {
+  background: linear-gradient(90deg, var(--mint-200), var(--mint-300));
+  box-shadow: none;
+}
+:root[data-theme=dark] .effort-pop[data-step="8"] .effort-track-fill {
+  background: linear-gradient(90deg, transparent, rgba(168, 222, 200, .18));
+}
+:root[data-theme=dark] .effort-thumb-vis { box-shadow: var(--shadow-medium); }
+:root[data-theme=dark] .effort-slider:focus-visible ~ .effort-thumb-vis {
+  box-shadow: 0 0 0 4px var(--mint-200);
+}
+:root[data-theme=dark] .model-table td { border-bottom-color: var(--cream-300); }
+:root[data-theme=dark] .model-dialog.is-readonly .model-row.is-current:hover {
+  background: var(--mint-100);
+}
+:root[data-theme=dark] .ctx-block:hover {
+  background: var(--mint-50);
+  box-shadow: 0 0 0 .5rem var(--mint-50);
+}
+:root[data-theme=dark] .ctx-block[aria-expanded="true"] { background: var(--mint-100); }
+:root[data-theme=dark] .fold-apply,
+:root[data-theme=dark] .jump-bottom.active,
+:root[data-theme=dark] .jump-bottom.active:hover,
+:root[data-theme=dark] .skip-link { color: var(--theme-on-accent); }
+
+/* 5. 设置：模型连接源、Skill、子代理、权限与标题/关键词编辑。
+   其余文字、输入框与选项已经引用主题变量，只清除白色高光与固定错误色。 */
+:root[data-theme=dark] .source-list-section {
+  background: linear-gradient(145deg, var(--cream-200), var(--card-bg));
+}
+:root[data-theme=dark] .source-form { background: var(--theme-surface-raised); }
+:root[data-theme=dark] .source-group,
+:root[data-theme=dark] .source-model-card,
+:root[data-theme=dark] .skill-item {
+  background: var(--card-bg);
+  border-color: var(--cream-300);
+  box-shadow: var(--shadow-soft);
+}
+:root[data-theme=dark] .source-append-summary {
+  background: linear-gradient(145deg, var(--mint-50), var(--card-bg));
+  border-color: var(--mint-200);
+}
+:root[data-theme=dark] .source-delete:hover:not(:disabled),
+:root[data-theme=dark] .source-model-delete:hover:not(:disabled),
+:root[data-theme=dark] .source-remove-model:hover:not(:disabled) {
+  background: var(--ds-danger-surface);
+  border-color: var(--ds-danger-border);
+  color: var(--coral);
+}
+:root[data-theme=dark] .source-field input.is-duplicate {
+  background: var(--ds-danger-surface);
+  border-color: var(--coral);
+}
+:root[data-theme=dark] .source-list-empty.is-error,
+:root[data-theme=dark] .source-form-status { color: var(--coral); }
+:root[data-theme=dark] .source-form-status.is-ok { color: var(--mint-500); }
+:root[data-theme=dark] .source-form-status.is-loading { color: var(--brown-400); }
+:root[data-theme=dark] .source-clear-key input { accent-color: var(--coral); }
+:root[data-theme=dark] .skill-file-field input::file-selector-button {
+  background: var(--theme-surface-raised);
+  border-color: var(--cream-300);
+  color: var(--brown-700);
+}
+:root[data-theme=dark] .skill-file-field input:hover:not(:disabled)::file-selector-button {
+  background: var(--mint-50);
+  border-color: var(--mint-300);
+}
+:root[data-theme=dark] .perm-option:has(input:checked) { background: var(--mint-50); }
+:root[data-theme=dark] .perm-option-danger:has(input:checked) {
+  background: var(--ds-danger-surface);
+  border-color: var(--coral);
+}
+:root[data-theme=dark] .perm-option input { accent-color: var(--mint-400); }
+:root[data-theme=dark] .perm-option-danger input { accent-color: var(--coral); }
+:root[data-theme=dark] .hl-swatch { box-shadow: 0 0 0 1px var(--cream-300); }
+:root[data-theme=dark] .hl-swatch[aria-checked="true"] {
+  box-shadow: 0 0 0 2px var(--brown-600);
+}
+
+/* 6. 用户原地编辑：确认风险保留红色，实色按钮使用 on-accent 墨水。 */
+:root[data-theme=dark] .user-edit-confirm {
+  background: var(--ds-danger-surface);
+  border-color: var(--ds-danger-border);
+}
+:root[data-theme=dark] .user-edit-btn.is-primary,
+:root[data-theme=dark] .user-edit-btn.is-primary:hover:not(:disabled) {
+  color: var(--theme-on-accent);
+}
+:root[data-theme=dark] .user-edit.is-confirming .user-edit-btn.is-primary {
+  color: var(--theme-canvas);
+}
+
+/* 7. 工作台：等待/后台任务与子代理。其余面板使用现有 cream/brown/mint token。 */
+:root[data-theme=dark] .wb-schedule-status.is-waiting,
+:root[data-theme=dark] .conv-item[data-run-status="waiting_input"] .conv-run-badge {
+  background: var(--yellow-50);
+  color: var(--yellow-200);
+}
+:root[data-theme=dark] .wb-schedule-status.is-failed {
+  background: var(--ds-danger-surface);
+  color: var(--coral);
+}
+:root[data-theme=dark] .wb-mini-btn.is-primary,
+:root[data-theme=dark] .wb-mini-btn.is-primary:hover:not(:disabled) {
+  color: var(--theme-on-accent);
+}
+:root[data-theme=dark] .wb-switch-knob { background: var(--brown-600); }
+:root[data-theme=dark] .wb-switch[aria-checked="true"] .wb-switch-knob {
+  background: var(--theme-on-accent);
+}
+:root[data-theme=dark] .wb-async-status {
+  background: var(--cream-200);
+  color: var(--brown-500);
+}
+:root[data-theme=dark] .wb-async.is-running .wb-async-status {
+  background: var(--mint-100);
+  color: var(--mint-500);
+}
+:root[data-theme=dark] .wb-async-exit.is-fail { color: var(--coral); }
+:root[data-theme=dark] .subagent-card {
+  background: var(--mint-50);
+  border-color: var(--mint-200);
+  border-left-color: var(--mint-500);
+}
+:root[data-theme=dark] .subagent-card.error { border-left-color: var(--coral); }
+:root[data-theme=dark] .subagent-model,
+:root[data-theme=dark] .subagent-effort,
+:root[data-theme=dark] .subagent-switch {
+  background: var(--card-bg);
+  border-color: var(--mint-200);
+}
+:root[data-theme=dark] .subagent-effort,
+:root[data-theme=dark] .subagent-type[data-type="fork"] {
+  background: var(--ds-violet-surface);
+  border-color: var(--ds-violet);
+  color: var(--ds-violet);
+}
+:root[data-theme=dark] .subagent-type[data-type="work"] {
+  background: var(--cream-200);
+  border-color: var(--brown-300);
+}
+:root[data-theme=dark] .subagent-menu-item:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--mint-300);
+}
+:root[data-theme=dark] .schedule-card {
+  border-color: var(--cream-300);
+  box-shadow: var(--shadow-soft);
+}
+:root[data-theme=dark] .schedule-card:hover,
+:root[data-theme=dark] .schedule-card:focus-within {
+  border-color: var(--mint-300);
+  box-shadow: var(--shadow-medium);
+}
+
+/* 8. 挂起提问 / 审批：警示不洗成中性色，自动决策与禁用留痕维持原语义。 */
+:root[data-theme=dark] .question-header {
+  color: var(--yellow-200);
+  border-bottom-color: var(--yellow-100);
+}
+:root[data-theme=dark] .question-option { background: var(--card-bg); }
+:root[data-theme=dark] .question-option:hover,
+:root[data-theme=dark] .question-option:focus-within {
+  background: var(--mint-50);
+  border-color: var(--yellow-200);
+  box-shadow: 0 0 0 2px var(--yellow-100);
+}
+:root[data-theme=dark] .question-input:focus {
+  border-color: var(--yellow-200);
+  box-shadow: 0 0 0 3px var(--yellow-100);
+}
+:root[data-theme=dark] .question-input[aria-invalid="true"] {
+  border-color: var(--coral);
+  box-shadow: 0 0 0 3px var(--coral-soft);
+}
+:root[data-theme=dark] .question-btn {
+  background: var(--yellow-100);
+  border-color: var(--yellow-200);
+  color: var(--yellow-200);
+}
+:root[data-theme=dark] .question-btn:hover {
+  background: var(--yellow-200);
+  color: var(--theme-canvas);
+}
+:root[data-theme=dark] .question-btn:disabled {
+  background: var(--yellow-100);
+  color: var(--yellow-200);
+}
+:root[data-theme=dark] .confirm-card .question-header { color: var(--coral); border-bottom-color: var(--ds-danger-border); }
+:root[data-theme=dark] .confirm-card.confirm-auto-allow .question-header { color: var(--mint-500); }
+:root[data-theme=dark] .confirm-card.confirm-danger,
+:root[data-theme=dark] .confirm-card.confirm-auto-danger { background: var(--ds-danger-surface); }
+:root[data-theme=dark] .confirm-danger-banner { color: var(--theme-canvas); }
+:root[data-theme=dark] .confirm-method-badge { color: var(--theme-on-accent); }
+:root[data-theme=dark] .confirm-btn.allow:hover,
+:root[data-theme=dark] .confirm-btn.allow.is-chosen:disabled {
+  background: var(--mint-100);
+  border-color: var(--mint-400);
+  color: var(--mint-500);
+}
+:root[data-theme=dark] .confirm-btn.deny:hover,
+:root[data-theme=dark] .confirm-btn.deny.is-chosen:disabled {
+  background: var(--ds-danger-surface);
+  border-color: var(--coral);
+  color: var(--coral);
+}
+
+/* 9. 聊天工具胶囊 / 代码 / 辅助操作。Token/tool-detail 专用样式不在此覆写。 */
+:root[data-theme=dark] .tool-chip {
+  background: var(--mint-50);
+  border-color: var(--mint-200);
+}
+:root[data-theme=dark] .tool-chip:hover {
+  background: var(--mint-100);
+  border-color: var(--mint-300);
+  box-shadow: var(--shadow-soft);
+}
+:root[data-theme=dark] .tool-chip[aria-expanded="true"] {
+  background: var(--mint-100);
+  border-color: var(--mint-300);
+  box-shadow: var(--shadow-medium);
+}
+:root[data-theme=dark] .tool-result.fail,
+:root[data-theme=dark] .err-title,
+:root[data-theme=dark] .err-detail { color: var(--coral); }
+:root[data-theme=dark] .content code {
+  background: var(--mint-50);
+  border-color: var(--mint-200);
+  color: var(--mint-500);
+}
+:root[data-theme=dark] .content pre {
+  background: var(--cream-200);
+  border-color: var(--cream-300);
+  color: var(--brown-700);
+  box-shadow: var(--shadow-soft);
+}
+:root[data-theme=dark] .content pre code {
+  background: transparent;
+  border-color: transparent;
+  color: inherit;
+}
+:root[data-theme=dark] .response-action::after {
+  background: var(--theme-surface-raised);
+  color: var(--brown-700);
+  box-shadow: var(--shadow-medium);
+}
+:root[data-theme=dark] .sheet-panel {
+  border-color: var(--cream-300);
+  box-shadow: var(--shadow-strong);
+}
+:root[data-theme=dark] .group-act-danger:hover {
+  background: var(--coral-soft);
+  color: var(--coral);
+}

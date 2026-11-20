@@ -1,0 +1,4 @@
+# Optional browser tools for local/remote web acceptance; install separately.
+# After installing this file: python -m playwright install chromium
+# Requires Locator.aria_snapshot; integration verified with Playwright 1.64.
+playwright>=1.51,<2

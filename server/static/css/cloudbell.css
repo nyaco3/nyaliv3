@@ -1,0 +1,237 @@
+/* 云铃 · neo。浅色颜料只作底板；细字、图标和焦点使用独立墨色。
+   此处只绘制宿主，不接管阅读尺寸、动效偏好、用户关键词色或沙箱内容。 */
+:root[data-theme="neo"] {
+  color-scheme: light;
+  --neo-cloud: #fcf9ff;
+  --neo-lilac: #f1e5f9;
+  --neo-vine: #d3c6f2;
+  --neo-rose: #eaa79f;
+  --neo-bell: #ffe5ba;
+  --neo-ink: #4a4050;
+  --neo-selected: #fae0dc;
+  --neo-accent-ink: #804451;
+  --neo-violet-ink: #65517d;
+  --neo-bell-ink: #73501d;
+  --neo-success: #275e4b;
+  --neo-success-bg: #e2f1e9;
+  --neo-danger: #962f43;
+  --neo-danger-bg: #ffeaec;
+  --neo-danger-line: #cd8290;
+  --neo-scrim: rgba(54, 40, 65, .31);
+  --neo-rail: linear-gradient(160deg, #f7f0fc, var(--neo-lilac));
+  --neo-hit: var(--neo-vine);
+  --neo-miss: var(--neo-bell);
+  --neo-out: var(--neo-rose);
+
+  /* 宿主原有 cream/brown 为底板/墨阶，mint 为交互而非成功语义。 */
+  --theme-canvas: var(--neo-cloud);
+  --theme-header: rgba(252, 249, 255, .94);
+  --theme-surface-raised: #fffcff;
+  --theme-on-accent: var(--neo-ink);
+  --cream-50: var(--neo-cloud); --cream-100: #f8f3fb;
+  --cream-200: #f2eaf6; --cream-300: #dcd0e3;
+  --card-bg: var(--theme-surface-raised); --state-block-bg: #f8f3fb;
+  --brown-300: #b8a6c3; --brown-400: #716376; --brown-500: #675a6d;
+  --brown-600: #5b4e62; --brown-700: var(--neo-ink); --brown-800: #382e40;
+  --mint-50: #fff2ef; --mint-100: var(--neo-selected); --mint-200: var(--neo-rose);
+  --mint-300: #a15a66; --mint-400: #8e4c59; --mint-500: var(--neo-accent-ink);
+  --pink-50: #fff0f3; --pink-100: #f9dee5; --pink-200: #eab9c6; --pink-300: #9b5069;
+  --yellow-50: #fff7e9; --yellow-100: var(--neo-bell); --yellow-200: #cc9c5a;
+  --coral: var(--neo-danger); --coral-soft: var(--neo-danger-bg);
+  --shadow-soft: 0 3px 14px rgba(73, 48, 89, .07);
+  --shadow-medium: 0 4px 16px rgba(73, 48, 89, .12);
+  --shadow-strong: 0 12px 38px rgba(65, 42, 81, .19);
+  --effort-gray: #aa9bae; --effort-mint: #d3c6da; --effort-green: #cdbad9;
+  --effort-teal: #c0a8ca; --effort-blue: #af91ba; --effort-indigo: #997aa8;
+  --effort-purple: #846592;
+}
+/* 登录门禁是 body 的独立遮罩。保留 auth.css 实际消费的经典 token。 */
+:root[data-theme="neo"] #auth-root {
+  --cream-50: #fffcf7; --cream-100: #fff9f0; --cream-300: #f0e6d6;
+  --brown-300: #d4c4b0; --brown-600: #7a6b5a; --brown-700: #5d4e37; --brown-800: #3d3225;
+  --mint-50: #f0faf7; --mint-100: #e8f5f0; --mint-200: #b8e4d8;
+  --mint-300: #7ec8b8; --mint-400: #5ba898; --mint-500: #3d8a7a;
+}
+:root[data-theme="neo"] body { background: var(--theme-canvas); }
+:root[data-theme="neo"] body::after { background-image: none; }
+:root[data-theme="neo"] .topbar { background: var(--theme-header); }
+:root[data-theme="neo"] :is(.rail, .agent-card, .cwd-picker-sidebar, .cwd-browser-places, .source-list-section) {
+  background: var(--neo-rail);
+}
+:root[data-theme="neo"] :is(.rail-tools, .rail-handle) { background: var(--neo-lilac); }
+:root[data-theme="neo"] .rail-handle:is(:hover, :focus-visible, [aria-expanded="false"]) {
+  background: var(--neo-selected); color: var(--neo-accent-ink); opacity: 1;
+}
+:root[data-theme="neo"] :is(.agent-rail-top > .agent-card:first-child, .agent-progress-card, .agent-model-card)::after,
+:root[data-theme="neo"] .conv-item.active::before,
+:root[data-theme="neo"] .conv-item.active::after { content: none; }
+:root[data-theme="neo"] .btn-new { color: var(--theme-on-accent); }
+/* 铃铛：沿用原按钮大小与文字基线，顶部一颗金珠，底部淡珊瑚釉。 */
+:root[data-theme="neo"] .btn-new::before {
+  background: radial-gradient(circle at 50% 19%, var(--neo-bell) 0 3px, #a16c48 3.5px 4px, transparent 4.5px),
+    linear-gradient(165deg, #f8d4cf, var(--neo-rose));
+  border-radius: 50% 50% 21px 21px / 55% 55% 19px 19px;
+  box-shadow: inset 0 -2px #bc8285, var(--shadow-soft); filter: none;
+}
+:root[data-theme="neo"] .btn-new:is(:hover, :active):not(:disabled)::before {
+  filter: none; box-shadow: inset 0 -2px var(--mint-300), var(--shadow-medium);
+}
+:root[data-theme="neo"] .conv-item { background: var(--card-bg); }
+:root[data-theme="neo"] .conv-item.active,
+:root[data-theme="neo"] .conv-item.selectable.selected .conv-main { background: var(--neo-selected); }
+:root[data-theme="neo"] .conv-item.active .conv-main {
+  border-color: var(--neo-rose); box-shadow: inset 3px 0 var(--mint-300);
+}
+:root[data-theme="neo"] .conv-main::after {
+  background: radial-gradient(circle, var(--neo-vine) 0 23%, transparent 26%); opacity: 1;
+}
+:root[data-theme="neo"] .conv-item.active .conv-main::after {
+  background: radial-gradient(circle, var(--neo-bell) 0 24%, #9c7056 27% 32%, transparent 35%);
+}
+:root[data-theme="neo"] .conv-item.is-running .conv-main::before {
+  background-image: linear-gradient(90deg, transparent, rgba(147, 111, 168, .13), transparent);
+}
+:root[data-theme="neo"] .conv-item[data-run-status="waiting_input"] .conv-main::before {
+  background-image: linear-gradient(90deg, transparent, rgba(212, 162, 89, .19), transparent);
+}
+@media (prefers-reduced-motion: reduce) {
+  :root[data-theme="neo"] .conv-item.is-running .conv-main::before,
+  :root[data-theme="neo"] .conv-item[data-run-status="waiting_input"] .conv-main::before {
+    background-image: none;
+  }
+}
+:root[data-theme="neo"] .conv-search input::placeholder { opacity: 1; }
+:root[data-theme="neo"] .conv-search input:focus { box-shadow: 0 0 0 3px var(--neo-lilac); }
+
+/* 云白书页与输入台分层，普通 / 聚焦 / 展开不切换贴图。 */
+:root[data-theme="neo"] .composer::before,
+:root[data-theme="neo"] .composer.is-expanded::before {
+  background: var(--card-bg); border: 1px solid var(--neo-vine); border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-soft); filter: none;
+}
+:root[data-theme="neo"] .composer:focus-within::before {
+  border-color: var(--mint-400); box-shadow: 0 0 0 2px var(--neo-selected), var(--shadow-medium); filter: none;
+}
+:root[data-theme="neo"] .composer textarea { caret-color: var(--mint-400); }
+:root[data-theme="neo"] .composer-star { background: none; filter: none; }
+/* 发送原本只有 PNG；纸飞机由伪元素绘制，按钮继续使用原 aria-label。 */
+:root[data-theme="neo"] .btn-send::before {
+  background: var(--neo-rose); border-radius: var(--radius-full); filter: none;
+  box-shadow: inset 0 -1px var(--mint-300);
+}
+:root[data-theme="neo"] .btn-send::after {
+  content: ""; position: absolute; inset: 26% 34%; background: var(--neo-ink);
+  clip-path: polygon(0 39%, 100% 0, 68% 100%, 46% 69%, 79% 22%, 36% 59%);
+}
+:root[data-theme="neo"] .btn-send:hover:not(:disabled)::before { background: #e59a93; }
+:root[data-theme="neo"] .msg-bubble { background: #f6e8ee; }
+:root[data-theme="neo"] .reasoning-summary { --reasoning-text: var(--brown-500); --reasoning-strong: var(--neo-ink); }
+:root[data-theme="neo"] .reasoning-summary-list { border-color: var(--neo-vine); }
+:root[data-theme="neo"] .reasoning-summary-head:hover { opacity: 1; filter: none; color: var(--neo-violet-ink); }
+:root[data-theme="neo"] .response-action { color: var(--brown-500); }
+:root[data-theme="neo"] .response-action:is(:hover, :focus-visible, :active) { background: var(--neo-lilac); }
+:root[data-theme="neo"] .content :not(pre) > code { background: var(--cream-200); border-color: var(--cream-300); color: var(--neo-violet-ink); }
+:root[data-theme="neo"] .content pre { background: var(--state-block-bg); color: var(--neo-ink); box-shadow: none; }
+:root[data-theme="neo"] .tool-chip { background: var(--cream-200); border-color: var(--neo-vine); color: var(--neo-violet-ink); }
+:root[data-theme="neo"] .tool-chip:is(:hover, :focus-visible, [aria-expanded="true"]) {
+  background: var(--neo-lilac); border-color: var(--neo-violet-ink); box-shadow: var(--shadow-soft);
+}
+/* 简洁状态行原有流光以可读墨色为两端；保留 reduced-motion / forced-colors 的回退。 */
+:root[data-theme="neo"] .chat-detail-text { --brown-500: var(--neo-violet-ink); --mint-500: var(--neo-accent-ink); }
+:root[data-theme="neo"] .chat-detail-spark { color: var(--neo-accent-ink); }
+
+/* 门廊、抽屉与浮层：同一浅藤紫边线，不叠加旧奶油高光。 */
+:root[data-theme="neo"] :is(.model-dialog-backdrop, .source-dialog-backdrop, .token-dialog-backdrop, .tool-detail-backdrop, .sheet-overlay, .cwd-picker-overlay) { background: var(--neo-scrim); }
+:root[data-theme="neo"] :is(.source-dialog-panel, .model-dialog-panel, .token-dialog-panel, .tool-detail-panel, .sheet-panel, .cwd-picker,
+  .effort-pop, .conv-group-pop, .fold-popover, .composer-attach-pop, .skill-slash-menu) {
+  background: var(--card-bg); border-color: var(--neo-vine); box-shadow: var(--shadow-strong);
+}
+:root[data-theme="neo"] :is(.cwd-picker-foot, .source-form, .source-append-summary) { background: var(--state-block-bg); }
+:root[data-theme="neo"] :is(.source-group, .source-model-card, .skill-item, .cwd-picker-selection, .cwd-picker-location,
+  .cwd-picker-open, .cwd-picker-close, .question-option) { background: var(--card-bg); border-color: var(--cream-300); }
+:root[data-theme="neo"] .cwd-browser-place:hover:not(:disabled) { background: var(--card-bg); }
+:root[data-theme="neo"] .perm-option-danger:has(input:checked) { background: var(--neo-danger-bg); border-color: var(--neo-danger); }
+:root[data-theme="neo"] :is(.pick-card, .cwd-picker-location, .cwd-picker-open):is(:hover, :focus-visible):not(:disabled),
+:root[data-theme="neo"] :is(.composer-attach-item, .skill-slash-option):is(:hover, :focus-visible) {
+  background: var(--mint-50); border-color: var(--mint-300);
+}
+:root[data-theme="neo"] :is(.cwd-picker-location.active, .cwd-picker-item.active, .cwd-browser-folder.is-file.is-selected,
+  .skill-slash-option.is-active, .conv-group-option.is-current, .wb-tab[aria-selected="true"], .sheet-item.is-current) {
+  background: var(--neo-selected); border-color: var(--mint-300); color: var(--neo-accent-ink);
+}
+:root[data-theme="neo"] .model-table tbody tr.model-row.is-current { background: var(--neo-selected); }
+:root[data-theme="neo"] .model-table tbody tr:focus-visible { outline: 2px solid var(--mint-400); outline-offset: -2px; }
+:root[data-theme="neo"] .cwd-picker-sidebar::after { background: linear-gradient(var(--neo-vine), transparent); }
+:root[data-theme="neo"] :is(.attach-chip, .attach-chip.is-image, .user-meta-file, .user-meta-skill, .composer-skill-chip) { border-color: var(--neo-vine); box-shadow: var(--shadow-soft); }
+:root[data-theme="neo"] .subagent-card { background: var(--state-block-bg); border-color: var(--neo-vine); border-left-color: var(--neo-violet-ink); }
+:root[data-theme="neo"] .subagent-card.error { border-left-color: var(--neo-danger); }
+:root[data-theme="neo"] :is(.subagent-type[data-type="fork"], .subagent-effort) { background: var(--neo-lilac); border-color: var(--neo-vine); color: var(--neo-violet-ink); }
+
+/* 顶栏强度轨道沿用主题色。 */
+:root[data-theme="neo"] .effort-slider:not(.sampling-slider) { --effort-track: linear-gradient(90deg, var(--cream-300), var(--effort-purple)); }
+:root[data-theme="neo"] .effort-slider:focus-visible ~ .effort-thumb-vis { box-shadow: 0 0 0 3px var(--neo-violet-ink); }
+
+/* 账本图例与右栏 hit / miss / out 同源；色块铺在整行下，数字须用深色。 */
+:root[data-theme="neo"] .ctx-block:is(:hover, [aria-expanded="true"]) { background: var(--state-block-bg); box-shadow: 0 0 0 .5rem var(--state-block-bg); }
+:root[data-theme="neo"] .ctx-seg.is-hit { background: var(--neo-hit); }
+:root[data-theme="neo"] .ctx-seg.is-miss { background: var(--neo-miss); }
+:root[data-theme="neo"] .ctx-seg.is-out { background: var(--neo-out); }
+:root[data-theme="neo"] .token-dialog {
+  --ledger-hit: var(--neo-hit); --ledger-miss: var(--neo-miss); --ledger-out: var(--neo-out);
+  --ledger-free: var(--state-block-bg); --ledger-head-bg: var(--card-bg); --ledger-row-bg: var(--ledger-free);
+  --ledger-secondary: var(--neo-ink); --ledger-row-border: var(--cream-300); --ledger-divider: var(--cream-300);
+  --ledger-legend-divider: var(--cream-300); --ledger-bar-highlight: rgba(74, 64, 80, .15);
+}
+:root[data-theme="neo"] .token-ledger-legend i { border-color: var(--brown-300); }
+:root[data-theme="neo"] .token-ledger-row:hover { border-color: var(--mint-300); }
+:root[data-theme="neo"] .tool-detail-dialog {
+  --tool-section-bg: var(--state-block-bg); --tool-json-bg: var(--cream-200); --tool-section-border: var(--cream-300);
+  --tool-head-border: var(--cream-300); --tool-section-divider: var(--cream-300); --tool-param-divider: var(--cream-300);
+}
+:root[data-theme="neo"] .tool-detail-summary-section .tool-detail-section-mark { background: var(--neo-violet-ink); box-shadow: none; }
+
+/* 语义层：禁止把品牌珊瑚当作执行成功、批准或失败色。 */
+:root[data-theme="neo"] .wb-todo-segment:is([data-status="completed"], [data-status="in_progress"]) { background: var(--neo-success); }
+:root[data-theme="neo"] .wb-todo-list :is(.todo-in_progress, .todo-cancelled) .todo-mark { color: var(--neo-cloud); }
+:root[data-theme="neo"] :is(.tool-result-mark, .subagent-result-mark, .source-form-status.is-ok, .question-answer) { color: var(--neo-success); }
+:root[data-theme="neo"] .todo-completed .todo-mark { color: var(--neo-success); background: var(--neo-success-bg); border-color: #86ad9b; }
+:root[data-theme="neo"] .image-generation-status.done .image-generation-dot { background: var(--neo-success); border-color: var(--neo-success); }
+:root[data-theme="neo"] :is(.tool-detail-status[data-state="success"], .question-card.answered:not(.confirm-card),
+  .confirm-btn.allow, .confirm-btn.allow:hover, .confirm-btn.allow.is-chosen:disabled) {
+  color: var(--neo-success); background: var(--neo-success-bg); border-color: #86ad9b;
+}
+:root[data-theme="neo"] :is(.err-title, .err-detail, .tool-result.fail, .tool-result.fail .tool-result-mark) { color: var(--neo-danger); }
+:root[data-theme="neo"] :is(.tool-detail-status[data-state="fail"], .confirm-btn.deny, .confirm-btn.deny:hover, .confirm-btn.deny.is-chosen:disabled,
+  .attach-error, .composer-status.is-error, .cwd-browser-status.is-error, .user-edit-confirm, .wb-schedule-status.is-failed) {
+  background: var(--neo-danger-bg); color: var(--neo-danger); border-color: var(--neo-danger-line);
+}
+:root[data-theme="neo"] :is(.wb-schedule-status.is-waiting, .conv-item[data-run-status="waiting_input"] .conv-run-badge,
+  .fast-toggle[aria-pressed="true"], .fast-toggle:hover:not(:disabled), .effort-fast-mark),
+:root[data-theme="neo"] .skill-slash-option.is-command::before,
+:root[data-theme="neo"] .question-btn,
+:root[data-theme="neo"] .tool-detail-status:not([data-state="success"]):not([data-state="fail"]) { color: var(--neo-bell-ink); }
+:root[data-theme="neo"] .question-card {
+  --question-ink: var(--neo-bell-ink); --question-bg: var(--yellow-50); --question-line: var(--yellow-200);
+}
+:root[data-theme="neo"] .confirm-card.confirm-auto-allow,
+:root[data-theme="neo"] .question-card.answered:not(.confirm-card) {
+  --question-ink: var(--neo-success); --question-bg: var(--neo-success-bg); --question-line: #86ad9b;
+}
+/* allow_all 同时挂 auto-allow 与 auto-danger；风险优先于批准，不能落成绿色。 */
+:root[data-theme="neo"] .confirm-card:is(.confirm-auto-deny, .confirm-danger, .confirm-auto-danger) {
+  --question-ink: var(--neo-danger); --question-bg: var(--neo-danger-bg); --question-line: var(--neo-danger-line);
+}
+:root[data-theme="neo"] .confirm-card:not(.confirm-auto).answered {
+  --question-ink: var(--neo-ink); --question-bg: var(--state-block-bg); --question-line: var(--cream-300);
+}
+:root[data-theme="neo"] .confirm-card,
+:root[data-theme="neo"] .confirm-card .confirm-auto-banner { background: var(--question-bg); border-color: var(--question-line); }
+:root[data-theme="neo"] .question-card .question-header,
+:root[data-theme="neo"] .confirm-card :is(.confirm-auto-badge, .question-answer) { color: var(--question-ink); border-color: var(--question-line); }
+:root[data-theme="neo"] :is(.question-btn:hover:not(:disabled), .fast-toggle[aria-pressed="true"]) { background: var(--neo-bell); }
+:root[data-theme="neo"] .question-option:has(input:checked) { background: var(--neo-selected); border-color: var(--mint-300); }
+:root[data-theme="neo"] .response-action:focus-visible { outline-color: var(--mint-400); }
+/* 使用强制配色时，纯 CSS 纸飞机保留系统文字色。 */
+@media (forced-colors: active) {
+  :root[data-theme="neo"] .btn-send::after { background: ButtonText; forced-color-adjust: none; }
+}

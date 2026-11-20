@@ -1,0 +1,160 @@
+/* 聊天详略是可逆 DOM 投影；严格限定 thread，工作台不受影响。 */
+:is([data-chat-detail="standard"], [data-chat-detail="concise"]) #thread .round-divider,
+:is([data-chat-detail="standard"], [data-chat-detail="concise"]) #thread .round-timing,
+:is([data-chat-detail="standard"], [data-chat-detail="concise"]) #thread .reasoning-summary {
+  display: none !important;
+}
+
+[data-chat-detail="concise"] #thread .tool-chip,
+[data-chat-detail="concise"] #thread .image-generation-status,
+[data-chat-detail="concise"] #thread .state-block[data-ns="todo"],
+[data-chat-detail="concise"] #thread .subagent-head,
+[data-chat-detail="concise"] #thread .subagent-resume,
+[data-chat-detail="concise"] #thread .subagent-task,
+[data-chat-detail="concise"] #thread .subagent-switch,
+[data-chat-detail="concise"] #thread .subagent-control-status:not(.is-error),
+[data-chat-detail="concise"] #thread .subagent-card:not(.error) > .subagent-result,
+[data-chat-detail="concise"] #thread .subagent-body > .content {
+  display: none !important;
+}
+
+[data-chat-detail="concise"] #thread .question-card.answered {
+  opacity: 0;
+  display: none;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  [data-chat-detail="concise"] #thread .question-card.answered {
+    transition: opacity 180ms ease, display 180ms allow-discrete;
+  }
+}
+
+/* 绝不能隐藏子代理祖先：审批/提问、失败、独立图片及 App Block 必须穿透收起态。
+   不移动 iframe，不改 collapsed 类，切回详细档仍保留原折叠及输入状态。 */
+[data-chat-detail="concise"] #thread .subagent-card,
+[data-chat-detail="concise"] #thread .subagent-card .subagent-body,
+[data-chat-detail="concise"] #thread .subagent-card.collapsed .subagent-body {
+  display: contents !important;
+}
+
+.chat-detail-status,
+.chat-detail-subagent-error {
+  display: none;
+}
+[data-chat-detail="concise"] #thread .chat-detail-subagent-error {
+  display: block;
+}
+:is([data-chat-detail="standard"], [data-chat-detail="concise"]) #thread .chat-detail-status {
+  display: flex;
+  align-items: baseline;
+  align-self: stretch;
+  gap: .5rem;
+  min-width: 0;
+  min-height: 1.5rem;
+  max-height: 2rem;
+  margin-block: .3rem;
+  overflow: hidden;
+  color: var(--brown-500, #7c756e);
+  font-size: .84rem;
+  line-height: 1.6;
+  opacity: 1;
+  transition: opacity 180ms ease, max-height 180ms ease, margin 180ms ease;
+}
+.chat-detail-spark {
+  flex: 0 0 auto;
+  color: var(--mint-500, #5a9c94);
+  animation: chat-detail-breathe 2.8s ease-in-out infinite;
+}
+.chat-detail-viewport {
+  min-width: 0;
+  flex: 1 1 0;
+  overflow: hidden;
+  white-space: nowrap;
+  scrollbar-width: none;
+}
+.chat-detail-text {
+  display: inline-block;
+  min-width: min-content;
+  white-space: nowrap;
+  background: linear-gradient(105deg, var(--brown-500, #7c756e) 20%, var(--mint-500, #5a9c94) 42%, var(--brown-500, #7c756e) 64%);
+  background-size: 240% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: chat-detail-shimmer 3.2s linear infinite;
+}
+.chat-detail-text :is(code, strong, em, del, s, b, i) {
+  color: inherit;
+  font-size: inherit;
+  background: transparent;
+}
+[data-chat-detail="concise"] #thread .chat-detail-status.has-subagents {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  row-gap: .15rem;
+  max-height: none;
+}
+.chat-detail-subagent-toggle {
+  inline-size: 2.75rem;
+  block-size: 2.75rem;
+  padding: 0;
+  border: 0;
+  border-radius: .5rem;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 1.2rem;
+  cursor: pointer;
+}
+.chat-detail-subagent-toggle:hover {
+  background: var(--mint-100, #e2f3f0);
+  color: var(--brown-700, #5d4e37);
+}
+.chat-detail-subagent-toggle:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+.chat-detail-subagent-list {
+  grid-column: 2 / -1;
+  min-width: 0;
+  margin: 0;
+  padding-inline-start: 1.15rem;
+  border-inline-start: 1px solid var(--mint-300, #b6d8d3);
+}
+.chat-detail-subagent-row { overflow-wrap: anywhere; }
+:is([data-chat-detail="standard"], [data-chat-detail="concise"]) #thread .chat-detail-status.is-fading {
+  opacity: 0;
+  min-height: 0;
+  max-height: 0;
+  margin-block: 0;
+  pointer-events: none;
+  transition: opacity 180ms ease, max-height 180ms ease 180ms, margin 180ms ease 180ms;
+}
+@keyframes chat-detail-shimmer {
+  from { background-position: 140% 0; }
+  to { background-position: -100% 0; }
+}
+@keyframes chat-detail-breathe {
+  50% { opacity: .45; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #thread .chat-detail-status,
+  #thread .chat-detail-status.is-fading {
+    transition: none !important;
+  }
+  #thread .chat-detail-spark,
+  #thread .chat-detail-text {
+    animation: none;
+  }
+  #thread .chat-detail-text {
+    background: none;
+    -webkit-text-fill-color: currentColor;
+  }
+}
+@media (forced-colors: active) {
+  #thread .chat-detail-text {
+    background: none;
+    -webkit-text-fill-color: currentColor;
+  }
+}

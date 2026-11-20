@@ -1,0 +1,1111 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-chat-detail="standard">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>Nyaliv3 · Agent 控制台</title>
+  <meta name="description" content="Nyaliv3 Agent 工作台：选择场景开启新对话，历史会话随时回来继续。">
+  <meta name="theme-color" content="#FFF9F0">
+  <!-- iOS「添加到主屏幕」WebApp：独立全屏运行（仅主屏幕图标打开时生效）
+       status-bar-style=black-translucent：状态栏透明、页面延伸到刘海区，需配合 CSS 安全区适配 -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Nyaliv3">
+  <link rel="apple-touch-icon" href="{{ url_for('web.static', filename='img/apple-touch-icon.png') }}">
+  <link rel="manifest" href="{{ url_for('web.static', filename='manifest.json') }}">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%237EC8B8'/%3E%3Cg fill='%23FFF9F0'%3E%3Ccircle cx='6.2' cy='10.3' r='2.5'/%3E%3Ccircle cx='9.9' cy='10.6' r='1.8'/%3E%3Ccircle cx='8' cy='8.7' r='2.3'/%3E%3C/g%3E%3C/svg%3E">
+  <!-- 字体沿用本地资源与系统回退，登录页面不请求外部字体。 -->
+  <link rel="stylesheet" href="{{ url_for('web.static', filename='css/auth.css') }}?v=1">
+  <link rel="stylesheet" href="{{ url_for('web.static', filename='css/style.css') }}?v=106">
+  <link rel="stylesheet" href="{{ url_for('web.static', filename='css/extras.css') }}?v=5">
+  <link rel="stylesheet" href="{{ url_for('web.static', filename='css/genui.css') }}?v=2">
+  <!-- 公式排版：自托管 KaTeX 0.19.1（vendor/manifest.json 记录来源与校验值），不依赖 CDN -->
+  <link rel="stylesheet" href="{{ url_for('web.static', filename='vendor/katex/katex.min.css') }}?v=0.19.1-woff2">
+  <link rel="stylesheet" href="{{ url_for('web.static', filename='css/workbench.css') }}?v=5">
+  <link rel="stylesheet" href="{{ url_for('web.static', filename='css/chat-detail.css') }}?v=4">
+  <link rel="stylesheet" href="{{ url_for('web.static', filename='css/personalization.css') }}?v=10">
+  <link rel="stylesheet" href="{{ url_for('web.static', filename='css/dark-surfaces.css') }}?v=3">
+  <link rel="stylesheet" href="{{ url_for('web.static', filename='css/cloudbell.css') }}?v=5">
+  <link rel="stylesheet" href="{{ url_for('web.static', filename='css/prism.css') }}?v=6">
+</head>
+<body>
+  <div id="auth-root" hidden></div>
+  <!-- prism-sky：PRiSM 主题的动态天空，仅 data-theme="prism" 时显示（docs/prism-theme.md §3） -->
+  <div class="psky" aria-hidden="true">
+    <div class="psky-window">
+      <div class="psky-pattern"></div>
+      <div class="psky-aurora psky-aurora-back"></div>
+      <div class="psky-aurora psky-aurora-front"></div>
+      <div class="psky-cloud psky-cloud-back-left"></div>
+      <div class="psky-cloud psky-cloud-back-center"></div>
+      <div class="psky-cloud psky-cloud-back-right"></div>
+      <div class="psky-cloud psky-cloud-front-left"></div>
+      <div class="psky-cloud psky-cloud-front-center"></div>
+      <div class="psky-cloud psky-cloud-front-right"></div>
+      <div class="psky-moon"></div>
+      <div class="psky-meteor psky-meteor-1"></div>
+      <div class="psky-meteor psky-meteor-2"></div>
+      <div class="psky-meteor psky-meteor-3"></div>
+      <div class="psky-rainbow"></div>
+      <div class="psky-seabed"></div>
+    </div>
+    <div class="psky-shines">
+      <i class="psky-shine psky-shine-diamond-pink"></i>
+      <i class="psky-shine psky-shine-diamond-yellow"></i>
+      <i class="psky-shine psky-shine-diamond-white"></i>
+      <i class="psky-shine psky-shine-star-white"></i>
+      <i class="psky-shine psky-shine-star-pink"></i>
+      <i class="psky-shine psky-shine-star-yellow"></i>
+    </div>
+  </div>
+  <!-- /prism-sky -->
+  <noscript>此控制台需要 JavaScript 完成认证。请启用脚本后刷新；不要在非可信页面输入私钥口令。</noscript>
+  <a class="skip-link" href="#thread">跳到对话</a>
+  <!-- 读屏专用：关键状态播报（不逐字轰炸） -->
+  <div class="sr-only" aria-live="polite" id="liveRegion"></div>
+
+  <div class="app">
+    <!-- 顶栏：身份 + 采样 + 思考强度（Fast 开关在强度弹层标题左侧；模型选择在发送按钮旁） -->
+    <header class="topbar">
+      <a class="brand" href="/">
+        <span class="brand-name"><span class="brand-name-text">{{ personalization_defaults.brand_name }}</span></span>
+        <span class="brand-sub"{% if not personalization_defaults.brand_subtitle %} hidden{% endif %}>{{ personalization_defaults.brand_subtitle }}</span>
+      </a>
+
+      <div class="controls">
+        <button type="button" id="auth-mode-badge" aria-label="登录与安全设置">认证状态未就绪</button>
+        <!-- 采样参数：温度 / top_p。与「强度」同款悬浮滑杆；「默认」= 不向上游发送该参数 -->
+        <div class="ctl ctl-sampling">
+          <span class="ctl-label">温度</span>
+          <div class="effort-ctl sampling-ctl" id="tempCtl" data-param="temperature">
+            <button class="effort-btn" type="button" data-role="btn" aria-haspopup="dialog" aria-expanded="false" aria-label="温度：默认">
+              <span class="effort-dot" aria-hidden="true"></span>
+              <span class="effort-name" data-role="name">默认</span>
+              <svg class="effort-chev" viewBox="0 0 16 16" width="9" height="9" aria-hidden="true">
+                <path d="M3 6l5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
+              </svg>
+            </button>
+            <div class="effort-pop sampling-pop" data-role="pop" role="dialog" aria-label="调整温度" hidden>
+              <div class="effort-pop-head">
+                <span class="effort-pop-name" data-role="popName">温度 · 默认</span>
+                <span class="effort-pop-hint">拖动调节</span>
+              </div>
+              <div class="effort-track-wrap">
+                <input type="range" class="effort-slider sampling-slider" data-role="slider" min="0" max="2" step="0.05" value="1" aria-label="温度：0 最确定，2 最发散">
+                <div class="effort-track-fill" aria-hidden="true"></div>
+                <div class="effort-thumb-vis" aria-hidden="true"></div>
+              </div>
+              <div class="effort-stops sampling-stops" aria-hidden="true"><span>0 精确</span><span>1</span><span>2 发散</span></div>
+              <div class="sampling-foot">
+                <p class="sampling-note">默认时不发送该参数；部分推理模型会忽略或拒绝它。运行中不可调整。</p>
+                <button type="button" class="sampling-reset" data-role="reset">恢复默认</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="ctl ctl-sampling">
+          <span class="ctl-label">top_p</span>
+          <div class="effort-ctl sampling-ctl" id="topPCtl" data-param="top_p">
+            <button class="effort-btn" type="button" data-role="btn" aria-haspopup="dialog" aria-expanded="false" aria-label="top_p：默认">
+              <span class="effort-dot" aria-hidden="true"></span>
+              <span class="effort-name" data-role="name">默认</span>
+              <svg class="effort-chev" viewBox="0 0 16 16" width="9" height="9" aria-hidden="true">
+                <path d="M3 6l5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
+              </svg>
+            </button>
+            <div class="effort-pop sampling-pop" data-role="pop" role="dialog" aria-label="调整 top_p" hidden>
+              <div class="effort-pop-head">
+                <span class="effort-pop-name" data-role="popName">top_p · 默认</span>
+                <span class="effort-pop-hint">拖动调节</span>
+              </div>
+              <div class="effort-track-wrap">
+                <input type="range" class="effort-slider sampling-slider" data-role="slider" min="0" max="1" step="0.01" value="1" aria-label="top_p：核采样概率阈值">
+                <div class="effort-track-fill" aria-hidden="true"></div>
+                <div class="effort-thumb-vis" aria-hidden="true"></div>
+              </div>
+              <div class="effort-stops sampling-stops" aria-hidden="true"><span>0 保守</span><span>0.5</span><span>1 全量</span></div>
+              <div class="sampling-foot">
+                <p class="sampling-note">默认时不发送该参数；通常只调温度或 top_p 其中之一。运行中不可调整。</p>
+                <button type="button" class="sampling-reset" data-role="reset">恢复默认</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="ctl ctl-effort">
+          <span class="ctl-label">强度</span>
+          <div class="effort-ctl" id="effortCtl">
+            <button class="effort-btn" id="effortBtn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-label="思考强度：飘絮 · none 不思考" data-step="1">
+              <span class="effort-dot" aria-hidden="true"></span>
+              <span class="effort-name" id="effortName">飘絮</span>
+              <!-- Fast 开启时的状态标记（不是控件；开关在弹层标题左侧） -->
+              <svg class="effort-fast-mark" id="effortFastMark" viewBox="0 0 16 16" width="10" height="10" aria-hidden="true" hidden>
+                <path d="M9.2 1.5 3.6 9h3.6l-1 5.5L12.4 7H8.7z" fill="currentColor"></path>
+              </svg>
+              <svg class="effort-chev" viewBox="0 0 16 16" width="9" height="9" aria-hidden="true">
+                <path d="M3 6l5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
+              </svg>
+            </button>
+            <div class="effort-pop" id="effortPop" role="dialog" aria-label="调整思考强度" data-step="1" hidden>
+              <div class="effort-pop-head">
+                <span class="effort-pop-title">
+                  <!-- GPT Fast：service_tier=priority | 默认（不发送）。仅主对话生效，运行中不可调整。 -->
+                  <button type="button" class="fast-toggle" id="fastToggle" aria-pressed="false"
+                          aria-label="GPT Fast 优先处理：关闭"
+                          title="GPT Fast：开启后发送 service_tier=priority（需上游支持，可能增加费用；不改变思考强度）">
+                    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+                      <path d="M9.2 1.5 3.6 9h3.6l-1 5.5L12.4 7H8.7z" fill="currentColor"></path>
+                    </svg>
+                  </button>
+                  <span class="effort-pop-name" id="effortPopName">飘絮 · none 不思考</span>
+                </span>
+                <span class="effort-pop-hint">拖动调节</span>
+              </div>
+              <div class="effort-track-wrap">
+                <input type="range" class="effort-slider" id="effortSlider" min="1" max="8" step="1" value="1" aria-label="思考强度：飘絮最浅，星穹最深" aria-valuetext="飘絮 · none 不思考" aria-describedby="effortWarn">
+                <div class="effort-track-fill" aria-hidden="true"></div>
+                <div class="effort-thumb-vis" aria-hidden="true"></div>
+              </div>
+              <div class="effort-stops" aria-hidden="true">
+                <span>飘絮</span><span>微澜</span><span>流云</span><span>浮光</span><span>星野</span><span>银河</span><span>极光</span><span>星穹</span>
+              </div>
+              <p class="effort-warn" id="effortWarn" role="note">星穹 适合需要更深入推理的复杂任务，可能增加响应时间和费用。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <div class="shell">
+      <!-- 左栏：新建对话（绿色主按钮）+ 搜索框 + 历史会话列表 -->
+      <aside class="rail" id="rail" aria-label="历史会话">
+        <button class="btn-new" id="newChatBtn" type="button">
+          <span class="btn-new-label">
+            <span class="btn-new-icon" aria-hidden="true">＋</span>
+            新建对话
+          </span>
+        </button>
+        <div class="conv-search">
+          <svg class="conv-search-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.5"></circle>
+            <path d="M10.5 10.5L14 14"></path>
+          </svg>
+          <input type="search" id="convSearch" placeholder="搜索对话…" aria-label="搜索历史会话" autocomplete="off">
+        </div>
+
+        <!-- 分组：一个下拉列出「全部 / 未分组 / 全部分组」（不再横向滚动胶囊）+ 新建分组 -->
+        <div class="conv-groups" id="convGroups">
+          <div class="conv-group-select" id="convGroupChips">
+            <button type="button" class="conv-group-trigger" id="convGroupTrigger"
+                    aria-haspopup="listbox" aria-expanded="false" aria-controls="convGroupPop">
+              <span class="conv-group-trigger-name" id="convGroupTriggerName">全部对话</span>
+              <span class="conv-group-trigger-count" id="convGroupTriggerCount"></span>
+              <span class="conv-group-caret" aria-hidden="true"></span>
+            </button>
+            <div class="conv-group-pop" id="convGroupPop" role="listbox" aria-label="会话分组" tabindex="-1" hidden></div>
+          </div>
+          <button class="conv-group-add" id="addGroupBtn" type="button" aria-label="新建分组" title="新建分组">
+            <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M1.9 12.6V4.2a1.2 1.2 0 011.2-1.2h2.5l1.3 1.6h5.2a1.2 1.2 0 011.2 1.2v6.8a1.2 1.2 0 01-1.2 1.2H3.1a1.2 1.2 0 01-1.2-1.2z"></path>
+              <path d="M8 7.3v3.4M6.3 9h3.4"></path>
+            </svg>
+          </button>
+        </div>
+
+        <!-- 进入分组后的面包屑：返回全部 / 当前分组名 / 重命名 / 删除分组 -->
+        <div class="conv-group-bar" id="convGroupBar" hidden>
+          <button class="group-back" id="groupBackBtn" type="button" aria-label="返回全部对话" title="返回全部对话">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9.5 3.5L5 8l4.5 4.5"></path>
+            </svg>
+          </button>
+          <span class="group-current" id="groupCurrentName">分组</span>
+          <span class="group-count" id="groupCurrentCount"></span>
+          <button class="group-act" id="renameGroupBtn" type="button" aria-label="重命名分组" title="重命名分组">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M11.1 2.9a1.5 1.5 0 012.1 2.1L6.5 11.7l-2.8.7.7-2.8z"></path>
+              <path d="M10 4.2l1.8 1.8"></path>
+            </svg>
+          </button>
+          <button class="group-act group-act-danger" id="deleteGroupBtn" type="button" aria-label="删除分组" title="删除分组">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2.4 4.4h11.2"></path>
+              <path d="M6.2 4.4V3.2a1 1 0 011-1h1.6a1 1 0 011 1v1.2"></path>
+              <path d="M3.9 4.4l.6 8.5a1.4 1.4 0 001.4 1.3h4.2a1.4 1.4 0 001.4-1.3l.6-8.5"></path>
+            </svg>
+          </button>
+        </div>
+
+        <div class="rail-block rail-convs">
+          <div class="conv-list" id="convList"></div>
+        </div>
+
+        <!-- 底部工具栏：普通态 = 设置 / 多选；多选态 = 取消多选 / 删除 -->
+        <div class="rail-tools">
+          <button class="tool-btn" id="settingsBtn" type="button" aria-label="设置" title="设置">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.09a2 2 0 0 1 1 1.74v.5a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.38a2 2 0 0 0-.73-2.73l-.15-.09a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path>
+              <circle cx="12" cy="12" r="3"></circle>
+            </svg>
+          </button>
+          <button class="tool-btn" id="multiBtn" type="button" aria-label="多选" title="多选">
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="1.6" y="1.6" width="12.8" height="12.8" rx="2.5"></rect>
+              <path d="M5 8.2l2.1 2.1 4-4.6"></path>
+            </svg>
+          </button>
+          <button class="tool-btn" id="cancelMultiBtn" type="button" aria-label="取消多选" title="取消多选" hidden>
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8"></path>
+            </svg>
+          </button>
+          <button class="tool-btn" id="moveGroupBtn" type="button" aria-label="把所选会话移入分组" title="移入分组" disabled hidden>
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M1.9 12.6V4.2a1.2 1.2 0 011.2-1.2h2.5l1.3 1.6h5.2a1.2 1.2 0 011.2 1.2v6.8a1.2 1.2 0 01-1.2 1.2H3.1a1.2 1.2 0 01-1.2-1.2z"></path>
+              <path d="M6.2 9h3.9M8.6 7.4L10.3 9l-1.7 1.6"></path>
+            </svg>
+          </button>
+          <button class="tool-btn tool-btn-danger" id="deleteMultiBtn" type="button" aria-label="删除所选会话" title="删除所选会话" disabled hidden>
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2.4 4.4h11.2"></path>
+              <path d="M6.2 4.4V3.2a1 1 0 011-1h1.6a1 1 0 011 1v1.2"></path>
+              <path d="M3.9 4.4l.6 8.5a1.4 1.4 0 001.4 1.3h4.2a1.4 1.4 0 001.4-1.3l.6-8.5"></path>
+              <path d="M6.4 7.2v3.4M9.6 7.2v3.4"></path>
+            </svg>
+          </button>
+        </div>
+      </aside>
+
+      <!-- 列表收起把手：骑在左栏与正文的列间距上（fixed 定位，不占栅格轨道），
+           与 Ctrl/Cmd+B 共用同一个开关；收起后仍贴左边缘保留展开入口 -->
+      <button class="rail-handle" id="railHandle" type="button"
+              aria-controls="rail" aria-expanded="true" aria-label="收起会话列表" title="收起会话列表（Ctrl+B）">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10 3.2 5.2 8l4.8 4.8"></path>
+        </svg>
+      </button>
+
+      <!-- 主区：对话 + 输入 -->
+      <main class="main">
+        <section class="thread" id="thread" aria-label="对话内容">
+          <div class="empty hidden" id="emptyState"></div>
+        </section>
+
+        <form class="composer" id="composer" autocomplete="off">
+          <!-- 保持底部开关：常驻悬浮于聊天框上缘右侧；激活（泛绿）时流式内容自动跟随到底，
+               用户主动上滚 / 拖动滚动条则自动取消激活；未激活时点击 = 滚到底并激活 -->
+          <button class="jump-bottom" id="jumpBottom" type="button" aria-pressed="false" aria-label="保持滚动到底部" title="保持滚动到底部">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <path d="M8 2v8M4.5 6.8L8 10.3l3.5-3.5M3 13.5h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
+            </svg>
+          </button>
+          <div class="skill-slash-menu" id="skillSlashMenu" role="listbox" aria-label="命令与本次使用的 Skill" hidden></div>
+          <!-- 本次消息的挂牌：Skill + 附件，挂在输入云朵上缘，不挤占输入行 -->
+          <div class="composer-chips" id="composerChips">
+            <div class="composer-skill-chip" id="composerSkillChip" hidden>
+              <span class="composer-skill-chip-label">本次使用</span>
+              <span class="composer-skill-chip-name" id="composerSkillName"></span>
+              <button type="button" id="composerSkillClear" aria-label="取消本次 Skill">×</button>
+            </div>
+            <div class="composer-attachments" id="composerAttachments" aria-label="本条消息的附件" hidden></div>
+          </div>
+          <div class="composer-attach-pop" id="attachMenu" role="menu" aria-label="添加附件" hidden>
+            <button type="button" class="composer-attach-item" id="attachUploadBtn" role="menuitem">
+              <strong>上传本地文件…</strong>
+              <span>从这台设备选择，单个 ≤ 20 MiB</span>
+            </button>
+            <button type="button" class="composer-attach-item" id="attachServerBtn" role="menuitem">
+              <strong>选择服务器文件…</strong>
+              <span>按服务端绝对路径引用，不重新上传</span>
+            </button>
+            <p class="composer-attach-note">也可以直接粘贴图片 · 每条消息最多 10 个附件</p>
+          </div>
+          <input type="file" id="attachFileInput" multiple hidden>
+          <span class="composer-expand-hint" id="composerExpandHint" hidden>长文本模式 · Enter 换行，点击发送按钮发送</span>
+          <textarea id="input" rows="1" aria-label="消息输入" placeholder="说点什么…（输入 / 使用命令或 Skill）"
+                    aria-controls="skillSlashMenu" aria-autocomplete="list"></textarea>
+          <div class="composer-tools">
+            <button type="button" class="composer-attach-btn" id="attachBtn" aria-haspopup="menu"
+                    aria-expanded="false" aria-controls="attachMenu" aria-label="添加附件" title="添加附件">
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4"
+                   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M13.2 7.6 8.1 12.7a3.3 3.3 0 0 1-4.7-4.7l5.4-5.4a2.2 2.2 0 0 1 3.1 3.1L6.6 11a1.1 1.1 0 0 1-1.6-1.6l4.8-4.8"></path>
+              </svg>
+            </button>
+            <button type="button" class="composer-expand-btn" id="expandInputBtn" hidden
+                    aria-expanded="false" aria-controls="input" aria-label="展开长文本输入" title="展开长文本输入">
+              <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6"
+                   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path class="expand-icon" d="M7 3H3v4M3 3l5 5m5 9h4v-4m0 4-5-5"></path>
+                <path class="collapse-icon" d="M3 7h4V3M7 7 2 2m15 11h-4v4m0-4 5 5"></path>
+              </svg>
+            </button>
+            <!-- 模型选择触发器：无底色的名称 + 箭头，点开仍是原有的模型明细弹窗（含价格） -->
+            <button type="button" class="model-picker-btn" id="modelSelBtn"
+                    aria-haspopup="dialog" aria-expanded="false" aria-controls="modelDialog">
+              <span class="model-picker-name" id="modelSelName">—</span>
+              <span class="model-picker-id" id="modelSelId" hidden></span>
+              <span class="model-picker-caret" aria-hidden="true"></span>
+            </button>
+          </div>
+          <span class="composer-star" aria-hidden="true"></span>
+          <button class="btn-send" id="sendBtn" type="submit" aria-label="发送消息"></button>
+          <button class="btn-stop" id="stopBtn" type="button" hidden>停止</button>
+        </form>
+      </main>
+
+      <!-- 右栏：一张 Agent 卡（固定头：角色 + 当前对话；分隔线下是五个标签）+ 底部上下文用量卡 -->
+      <aside class="agent-rail" aria-label="Agent 详情与工作台">
+        <div class="agent-rail-top">
+          <section class="agent-card agent-workbench" id="agentProgressCard" aria-label="Agent 详情与工作台">
+            <div class="agent-fixed">
+              <div class="agent-head">
+                <div class="agent-avatar" aria-hidden="true">
+                  <!-- 角色图片占位：以后替换为 <img class="agent-avatar-img" src="/static/img/roles/{key}.png" alt=""> -->
+                  <span class="agent-avatar-glyph" id="agentAvatarGlyph">?</span>
+                  <span class="agent-avatar-note">图片待绘</span>
+                </div>
+                <div class="agent-meta">
+                  <h2 class="agent-name" id="agentName">—</h2>
+                  <p class="agent-desc" id="agentDesc"></p>
+                </div>
+              </div>
+              <div class="conversation-info" id="conversationInfo" hidden>
+                <div class="conversation-title-row">
+                  <span class="conversation-info-label">当前对话</span>
+                  <strong class="conversation-title" id="conversationTitle">新对话</strong>
+                  <button class="conversation-rename" id="renameConversationBtn" type="button"
+                          aria-label="修改对话标题" title="修改对话标题">
+                    <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor"
+                         stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M11.1 2.9a1.5 1.5 0 0 1 2.1 2.1l-6.7 6.7-2.8.7.7-2.8z"></path>
+                      <path d="M10 4.2 11.8 6"></path>
+                    </svg>
+                  </button>
+                </div>
+                <div class="conversation-cwd" title="会话工作目录">
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor"
+                       stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M1.8 4.2h4l1.3 1.5h7.1v6.6a1.3 1.3 0 0 1-1.3 1.3H3.1a1.3 1.3 0 0 1-1.3-1.3z"></path>
+                    <path d="M1.8 5.7V3.9a1.3 1.3 0 0 1 1.3-1.3h2.4l1.3 1.6h6.1a1.3 1.3 0 0 1 1.3 1.3v.2"></path>
+                  </svg>
+                  <span id="conversationCwd"></span>
+                </div>
+                <p class="conversation-readonly" id="conversationReadonly" role="note" hidden></p>
+              </div>
+            </div>
+
+            <div class="agent-divider" aria-hidden="true"></div>
+
+            <div class="wb-tabs" id="wbTabs" role="tablist" aria-label="会话工作台">
+              <button type="button" class="wb-tab" id="wbTabTools" role="tab" aria-selected="true"
+                      aria-controls="wbPanelTools" data-tab="tools">工具<span class="wb-tab-badge" id="wbBadgeTools" hidden></span></button>
+              <button type="button" class="wb-tab" id="wbTabContext" role="tab" aria-selected="false"
+                      aria-controls="wbPanelContext" data-tab="context" tabindex="-1">上下文</button>
+              <button type="button" class="wb-tab" id="wbTabTodo" role="tab" aria-selected="false"
+                      aria-controls="wbPanelTodo" data-tab="todo" tabindex="-1">待办<span class="wb-tab-badge" id="wbBadgeTodo" hidden></span></button>
+              <button type="button" class="wb-tab" id="wbTabSchedule" role="tab" aria-selected="false"
+                      aria-controls="wbPanelSchedule" data-tab="schedule" tabindex="-1">计划<span class="wb-tab-badge" id="wbBadgeSchedule" hidden></span></button>
+              <button type="button" class="wb-tab" id="wbTabAsync" role="tab" aria-selected="false"
+                      aria-controls="wbPanelAsync" data-tab="async" tabindex="-1">后台</button>
+            </div>
+
+            <div class="wb-panels agent-progress" id="agentProgress">
+              <section class="wb-panel" id="wbPanelTools" role="tabpanel" aria-labelledby="wbTabTools" tabindex="0">
+                <div class="wb-panel-bar">
+                  <span class="wb-panel-title" id="wbToolsStamp">会话工具</span>
+                  <button type="button" class="wb-refresh" id="wbToolsRefresh">刷新</button>
+                </div>
+                <div class="wb-panel-body" id="agentTools" aria-label="可用工具列表"></div>
+              </section>
+              <section class="wb-panel" id="wbPanelContext" role="tabpanel" aria-labelledby="wbTabContext" tabindex="0" hidden>
+                <div class="wb-panel-bar">
+                  <span class="wb-panel-title">发给模型的内容体积</span>
+                  <button type="button" class="wb-refresh" id="wbContextRefresh">刷新</button>
+                </div>
+                <div class="wb-panel-body" id="wbContextBody"></div>
+              </section>
+              <section class="wb-panel" id="wbPanelTodo" role="tabpanel" aria-labelledby="wbTabTodo" tabindex="0" hidden>
+                <div class="wb-panel-body" id="wbTodoBody"></div>
+              </section>
+              <section class="wb-panel" id="wbPanelSchedule" role="tabpanel" aria-labelledby="wbTabSchedule" tabindex="0" hidden>
+                <div class="wb-panel-bar">
+                  <span class="wb-panel-title" id="wbScheduleStamp">进入本标签时读取</span>
+                  <button type="button" class="wb-refresh" id="wbScheduleRefresh">刷新</button>
+                </div>
+                <div class="wb-panel-body" id="wbScheduleBody"></div>
+              </section>
+              <section class="wb-panel" id="wbPanelAsync" role="tabpanel" aria-labelledby="wbTabAsync" tabindex="0" hidden>
+                <div class="wb-panel-bar">
+                  <span class="wb-panel-title" id="wbAsyncStamp">进入本标签时读取</span>
+                  <button type="button" class="wb-refresh" id="wbAsyncRefresh">刷新</button>
+                </div>
+                <div class="wb-panel-body" id="wbAsyncBody"></div>
+              </section>
+            </div>
+          </section>
+        </div>
+
+        <!-- 上下文用量卡：固定在右栏底部。三段颜色 = 最新一轮 hit / miss / out（按上下文上限折算），
+             悬停与读屏文本给出数值，不另画图例；点击打开逐轮明细。 -->
+        <section class="agent-card agent-model-card" aria-label="上下文用量与开销">
+          <div class="ctx-wrap">
+            <div class="ctx-block" id="ctxBlock" role="button" tabindex="0"
+                 aria-haspopup="dialog" aria-expanded="false" aria-controls="tokenDialog"
+                 aria-label="查看本会话逐轮 Token 组分" title="点击查看逐轮明细">
+              <div class="ctx-head">
+                <span class="ctx-label">上下文</span>
+                <span class="ctx-used" id="ctxUsed">0 / 1M</span>
+              </div>
+              <div class="ctx-bar" id="ctxBar" role="progressbar" aria-label="上下文使用量"
+                   aria-valuemin="0" aria-valuemax="1000000" aria-valuenow="0">
+                <div class="ctx-bar-fill" id="ctxFill">
+                  <span class="ctx-seg is-hit" data-seg="hit"></span>
+                  <span class="ctx-seg is-miss" data-seg="miss"></span>
+                  <span class="ctx-seg is-out" data-seg="out"></span>
+                </div>
+              </div>
+              <div class="ctx-detail">
+                <span class="ctx-hitrate" id="ctxHitRateWrap" title="累计缓存命中 tokens ÷（命中 + 未命中）">累计命中
+                  <span class="ctx-hitrate-value" id="ctxHitRate">—</span></span>
+                <span class="ctx-latest" id="ctxDetail" title="最新一轮：缓存命中 + 缓存未命中 + 输出">0 + 0 + 0</span>
+              </div>
+              <div class="ctx-cost">
+                <span class="ctx-label">本会话开销</span>
+                <span class="ctx-cost-value" id="ctxCost">¥0.0000</span>
+              </div>
+            </div>
+            <!-- 折叠上下文小按钮：叠在「上下文」标题旁。必须在 role=button 的 ctx-block 之外
+                 （控件不嵌套，点击也不会触发「逐轮明细」弹窗）；小窗见页面底部 #foldPopover。 -->
+            <button type="button" class="fold-btn" id="foldBtn" hidden
+                    aria-haspopup="dialog" aria-expanded="false" aria-controls="foldPopover"
+                    aria-label="折叠上下文" title="折叠上下文">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor"
+                   stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.5 4.5h11M4.5 8h7M6.5 11.5h3"></path>
+              </svg>
+              <span class="fold-dot" id="foldDot" hidden></span>
+            </button>
+          </div>
+        </section>
+      </aside>
+    </div>
+  </div>
+
+  <noscript>
+    <p style="padding:2rem;text-align:center">Nyaliv3 需要 JavaScript 才能与后端对话。</p>
+  </noscript>
+
+  <!-- 折叠上下文小窗：由 #foldBtn 触发、定位在按钮旁（position: fixed，不被右栏裁切）。
+       折叠只改发给模型的视图，对话记录原文不变；「轮」= 一次模型回复及其工具调用。 -->
+  <div class="fold-popover" id="foldPopover" role="dialog" aria-modal="false"
+       aria-labelledby="foldPopoverTitle" hidden>
+    <div class="fold-popover-head">
+      <strong id="foldPopoverTitle">折叠上下文</strong>
+      <button type="button" class="fold-close" id="foldClose" aria-label="关闭" title="关闭">×</button>
+    </div>
+    <p class="fold-hint">折叠线之前，每一轮（一次模型回复及其工具调用）里体积大的工具输出与大参数会被清空、只留成败，旧回合的思考会被移除，再发给模型。对话记录不会被删除。</p>
+    <input type="range" class="fold-slider" id="foldSlider" min="0" max="0" step="1" value="0"
+           aria-label="折叠线：折叠此轮之前的内容" aria-describedby="foldSummary foldCursor">
+    <div class="fold-scale" aria-hidden="true">
+      <span>不折叠</span>
+      <span id="foldMaxLabel"></span>
+    </div>
+    <p class="fold-summary" id="foldSummary" aria-live="polite"></p>
+    <p class="fold-cursor" id="foldCursor"></p>
+    <div class="fold-actions">
+      <button type="button" class="fold-apply" id="foldApply">应用折叠</button>
+      <button type="button" class="fold-reset" id="foldReset">撤销折叠</button>
+    </div>
+    <p class="fold-note">折叠会让提示词缓存失效一次。会话运行中不能调整，需先停止。</p>
+    <p class="fold-status" id="foldStatus" role="status"></p>
+  </div>
+
+  <!-- 设置：模型连接源与用户级文档 Skills。 -->
+  <div class="source-dialog" id="sourceDialog" role="dialog" aria-modal="true"
+       aria-labelledby="sourceDialogTitle" hidden>
+    <div class="source-dialog-backdrop" data-source-close></div>
+    <section class="source-dialog-panel" role="document">
+      <header class="source-dialog-head">
+        <div>
+          <span class="source-dialog-kicker">SETTINGS</span>
+          <h3 id="sourceDialogTitle">设置</h3>
+          <p>管理模型、工具权限、界面个性化与登录安全。</p>
+        </div>
+        <button type="button" class="model-dialog-close" data-source-close aria-label="关闭设置">✕</button>
+      </header>
+      <div class="settings-tabs" role="tablist" aria-label="设置分类">
+        <button type="button" class="settings-tab is-active" id="settingsTabModels" role="tab"
+                aria-selected="true" aria-controls="settingsModelsPanel" data-settings-tab="models">模型源管理</button>
+        <button type="button" class="settings-tab" id="settingsTabRoles" role="tab"
+                aria-selected="false" aria-controls="settingsRolesPanel" data-settings-tab="roles">角色管理</button>
+        <button type="button" class="settings-tab" id="settingsTabSkills" role="tab"
+                aria-selected="false" aria-controls="settingsSkillsPanel" data-settings-tab="skills">Skill 管理</button>
+        <button type="button" class="settings-tab" id="settingsTabPermission" role="tab"
+                aria-selected="false" aria-controls="settingsPermissionPanel" data-settings-tab="permission">权限管理</button>
+        <button type="button" class="settings-tab" id="settingsTabHighlight" role="tab"
+                aria-selected="false" aria-controls="settingsHighlightPanel" data-settings-tab="highlight">思维链高亮</button>
+        <button type="button" class="settings-tab" id="settingsTabSubagent" role="tab"
+                aria-selected="false" aria-controls="settingsSubagentPanel" data-settings-tab="subagent">子代理</button>
+        <button type="button" class="settings-tab" id="settingsTabTitle" role="tab"
+                aria-selected="false" aria-controls="settingsTitlePanel" data-settings-tab="title">对话标题</button>
+        <button type="button" class="settings-tab" id="settingsTabPersonalization" role="tab"
+                aria-selected="false" aria-controls="settingsPersonalizationPanel" data-settings-tab="personalization">个性化</button>
+        <button type="button" class="settings-tab" id="settingsTabSecurity" role="tab"
+                aria-selected="false" aria-controls="auth-security-panel" data-settings-tab="security">登录与安全</button>
+      </div>
+      <section class="settings-panel skill-settings-panel personalization-panel" id="settingsPersonalizationPanel" role="tabpanel" aria-labelledby="settingsTabPersonalization" hidden>
+        <header class="skill-settings-head">
+          <div><h4>个性化设置</h4><p>调整顶栏、主题、阅读排版和对话详情，更改即时预览。</p></div>
+        </header>
+        <form id="personalizationForm" data-defaults="{{ personalization_defaults | tojson | forceescape }}">
+          <div class="personalization-content">
+            <fieldset data-preference="theme" disabled>
+              <legend>主题</legend>
+              <div class="personalization-themes">
+                <label class="personalization-theme-card">
+                  <input type="radio" name="theme" value="classic" checked>
+                  <span class="personalization-theme-overview" data-theme-sample="classic" aria-hidden="true"><span class="theme-mini-rail"><i></i><i></i><i></i></span><span class="theme-mini-thread"><i></i><i></i><i></i><b></b></span></span>
+                  <span class="personalization-theme-name">经典</span>
+                </label>
+                <label class="personalization-theme-card">
+                  <input type="radio" name="theme" value="dark">
+                  <span class="personalization-theme-overview" data-theme-sample="dark" aria-hidden="true"><span class="theme-mini-rail"><i></i><i></i><i></i></span><span class="theme-mini-thread"><i></i><i></i><i></i><b></b></span></span>
+                  <span class="personalization-theme-name">暗黑模式</span>
+                </label>
+                <label class="personalization-theme-card">
+                  <input type="radio" name="theme" value="neo">
+                  <span class="personalization-theme-overview" data-theme-sample="neo" aria-hidden="true">
+                    <span class="theme-mini-rail"><i></i><i></i><i></i></span>
+                    <span class="theme-mini-thread"><i></i><i></i><i></i><b></b></span>
+                  </span>
+                  <span class="personalization-theme-name">云铃</span>
+                </label>
+                <label class="personalization-theme-card">
+                  <input type="radio" name="theme" value="prism">
+                  <span class="personalization-theme-overview" data-theme-sample="prism" aria-hidden="true"><span class="theme-mini-rail"><i></i><i></i><i></i></span><span class="theme-mini-thread"><i></i><i></i><i></i><b></b></span></span>
+                  <span class="personalization-theme-name">PRiSM</span>
+                </label>
+                <label class="personalization-theme-card">
+                  <input type="radio" name="theme" value="system">
+                  <span class="personalization-theme-overview" data-theme-sample="system" aria-hidden="true"><span class="theme-mini-rail"><i></i><i></i><i></i></span><span class="theme-mini-thread"><i></i><i></i><i></i><b></b></span></span>
+                  <span class="personalization-theme-name">跟随系统</span>
+                </label>
+              </div>
+            </fieldset>
+            <div class="personalization-layout">
+              <div class="personalization-options-list">
+                <fieldset data-preference="font_size" disabled>
+                  <legend>正文字号</legend>
+                  <label class="source-field"><span class="sr-only">正文字号</span><select name="font_size" aria-describedby="personalizationFontHint"><option value="small">小</option><option value="medium" selected>中</option><option value="large">大</option></select></label>
+                  <p class="personalization-field-note" id="personalizationFontHint">调整对话正文的大小。</p>
+                </fieldset>
+                <fieldset data-preference="line_width" disabled>
+                  <legend>阅读宽度</legend>
+                  <label class="source-field"><span class="sr-only">阅读宽度</span><select name="line_width" aria-describedby="personalizationWidthHint"><option value="narrow">窄</option><option value="medium" selected>中</option><option value="wide">宽</option></select></label>
+                  <p class="personalization-field-note" id="personalizationWidthHint">控制每行文字的长度。</p>
+                </fieldset>
+                <fieldset data-preference="density" disabled>
+                  <legend>内容间距</legend>
+                  <label class="source-field"><span class="sr-only">内容间距</span><select name="density" aria-describedby="personalizationDensityHint"><option value="compact">紧凑</option><option value="medium" selected>适中</option><option value="spacious">宽松</option></select></label>
+                  <p class="personalization-field-note" id="personalizationDensityHint">调整消息与工作台条目之间的留白。</p>
+                </fieldset>
+                <fieldset data-preference="detail" disabled>
+                  <legend>对话详情</legend>
+                  <label class="source-field"><span class="sr-only">对话详情</span><select name="detail" aria-describedby="personalizationDetailHint"><option value="concise">简洁</option><option value="standard" selected>标准</option><option value="detailed">详细</option></select></label>
+                  <p class="personalization-detail-note" id="personalizationDetailHint"><span data-preview-detail="concise">突出正文；执行中只保留一行状态，隐藏工具调用。</span><span data-preview-detail="standard">实时显示当前思考片段，保留工具调用，隐藏完整思考轨迹、轮次与统计。</span><span data-preview-detail="detailed">保留思考轨迹、轮次、工具调用与统计。</span></p>
+                </fieldset>
+                <fieldset data-preference="brand_name" disabled>
+                  <legend>顶栏标题</legend>
+                  <label class="source-field"><span class="sr-only">顶栏标题</span><input type="text" name="brand_name" value="{{ personalization_defaults.brand_name }}" aria-describedby="brandNameHint" required></label>
+                  <p class="personalization-field-note" id="brandNameHint">去除首尾空白后为 1 至 32 个字符。</p>
+                </fieldset>
+                <fieldset data-preference="brand_subtitle" disabled>
+                  <legend>顶栏小字</legend>
+                  <label class="source-field"><span class="sr-only">顶栏小字</span><input type="text" name="brand_subtitle" value="{{ personalization_defaults.brand_subtitle }}" aria-describedby="brandSubtitleHint"></label>
+                  <p class="personalization-field-note" id="brandSubtitleHint">最多 80 个字符；留空则隐藏。</p>
+                </fieldset>
+                <fieldset data-preference="thinking_labels" disabled>
+                  <legend>流光文案</legend>
+                  <label class="source-field"><span class="sr-only">流光文案</span><textarea name="thinking_labels" rows="3" aria-describedby="thinkingLabelsHint" required>{{ personalization_defaults.thinking_labels | join('\n') }}</textarea></label>
+                  <p class="personalization-field-note" id="thinkingLabelsHint">每行一条；等待思考内容时随机显示一条。最多 64 条，每条最多 160 字。</p>
+                </fieldset>
+                <fieldset data-preference="data_dir" disabled>
+                  <legend>运行数据目录名</legend>
+                  <label class="source-field"><span class="sr-only">运行数据目录名</span><input type="text" name="data_dir" value="{{ personalization_defaults.data_dir }}" maxlength="64" spellcheck="false" autocomplete="off" aria-describedby="dataDirHint" required></label>
+                  <p class="personalization-field-note" id="dataDirHint">会话工作目录和用户主目录下保存图片、附件、截图、超长结果与 Skill 的目录名，须以 . 开头，默认 <code>.nyaliv3</code>。保存后新文件写入新目录，已有文件不会自动迁移。</p>
+                </fieldset>
+              </div>
+              <section class="personalization-preview" id="personalizationPreview" aria-labelledby="personalizationPreviewTitle">
+                <div class="personalization-preview-heading"><h5 id="personalizationPreviewTitle">实时预览</h5><span>示例内容 · 不会发送</span></div>
+                <article class="personalization-preview-card" aria-labelledby="personalizationReadingTitle">
+                  <h6 id="personalizationReadingTitle">正文排版</h6>
+                  <div class="personalization-preview-thread">
+                    <p class="personalization-preview-user">帮我梳理今天的开发安排。</p>
+                    <p class="personalization-preview-copy">先修复登录问题，再补上回归测试。把最重要的一件事做完，剩下的逐项推进。</p>
+                    <ul class="personalization-preview-list"><li>复现问题，确认影响范围</li><li>提交修复，验证关键路径</li></ul>
+                  </div>
+                </article>
+                <article class="personalization-preview-card" aria-labelledby="personalizationProcessTitle">
+                  <h6 id="personalizationProcessTitle">执行过程</h6>
+                  <div class="personalization-preview-process">
+                    <div class="personalization-preview-divider">第 2 轮</div>
+                    <p class="personalization-preview-trace">思考轨迹 · 先读取测试，再定位失败原因。</p>
+                    <p class="personalization-preview-tool">✓ 读取文件 · tests/test_login.py</p>
+                    <p class="personalization-preview-tool personalization-preview-tool-error">! 运行测试 · 1 项未通过</p>
+                    <p class="personalization-preview-status">正在检查登录校验…</p>
+                    <p class="personalization-preview-result">已定位到会话过期处理，接下来补充回归用例。</p>
+                    <p class="personalization-preview-stats">本轮耗时 2.4 秒 · 820 tokens</p>
+                  </div>
+                </article>
+              </section>
+            </div>
+          </div>
+           <div class="skill-install-foot personalization-footer">
+             <div>
+               <p>保存后此实例共享，其他页面刷新后读取。</p>
+               <div class="source-form-status" id="personalizationStatus" role="status" aria-live="polite">正在读取设置…</div>
+               <button type="button" class="source-edit source-edit-group" id="personalizationRetry" hidden disabled>重试读取</button>
+             </div>
+             <div class="personalization-actions">
+               <button type="button" class="source-edit source-edit-group" id="personalizationDefaults" disabled>恢复默认</button>
+               <button type="button" class="source-edit source-edit-group" id="personalizationCancel" disabled>取消更改</button>
+               <button type="submit" class="source-submit" id="personalizationSave" disabled>保存设置</button>
+             </div>
+           </div>
+        </form>
+      </section>
+      <div class="settings-panel" id="settingsModelsPanel" role="tabpanel" aria-labelledby="settingsTabModels">
+      <div class="source-dialog-content">
+        <section class="source-list-section" aria-labelledby="sourceListTitle">
+          <div class="source-section-title">
+            <h4 id="sourceListTitle">已连接的来源</h4>
+            <span id="sourceCount">尚未读取</span>
+          </div>
+          <div class="source-list" id="sourceList" aria-live="polite">
+            <div class="source-list-empty is-loading" role="status">打开设置后读取连接源…</div>
+          </div>
+        </section>
+
+        <form class="source-form" id="sourceForm">
+          <div class="source-section-title source-form-heading">
+            <div>
+              <h4 id="sourceFormTitle">新建连接源</h4>
+              <span id="sourceFormHint">连接字段由此批模型共享</span>
+            </div>
+            <button type="button" class="source-mode-back" id="sourceNewMode" hidden>返回新建连接源</button>
+          </div>
+
+          <div class="source-shared-fields" id="sourceCreateFields">
+            <div class="source-form-grid">
+              <label class="source-field">
+                <span>连接名称</span>
+                <input name="name" maxlength="120" required placeholder="例如：OpenAI 主连接" autocomplete="off">
+              </label>
+              <label class="source-field">
+                <span>协议</span>
+                <select name="api_type" required>
+                  <option value="responses">Responses</option>
+                  <option value="completion">Chat Completions</option>
+                </select>
+              </label>
+              <label class="source-field source-field-wide">
+                <span>Endpoint <small>基础地址即可；带 /chat/completions 或 /responses 后缀也行，保存时自动去除，请求时按协议拼接</small></span>
+                <input name="endpoint" type="url" maxlength="2048" required
+                       placeholder="https://api.example.com/v1">
+              </label>
+              <label class="source-field source-field-wide">
+                <span>API Key <small id="sourceApiKeyHint">可留空；保存后不再回显</small></span>
+                <input name="api_key" type="password" maxlength="8192" autocomplete="new-password"
+                       placeholder="sk-…">
+              </label>
+            </div>
+            <label class="source-clear-key" id="sourceClearKeyField" hidden>
+              <input type="checkbox" name="clear_api_key">
+              <span>清空已保存的 API Key（勾选后将以空凭据请求上游）</span>
+            </label>
+          </div>
+
+          <div class="source-append-summary" id="sourceAppendSummary" hidden aria-label="正在追加到的连接源"></div>
+
+          <section class="source-model-editor" id="sourceModelEditor" aria-labelledby="sourceModelsTitle">
+            <div class="source-models-head">
+              <div>
+                <h5 id="sourceModelsTitle">模型</h5>
+                <span id="sourceModelCount">1 / 50</span>
+              </div>
+              <div class="source-models-actions">
+                <button type="button" class="source-add-model source-fetch-models" id="sourceFetchModels"
+                        title="请求 {endpoint}/models，把返回的模型自动批量填入下方卡片">⇣ 拉取 /models</button>
+                <button type="button" class="source-add-model" id="sourceAddModel">＋ 添加模型卡片</button>
+              </div>
+            </div>
+            <div class="source-model-cards" id="sourceModelCards"></div>
+          </section>
+
+          <div class="source-form-status" id="sourceFormStatus" role="status" aria-live="polite" aria-atomic="true"></div>
+          <footer class="source-form-foot">
+            <p>删除模型不会删除历史会话；删除连接源会同时删除其下模型。</p>
+            <button type="submit" class="source-submit" id="sourceSubmit">添加 1 个模型</button>
+          </footer>
+        </form>
+      </div>
+      </div>
+
+      <!-- 角色管理：内置角色可覆盖 / 重置；自定义角色可新建 / 编辑 / 归档 / 恢复。
+           GET /api/settings/roles；写入后统一重载管理列表与 /api/roles（新对话选择器）。 -->
+      <section class="settings-panel roles-settings-panel" id="settingsRolesPanel" role="tabpanel"
+               aria-labelledby="settingsTabRoles" hidden>
+        <header class="skill-settings-head">
+          <div>
+            <h4>角色管理</h4>
+            <p>内置角色可用自定义设定覆盖，并随时重置回出厂状态；自定义角色可新建、编辑与归档。
+               归档后的角色不能开始新对话，已有历史会话仍可查看与继续。</p>
+          </div>
+          <span id="rolesCountBadge">尚未读取</span>
+        </header>
+        <div class="roles-toolbar">
+          <button type="button" class="hl-add" id="roleCreateBtn">＋ 新建角色</button>
+          <span class="roles-toolbar-hint">在左侧选择角色查看详情或编辑</span>
+        </div>
+        <div class="roles-layout">
+          <section class="roles-list-section" aria-labelledby="rolesListTitle">
+            <div class="source-section-title">
+              <h4 id="rolesListTitle">角色列表</h4>
+            </div>
+            <div class="roles-list" id="rolesList" aria-live="polite">
+              <div class="source-list-empty is-loading" role="status">打开设置后读取角色…</div>
+            </div>
+          </section>
+          <form class="roles-editor" id="roleEditorForm" aria-labelledby="roleEditorTitle">
+            <div class="role-editor-head">
+              <div class="role-editor-heading">
+                <h4 id="roleEditorTitle">角色详情</h4>
+                <span class="role-editor-key" id="roleEditorKey"></span>
+              </div>
+              <span class="role-editor-badges" id="roleEditorBadges"></span>
+            </div>
+            <p class="role-editor-note" id="roleEditorNote"></p>
+            <div class="role-basic-grid">
+              <label class="source-field">
+                <span>显示名称</span>
+                <input name="display_name" id="roleDisplayName" maxlength="120" required
+                       placeholder="例如：写诗搭子" autocomplete="off">
+              </label>
+              <label class="source-field">
+                <span>描述 <small>展示在新对话卡片上</small></span>
+                <input name="description" id="roleDescription" maxlength="300"
+                       placeholder="一句话介绍这个角色" autocomplete="off">
+              </label>
+            </div>
+            <div class="role-prompt-sections" id="rolePromptSections"></div>
+            <fieldset class="role-fieldset">
+              <legend>可用工具</legend>
+              <p class="role-fieldset-hint">勾选的工具会提供给模型；已有角色的勾选顺序保持不变。</p>
+              <div class="role-switch-grid" id="roleToolsBox"></div>
+            </fieldset>
+            <fieldset class="role-fieldset">
+              <legend>功能开关</legend>
+              <div class="role-switch-grid" id="roleFlagsBox"></div>
+            </fieldset>
+            <div class="source-form-status" id="roleFormStatus" role="status" aria-live="polite" aria-atomic="true"></div>
+            <footer class="role-editor-actions">
+              <button type="submit" class="source-submit" id="roleSaveBtn">保存角色</button>
+              <button type="button" class="source-edit source-edit-group" id="roleCancelBtn">取消更改</button>
+              <button type="button" class="source-edit source-edit-group role-danger" id="roleArchiveBtn" hidden>归档角色</button>
+              <button type="button" class="source-edit source-edit-group" id="roleRestoreBtn" hidden>恢复角色</button>
+              <button type="button" class="source-edit source-edit-group" id="roleResetBtn" hidden>重置为出厂设定</button>
+            </footer>
+          </form>
+        </div>
+      </section>
+      <section class="settings-panel skill-settings-panel" id="settingsSkillsPanel" role="tabpanel"
+               aria-labelledby="settingsTabSkills" hidden>
+        <header class="skill-settings-head">
+          <div>
+            <h4>已安装 Skills</h4>
+            <p>Skill 从 <code id="skillRootHint">~/.nyaliv3/skills</code> 扫描；模型只在需要时加载完整 <code>SKILL.md</code>。</p>
+          </div>
+          <span id="skillCount">尚未读取</span>
+        </header>
+        <div class="skill-list" id="skillList" aria-live="polite">
+          <div class="source-list-empty is-loading" role="status">打开设置后读取 Skills…</div>
+        </div>
+        <form class="skill-install-form" id="skillInstallForm">
+          <label class="skill-file-field">
+            <span>安装 Skill ZIP 包</span>
+            <input id="skillPackage" name="package" type="file" accept=".zip,application/zip" required>
+          </label>
+          <div class="skill-install-foot">
+            <p>安装包必须且只能包含一个带 YAML Frontmatter 的 <code>SKILL.md</code>。</p>
+            <button type="submit" class="source-submit" id="skillInstallSubmit">安装 Skill</button>
+          </div>
+          <div class="source-form-status" id="skillFormStatus" role="status" aria-live="polite" aria-atomic="true"></div>
+        </form>
+      </section>
+
+      <!-- 权限管理：工具授权（shell_exec / delete_file / http_request 等确认类工具）的放行机制。
+           三种模式全局生效，改完立即对下一次授权请求生效，无需重开会话。 -->
+      <section class="settings-panel perm-settings-panel" id="settingsPermissionPanel" role="tabpanel"
+               aria-labelledby="settingsTabPermission" hidden>
+        <header class="skill-settings-head">
+          <div>
+            <h4>工具权限授予机制</h4>
+            <p>仅作用于需要「允许 / 拒绝」的高权限工具（执行命令、删除文件、发送 HTTP 请求、终止任务等）；
+               模型的普通提问不受影响。</p>
+          </div>
+          <span id="permStateBadge">尚未读取</span>
+        </header>
+
+        <form class="perm-form" id="permForm">
+          <div class="perm-options" role="radiogroup" aria-label="权限授予机制">
+            <label class="perm-option perm-option-danger">
+              <input type="radio" name="permMode" value="allow_all">
+              <span class="perm-option-body">
+                <span class="perm-option-title perm-danger-text">⚠ 完全放行</span>
+                <span class="perm-option-desc perm-danger-text">
+                  全部权限均完全放行、自动允许，包括删除文件、执行高危命令、对外发送请求等
+                  <strong>不可逆操作</strong>。请谨慎授予：开启后 Agent 无需你的任何确认即可操作本机。
+                </span>
+              </span>
+            </label>
+
+            <label class="perm-option">
+              <input type="radio" name="permMode" value="ask" checked>
+              <span class="perm-option-body">
+                <span class="perm-option-title">每次询问</span>
+                <span class="perm-option-desc">每次都弹出确认卡片，由你手动允许或拒绝（默认，最安全）。</span>
+              </span>
+            </label>
+
+            <label class="perm-option">
+              <input type="radio" name="permMode" value="auto">
+              <span class="perm-option-body">
+                <span class="perm-option-title">自动批准</span>
+                <span class="perm-option-desc">
+                  把授权请求交给你指定的「权限审批模型」结构化裁决（allow / deny）。
+                  审批模型拒绝、不可用或输出异常时，都会回退为「每次询问」，由你来决定。
+                </span>
+              </span>
+            </label>
+          </div>
+
+          <label class="perm-model-field" id="permModelField">
+            <span>权限审批模型</span>
+            <select id="permApprovalModel"></select>
+            <small>按供应商分组，Chat Completions 与 Responses 协议的模型均可（需支持结构化输出）。建议选择便宜、快速的小模型。审批模型给出「拒绝」时不会直接拒绝，而是转给你决定。</small>
+          </label>
+
+          <div class="skill-install-foot">
+            <p>设置立即全局生效，作用于所有会话与子代理，无需重开对话。</p>
+            <button type="submit" class="source-submit" id="permSubmit">保存权限设置</button>
+          </div>
+          <div class="source-form-status" id="permFormStatus" role="status" aria-live="polite" aria-atomic="true"></div>
+        </form>
+      </section>
+
+      <!-- 思维链高亮：一种颜色对应多个关键词（纯文本匹配，不区分大小写）。
+           作用于「思考轨迹」与「深度思考」；GET / PUT /api/settings/highlight。 -->
+      <section class="settings-panel hl-settings-panel" id="settingsHighlightPanel" role="tabpanel"
+               aria-labelledby="settingsTabHighlight" hidden>
+        <header class="skill-settings-head">
+          <div>
+            <h4>思维链关键词高亮</h4>
+            <p>为每种颜色配置若干关键词，命中的词会在「思考轨迹」与「深度思考」中以该颜色高亮。
+               关键词用逗号或换行分隔，不区分大小写；同一个词出现在多组时，靠前的组生效。</p>
+          </div>
+          <span id="hlCountBadge">尚未读取</span>
+        </header>
+
+        <form class="hl-form" id="hlForm">
+          <div class="hl-groups" id="hlGroups"></div>
+          <button type="button" class="hl-add" id="hlAddGroup">＋ 添加颜色分组</button>
+
+          <div class="skill-install-foot">
+            <p>保存后立即生效，已显示的思考内容也会重新着色。</p>
+            <button type="submit" class="source-submit" id="hlSubmit">保存高亮设置</button>
+          </div>
+          <div class="source-form-status" id="hlFormStatus" role="status" aria-live="polite" aria-atomic="true"></div>
+        </form>
+      </section>
+
+      <section class="settings-panel" id="auth-security-panel" role="tabpanel"
+               aria-labelledby="settingsTabSecurity" hidden></section>
+
+      <!-- 子代理模型列表：每个模型附一段适用说明（+ 可选推理强度），整体写入主模型系统提示词，
+           主模型据此为 read / work 子代理挑选模型；GET / PUT /api/settings/subagent。 -->
+      <section class="settings-panel sa-settings-panel" id="settingsSubagentPanel" role="tabpanel"
+               aria-labelledby="settingsTabSubagent" hidden>
+        <header class="skill-settings-head">
+          <div>
+            <h4>子代理模型列表</h4>
+            <p>为子代理配置可选模型与适用说明。列表与说明会写入主模型的系统提示词，主模型调用只读（read）/
+               执行（work）子代理时据此挑选模型；不选模型时子代理沿用主模型，仅作最后回退。
+               分叉（fork）子代理始终沿用主模型与推理强度，以命中继承上下文的缓存。</p>
+          </div>
+          <span id="saCountBadge">尚未读取</span>
+        </header>
+
+        <form class="sa-form" id="saForm">
+          <div class="sa-rows" id="saRows"></div>
+          <button type="button" class="hl-add" id="saAddRow">＋ 添加子代理模型</button>
+
+          <div class="skill-install-foot">
+            <p>保存后从下一次请求起生效；列表顺序即主模型看到的顺序。</p>
+            <button type="submit" class="source-submit" id="saSubmit">保存子代理设置</button>
+          </div>
+          <div class="source-form-status" id="saFormStatus" role="status" aria-live="polite" aria-atomic="true"></div>
+        </form>
+      </section>
+
+      <!-- 对话标题：首条消息被接受后，后台用指定模型生成简短标题（GET / PUT /api/settings/title）。 -->
+      <section class="settings-panel title-settings-panel" id="settingsTitlePanel" role="tabpanel"
+               aria-labelledby="settingsTabTitle" hidden>
+        <header class="skill-settings-head">
+          <div>
+            <h4>自动标题模型</h4>
+            <p>新会话的第一条消息被接受后，在后台用这个模型生成一个简短标题；生成失败时保留默认标题，
+               手动改过的标题不会被覆盖。</p>
+          </div>
+          <span id="titleModelBadge">尚未读取</span>
+        </header>
+        <form class="perm-form title-form" id="titleForm">
+          <label class="perm-model-field is-active" id="titleModelField">
+            <span>标题生成模型</span>
+            <select id="titleModelSelect"></select>
+            <small>未设置时沿用该会话正在使用的模型。建议选择便宜、快速的模型；每次生成的用量计入该会话开销。</small>
+          </label>
+          <div class="skill-install-foot">
+            <p>保存后对之后的新会话生效。</p>
+            <button type="submit" class="source-submit" id="titleSubmit">保存标题设置</button>
+          </div>
+          <div class="source-form-status" id="titleFormStatus" role="status" aria-live="polite" aria-atomic="true"></div>
+        </form>
+      </section>
+    </section>
+  </div>
+
+  <!-- 模型选择弹窗（alert 式居中窗口）：由 app.js 从 GET /api/models 渲染表格
+       列：模型名（display_name + 注册名）/ 缓存命中 / 缓存未命中 / 输出 / 缓存写入 -->
+  <div class="model-dialog" id="modelDialog" role="dialog" aria-modal="true"
+       aria-labelledby="modelDialogTitle" hidden>
+    <div class="model-dialog-backdrop" data-model-close></div>
+    <div class="model-dialog-panel" role="document">
+      <header class="model-dialog-head">
+        <div>
+          <h3 class="model-dialog-title" id="modelDialogTitle">选择模型</h3>
+          <p class="model-dialog-sub">单价单位：元 / 百万 tokens · 按供应商分组</p>
+          <p class="model-dialog-lock" id="modelDialogLock" hidden>当前会话正在运行，暂不能切换模型（可查看，运行结束后再选择）。</p>
+        </div>
+        <button type="button" class="model-dialog-close" data-model-close aria-label="关闭弹窗">✕</button>
+      </header>
+      <div class="model-dialog-body" id="modelDialogBody"></div>
+      <footer class="model-dialog-foot">
+        <span class="model-dialog-foot-hint">点击行选择模型</span>
+        <button type="button" class="model-dialog-cancel" data-model-close>取消</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Token 组分账本：从右栏 ctx-block 投影至屏幕中心。
+       每行背景按该轮模型上下文上限切分 hit / miss / out，write 不参与占比。 -->
+  <div class="token-dialog" id="tokenDialog" role="alertdialog" aria-modal="true"
+       aria-labelledby="tokenDialogTitle" aria-describedby="tokenDialogSub" hidden>
+    <div class="token-dialog-backdrop" data-token-close></div>
+    <article class="token-dialog-panel" id="tokenDialogPanel">
+      <header class="token-dialog-head">
+        <div class="token-dialog-heading">
+          <h3 class="token-dialog-title" id="tokenDialogTitle">本会话 Token 组分</h3>
+          <p class="token-dialog-sub" id="tokenDialogSub">数值百分比按 Hit、Miss 与 Out 合计计算；背景按每轮模型上下文上限切分，缓存写入不参与占比。</p>
+        </div>
+        <button type="button" class="token-dialog-close" id="tokenDialogClose"
+                data-token-close aria-label="关闭 Token 组分明细">✕</button>
+      </header>
+      <div class="token-ledger-legend" aria-label="条形图图例">
+        <span><i class="is-hit"></i>Hit 缓存命中</span>
+        <span><i class="is-miss"></i>Miss 缓存未命中</span>
+        <span><i class="is-out"></i>Out 输出</span>
+        <span><i class="is-free"></i>上下文余量</span>
+      </div>
+      <div class="token-dialog-body" id="tokenDialogBody" tabindex="0"></div>
+      <footer class="token-dialog-foot">
+        <span id="tokenDialogCount">0 个模型轮次</span>
+        <span>数值单位：tokens · 开销单位：人民币</span>
+      </footer>
+    </article>
+  </div>
+
+  <!-- 工具调用详情：从被点击的调用胶囊投影至屏幕中心。
+       输入参数与原始 JSON 各自滚动，实时调用和历史回放共用此 Alert。 -->
+  <div class="tool-detail-dialog" id="toolDetailDialog" role="alertdialog" aria-modal="true"
+       aria-labelledby="toolDetailTitle" aria-describedby="toolDetailSummary" hidden>
+    <div class="tool-detail-backdrop" data-tool-detail-close></div>
+    <article class="tool-detail-panel" id="toolDetailPanel">
+      <header class="tool-detail-head">
+        <span class="tool-detail-glyph" aria-hidden="true">→</span>
+        <div class="tool-detail-heading">
+          <h3 class="tool-detail-title" id="toolDetailTitle">工具调用</h3>
+          <p class="tool-detail-meta" id="toolDetailMeta"></p>
+        </div>
+        <span class="tool-detail-status" id="toolDetailStatus" data-state="pending">执行中</span>
+        <button type="button" class="tool-detail-close" id="toolDetailClose"
+                data-tool-detail-close aria-label="关闭工具调用详情">✕</button>
+      </header>
+
+      <div class="tool-detail-body">
+        <section class="tool-detail-section tool-detail-input" aria-labelledby="toolDetailInputTitle">
+          <div class="tool-detail-section-head">
+            <span class="tool-detail-section-mark" aria-hidden="true"></span>
+            <h4 id="toolDetailInputTitle">输入参数</h4>
+          </div>
+          <dl class="tool-detail-params" id="toolDetailParams"></dl>
+        </section>
+
+        <div class="tool-detail-output">
+          <section class="tool-detail-section tool-detail-summary-section" aria-labelledby="toolDetailSummaryTitle">
+            <div class="tool-detail-section-head">
+              <span class="tool-detail-section-mark" aria-hidden="true"></span>
+              <h4 id="toolDetailSummaryTitle">结果简述</h4>
+            </div>
+            <p class="tool-detail-summary" id="toolDetailSummary">等待工具返回结果…</p>
+          </section>
+
+          <section class="tool-detail-section tool-detail-json-section" aria-labelledby="toolDetailJsonTitle">
+            <div class="tool-detail-section-head">
+              <span class="tool-detail-section-mark" aria-hidden="true"></span>
+              <h4 id="toolDetailJsonTitle">结果原始 JSON</h4>
+              <button type="button" class="wb-mini-btn" id="toolDetailViewToggle"
+                      aria-controls="toolDetailJson" aria-pressed="false" hidden>原始 JSON</button>
+              <span class="tool-detail-json-size" id="toolDetailJsonSize" aria-live="polite">原始结果：—</span>
+            </div>
+            <pre class="tool-detail-json" id="toolDetailJson" tabindex="0">等待工具返回结果…</pre>
+          </section>
+        </div>
+      </div>
+    </article>
+  </div>
+
+  <!-- 所有认证依赖自托管，加载顺序：密钥工具 → 门控 → 业务应用。 -->
+  <script src="{{ url_for('web.static', filename='vendor/marked.umd.js') }}" defer></script>
+  <script src="{{ url_for('web.static', filename='vendor/purify.min.js') }}" defer></script>
+  <script src="{{ url_for('web.static', filename='vendor/jsQR.js') }}" defer></script>
+  <script src="{{ url_for('web.static', filename='js/auth-keys.js') }}?v=1" defer></script>
+  <script src="{{ url_for('web.static', filename='js/auth.js') }}?v=1" defer></script>
+  <script src="{{ url_for('web.static', filename='js/genui-language.js') }}?v=1" defer></script>
+  <script src="{{ url_for('web.static', filename='js/genui.js') }}?v=2" defer></script>
+  <script src="{{ url_for('web.static', filename='vendor/katex/katex.min.js') }}?v=0.19.1" defer></script>
+  <!-- 工作台模块：纯函数 + 可复用组件（NyaWorkbench.*），app.js 负责编排 -->
+  <script src="{{ url_for('web.static', filename='js/wb/math.js') }}?v=1" defer></script>
+  <script src="{{ url_for('web.static', filename='js/wb/usage.js') }}?v=1" defer></script>
+  <script src="{{ url_for('web.static', filename='js/wb/slash.js') }}?v=1" defer></script>
+  <script src="{{ url_for('web.static', filename='js/wb/edit.js') }}?v=1" defer></script>
+  <script src="{{ url_for('web.static', filename='js/wb/files.js') }}?v=1" defer></script>
+  <script src="{{ url_for('web.static', filename='js/wb/attachments.js') }}?v=1" defer></script>
+  <script src="{{ url_for('web.static', filename='js/wb/rail.js') }}?v=2" defer></script>
+  <script src="{{ url_for('web.static', filename='js/wb/subagent.js') }}?v=2" defer></script>
+  <script src="{{ url_for('web.static', filename='js/wb/tool-output.js') }}?v=1" defer></script>
+  <script src="{{ url_for('web.static', filename='js/personalization.js') }}?v=9" defer></script>
+  <script src="{{ url_for('web.static', filename='js/app.js') }}?v=86" defer></script>
+</body>
+</html>

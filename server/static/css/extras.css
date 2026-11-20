@@ -1,0 +1,395 @@
+/* ============================================================
+   增量样式（style.css 之后加载）
+   1) 顶栏采样滑杆（温度 / top_p）
+   2) 每轮输出下方的耗时小字（总时长 / 首字 / TPS）
+   3) 右栏：缓存命中率、状态栏滚动条、计费飘字
+   4) 左栏会话分组徽标
+   5) 模型选择弹窗：供应商分组 / 运行中只读
+   6) 审批模型「建议拒绝」提示、拉取 /models 按钮
+   ============================================================ */
+
+/* ---------- 1. 采样滑杆（复用 .effort-* 的形态，连续刻度 + 「默认」态） ---------- */
+.controls {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.ctl-sampling .ctl-label {
+  white-space: nowrap;
+}
+
+.sampling-pop {
+  width: min(280px, calc(100vw - 2rem));
+}
+
+.sampling-slider {
+  --effort-track: linear-gradient(90deg, var(--cream-300), var(--mint-300));
+}
+
+.sampling-ctl .effort-btn .effort-dot {
+  background: var(--effort-gray);
+}
+
+.sampling-ctl .effort-btn.is-set .effort-dot {
+  background: var(--mint-300);
+}
+
+.sampling-ctl .effort-btn.is-set {
+  border-color: var(--mint-200);
+}
+
+.sampling-ctl .effort-name {
+  font-variant-numeric: tabular-nums;
+  min-width: 2.2em;
+  text-align: left;
+}
+
+.sampling-pop.is-set .effort-thumb-vis {
+  background: var(--mint-300);
+}
+
+/* 默认态：拇指灰、光带收起（拇指位置仍表示若点开后将使用的初值） */
+.sampling-pop:not(.is-set) .effort-track-fill {
+  opacity: 0.35;
+}
+
+.sampling-stops span:nth-child(2) {
+  text-align: center;
+}
+
+.sampling-foot {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.7rem;
+  margin-top: 0.7rem;
+}
+
+.sampling-note {
+  flex: 1;
+  margin: 0;
+  font-size: 0.68rem;
+  line-height: 1.5;
+  color: var(--brown-400);
+}
+
+.sampling-reset {
+  flex: none;
+  padding: 0.28rem 0.7rem;
+  border: 1px solid var(--cream-300);
+  border-radius: var(--radius-full);
+  background: var(--white);
+  color: var(--brown-600);
+  font-size: 0.72rem;
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+
+.sampling-reset:hover:not(:disabled) {
+  border-color: var(--mint-300);
+  background: var(--mint-50);
+}
+
+.sampling-reset:disabled,
+.sampling-ctl .effort-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.fast-option {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 44px;
+  color: var(--brown-700);
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.fast-option input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--mint-300);
+}
+
+/* PRiSM 的难度色仅用于主强度控件，不影响温度与 top_p。 */
+:root[data-theme="prism"] #effortCtl {
+  --effort-gray: #0958a9;
+  --effort-mint: #127041;
+  --effort-green: #ffde38;
+  --effort-teal: #bd243c;
+  --effort-blue: #7e38aa;
+  --effort-indigo: #fff;
+  --effort-purple: #f39820;
+}
+
+:root[data-theme="prism"] #effortPop {
+  width: min(560px, calc(100vw - 1.8rem));
+}
+
+:root[data-theme="prism"] #effortSlider {
+  --effort-track: linear-gradient(90deg,
+    var(--effort-gray) 0, var(--effort-gray) var(--eb1),
+    var(--effort-mint) var(--eb1), var(--effort-mint) var(--eb2),
+    var(--effort-green) var(--eb2), var(--effort-green) var(--eb3),
+    var(--effort-teal) var(--eb3), var(--effort-teal) var(--eb4),
+    var(--effort-blue) var(--eb4), var(--effort-blue) var(--eb5),
+    var(--effort-indigo) var(--eb5), var(--effort-indigo) var(--eb6),
+    var(--effort-purple) var(--eb6), var(--effort-purple) var(--eb7),
+    #ff8fa5 var(--eb7), #ffe078 97%, #8be4d2 100%);
+}
+:root[data-theme="prism"] #effortSlider::-webkit-slider-runnable-track { box-shadow: 0 0 0 1px #a57ac0; }
+:root[data-theme="prism"] #effortSlider::-moz-range-track { box-shadow: 0 0 0 1px #a57ac0; }
+
+:root[data-theme="prism"] #effortCtl :is(.effort-stops > span, #effortName) {
+  background: var(--difficulty-bg);
+  color: var(--difficulty-ink);
+  border: 1px solid var(--difficulty-border, transparent);
+  border-radius: 4px;
+  padding: .12rem .22rem;
+  font-weight: 700;
+  line-height: 1.25;
+  text-align: center;
+}
+:root[data-theme="prism"] #effortName { white-space: nowrap; }
+:root[data-theme="prism"] #effortPop .effort-stops { gap: .25rem; letter-spacing: 0; }
+:root[data-theme="prism"] #effortPop .effort-stops > span { min-width: 0; }
+
+:root[data-theme="prism"] #effortCtl :is(.effort-stops > span:nth-child(1), #effortBtn[data-step="1"] #effortName) { --difficulty-bg: #0958a9; --difficulty-ink: #fff; }
+:root[data-theme="prism"] #effortCtl :is(.effort-stops > span:nth-child(2), #effortBtn[data-step="2"] #effortName) { --difficulty-bg: #127041; --difficulty-ink: #fff; }
+:root[data-theme="prism"] #effortCtl :is(.effort-stops > span:nth-child(3), #effortBtn[data-step="3"] #effortName) { --difficulty-bg: #ffde38; --difficulty-ink: #322700; }
+:root[data-theme="prism"] #effortCtl :is(.effort-stops > span:nth-child(4), #effortBtn[data-step="4"] #effortName) { --difficulty-bg: #bd243c; --difficulty-ink: #fff; }
+:root[data-theme="prism"] #effortCtl :is(.effort-stops > span:nth-child(5), #effortBtn[data-step="5"] #effortName) { --difficulty-bg: #7e38aa; --difficulty-ink: #fff; }
+:root[data-theme="prism"] #effortCtl :is(.effort-stops > span:nth-child(6), #effortBtn[data-step="6"] #effortName) { --difficulty-bg: #fff; --difficulty-ink: #68248f; --difficulty-border: #7e38aa; }
+:root[data-theme="prism"] #effortCtl :is(.effort-stops > span:nth-child(7), #effortBtn[data-step="7"] #effortName) { --difficulty-bg: #f39820; --difficulty-ink: #352000; }
+:root[data-theme="prism"] #effortCtl :is(.effort-stops > span:nth-child(8), #effortBtn[data-step="8"] #effortName) { --difficulty-bg: linear-gradient(110deg, #ffadc3, #ffe078, #9cebd5, #a9c8ff); --difficulty-ink: #26204e; }
+
+:root[data-theme="prism"] #effortBtn[data-step="6"] .effort-dot { box-shadow: inset 0 0 0 1px #7e38aa; }
+:root[data-theme="prism"] #effortPop[data-step="6"] .effort-thumb-vis { border-color: #7e38aa; }
+:root[data-theme="prism"] #effortBtn[data-step="8"] .effort-dot,
+:root[data-theme="prism"] #effortPop[data-step="8"] .effort-thumb-vis {
+  background: linear-gradient(135deg, #ff8fa5, #ffe078, #8be4d2, #a9c8ff);
+}
+
+@media (max-width: 600px) {
+  :root[data-theme="prism"] #effortPop .effort-stops {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    font-size: .68rem;
+  }
+  :root[data-theme="prism"] #effortPop .effort-stops > span { padding-inline: .12rem; }
+}
+
+/* ---------- 2. 每轮输出耗时小字 ---------- */
+.round-timing {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem 0.85rem;
+  margin: 0.25rem 0 0.6rem;
+  padding-left: 0.1rem;
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+  color: var(--brown-400);
+  user-select: text;
+}
+
+.round-timing b {
+  font-weight: 500;
+  color: var(--brown-500);
+}
+
+/* ---------- 3. 右栏 ---------- */
+.ctx-hitrate {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.ctx-hitrate-value {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--mint-500);
+  white-space: nowrap;
+}
+
+.ctx-hitrate-value.is-low {
+  color: var(--brown-500);
+}
+
+/* 状态数据栏滚动条：与全站（.thread / .rail）一致的奶油圆角细条，悬停加深 */
+.agent-progress {
+  scrollbar-width: thin;
+  scrollbar-color: var(--cream-300) transparent;
+}
+
+.agent-progress::-webkit-scrollbar {
+  width: 6px;
+}
+
+.agent-progress::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.agent-progress::-webkit-scrollbar-thumb {
+  background: var(--cream-300);
+  border-radius: 5px;
+}
+
+.agent-progress::-webkit-scrollbar-thumb:hover {
+  background: var(--brown-300);
+}
+
+/* 状态栏内部可能出现的二级滚动区（代码框 / 长列表）同款 */
+.agent-progress * {
+  scrollbar-width: thin;
+  scrollbar-color: var(--cream-300) transparent;
+}
+
+/* 计费飘字：“+ ¥xxx”从开销金额处向上飘散淡出 */
+.ctx-cost {
+  position: relative;
+}
+
+.cost-float {
+  position: absolute;
+  right: 0;
+  bottom: 100%;
+  z-index: 5;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--mint-500);
+  text-shadow: 0 1px 6px rgba(126, 200, 184, 0.45);
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  animation: cost-float-up 1.6s ease-out forwards;
+}
+
+@keyframes cost-float-up {
+  0%   { opacity: 0;   transform: translateY(6px) scale(0.9); }
+  15%  { opacity: 1;   transform: translateY(-2px) scale(1.08); }
+  70%  { opacity: 0.95; }
+  100% { opacity: 0;   transform: translateY(-30px) scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cost-float { animation-duration: 0.01s; }
+}
+
+/* ---------- 4. 左栏会话次行：分组徽标 + 预览 + 时间 ---------- */
+.conv-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  margin-top: 0.05rem;
+}
+
+.conv-group-tag {
+  flex: none;
+  max-width: 7.5em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 0.45rem;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--mint-200);
+  background: var(--mint-50);
+  color: var(--mint-500);
+  font-size: 0.6rem;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+}
+
+.conv-group-tag.is-none {
+  border-color: var(--cream-300);
+  background: transparent;
+  color: var(--brown-400);
+}
+
+/* ---------- 5. 模型选择弹窗：供应商分组 + 运行中只读 ---------- */
+.model-table tbody tr.model-group-row,
+.model-table tbody tr.model-group-row:hover {
+  cursor: default;
+  background: var(--mint-50);
+}
+
+.model-group-row td {
+  padding: 0.45rem 0.6rem;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  color: var(--mint-500);
+  border-top: 1px solid var(--mint-200);
+}
+
+/* 首个分组标题紧贴表头：thead 已有 border-bottom，collapse 后两条线相邻，去掉上方的这条 */
+.model-table tbody tr.model-group-row:first-child td {
+  border-top: none;
+}
+
+.model-group-row small {
+  margin-left: 0.5rem;
+  font-weight: 400;
+  color: var(--brown-400);
+  letter-spacing: 0;
+}
+
+.model-dialog.is-readonly .model-row:not(.is-current) {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.model-dialog.is-readonly .model-row:hover {
+  background: inherit;
+}
+
+.model-dialog-lock {
+  margin: 0.35rem 0 0;
+  padding: 0.35rem 0.7rem;
+  border-radius: var(--radius-sm);
+  background: var(--yellow-50);
+  border: 1px solid var(--yellow-100);
+  font-size: 0.72rem;
+  color: var(--brown-600);
+}
+
+/* ---------- 6. 审批模型建议拒绝 / 拉取 /models ---------- */
+.confirm-review-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  padding: 0.5rem 0.7rem;
+  border-radius: var(--radius-sm);
+  background: var(--yellow-50);
+  border: 1px solid var(--yellow-200);
+}
+
+.confirm-review-badge {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--coral);
+}
+
+.source-fetch-models {
+  padding: 0.4rem 0.7rem;
+  font-size: 0.68rem;
+}
+
+.source-models-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.source-fetch-models:disabled {
+  cursor: progress;
+  opacity: 0.6;
+}

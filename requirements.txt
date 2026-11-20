@@ -1,0 +1,21 @@
+# Web service and persistence
+Flask>=3.0,<4
+Flask-SQLAlchemy>=3.0.5,<4
+SQLAlchemy>=2.0,<3
+
+# Client-key authentication (no client private keys on the server)
+cryptography>=44,<47
+webauthn>=2.7,<3
+filelock>=3.16,<4
+qrcode>=8,<9
+
+# HTTP client and terminal output
+requests>=2.31,<3
+colorama>=0.4.6,<1
+
+# Image replay downscaling (read_image history); falls back to originals if missing
+Pillow>=10,<13
+
+# Agent tools and built-in roles
+PyYAML>=6.0,<7
+markitdown[pdf,docx,pptx,xlsx]>=0.1.7,<0.2

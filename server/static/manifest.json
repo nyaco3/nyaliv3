@@ -1,0 +1,19 @@
+{
+  "name": "Nyaliv3 · Agent 控制台",
+  "short_name": "Nyaliv3",
+  "description": "Nyaliv3 Agent 工作台：选择场景开启新对话，历史会话随时回来继续。",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#FFF9F0",
+  "theme_color": "#FFF9F0",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/static/img/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
