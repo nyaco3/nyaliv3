@@ -259,25 +259,72 @@
   });
   observe(convList, syncRunDot, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
 
-  /* ---------- 软键盘：visualViewport ---------- */
+  /* ---------- iOS：禁止聚焦输入框时自动放大 ----------
+     iOS 10+ 的 Safari 会忽略 maximum-scale 对双指缩放的限制（用户仍可手动放大），
+     但会遵守它来阻止聚焦时的自动放大；Android 会把它当成禁止缩放，所以只对 iOS 加。 */
+  const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent)
+    || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  if (isIOS) {
+    const meta = document.querySelector('meta[name="viewport"]');
+    if (meta && !/maximum-scale/.test(meta.content)) meta.content += ", maximum-scale=1";
+  }
+
+  /* ---------- 视口：软键盘 + iOS 主屏幕模式底部空白 ---------- */
   const vv = window.visualViewport;
-  const rootStyle = document.documentElement.style;
+  const root = document.documentElement;
+  const rootStyle = root.style;
+  const standalone = navigator.standalone === true
+    || window.matchMedia("(display-mode: standalone)").matches;
+
+  function isEditable(node) {
+    if (!node || node === document.body) return false;
+    if (node.isContentEditable) return true;
+    if (node.tagName === "TEXTAREA" || node.tagName === "SELECT") return true;
+    return node.tagName === "INPUT"
+      && !/^(range|checkbox|radio|button|submit|reset|file|color|image)$/i.test(node.type);
+  }
+
   function syncViewport() {
-    if (!vv || !mq.matches || Math.abs((vv.scale || 1) - 1) > 0.01) {
+    const active = mq.matches && vv && Math.abs((vv.scale || 1) - 1) <= 0.01;
+    /* 软键盘：焦点在输入控件上，且可视视口明显矮于布局视口 */
+    const keyboard = !!(active && isEditable(document.activeElement)
+      && root.clientHeight - vv.height > 120);
+    root.classList.toggle("m-kb", keyboard);
+    if (keyboard) {
+      rootStyle.setProperty("--m-vvh", Math.round(vv.height) + "px");
+      rootStyle.setProperty("--m-vvtop", Math.max(0, Math.round(vv.offsetTop)) + "px");
+    } else {
       rootStyle.removeProperty("--m-vvh");
       rootStyle.removeProperty("--m-vvtop");
-      return;
     }
-    rootStyle.setProperty("--m-vvh", Math.round(vv.height) + "px");
-    rootStyle.setProperty("--m-vvtop", Math.max(0, Math.round(vv.offsetTop)) + "px");
+
+    /* 主屏幕模式 + black-translucent：iOS 报告的布局视口比屏幕短约一个状态栏，
+       fixed 元素贴不到屏幕底边。按屏幕尺寸测出差值写入 --m-gap，CSS 据此向下补齐；
+       差值不在合理范围（分屏、旧系统已正常等）时不做任何修正。 */
+    let gap = 0;
+    if (mq.matches && standalone && !keyboard && window.screen) {
+      const landscape = window.innerWidth > window.innerHeight;
+      const full = landscape
+        ? Math.min(screen.width, screen.height)
+        : Math.max(screen.width, screen.height);
+      const diff = Math.round(full - root.clientHeight);
+      if (diff > 0 && diff <= 100) gap = diff;
+    }
+    if (gap) rootStyle.setProperty("--m-gap", gap + "px");
+    else rootStyle.removeProperty("--m-gap");
+
     /* 键盘收起后 iOS 偶尔把文档停在偏移处：复位 */
-    if (vv.offsetTop === 0 && (window.scrollY || window.pageYOffset)) window.scrollTo(0, 0);
+    if (!keyboard && (window.scrollY || window.pageYOffset)) window.scrollTo(0, 0);
   }
   const scheduleViewport = rafBatch(syncViewport);
   if (vv) {
     vv.addEventListener("resize", scheduleViewport);
     vv.addEventListener("scroll", scheduleViewport);
   }
+  window.addEventListener("resize", scheduleViewport);
+  window.addEventListener("orientationchange", () => setTimeout(scheduleViewport, 300));
+  document.addEventListener("focusin", scheduleViewport);
+  document.addEventListener("focusout", () => setTimeout(scheduleViewport, 50));
 
   applyMode();
   syncTitle();

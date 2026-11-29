@@ -29,7 +29,7 @@
   <link rel="stylesheet" href="{{ url_for('web.static', filename='css/cloudbell.css') }}?v=5">
   <link rel="stylesheet" href="{{ url_for('web.static', filename='css/prism.css') }}?v=7">
   <!-- 手机布局（≤760px 或横屏矮视口）：统一在最后加载，覆盖前面所有桌面规则 -->
-  <link rel="stylesheet" href="{{ url_for('web.static', filename='css/mobile.css') }}?v=1">
+  <link rel="stylesheet" href="{{ url_for('web.static', filename='css/mobile.css') }}?v=2">
 </head>
 <body>
   <div id="auth-root" hidden></div>
@@ -87,7 +87,6 @@
       <div class="controls" id="topControls">
         <!-- 手机：参数面板（底部弹层）标题栏；桌面隐藏 -->
         <div class="m-only m-sheet-head">
-          <span class="m-sheet-grab" aria-hidden="true"></span>
           <strong class="m-sheet-title">模型参数</strong>
           <button type="button" class="m-sheet-close" id="mParamsClose" aria-label="关闭模型参数">
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"></path></svg>
@@ -1151,6 +1150,6 @@
   <script src="{{ url_for('web.static', filename='js/wb/tool-output.js') }}?v=1" defer></script>
   <script src="{{ url_for('web.static', filename='js/personalization.js') }}?v=9" defer></script>
   <script src="{{ url_for('web.static', filename='js/app.js') }}?v=86" defer></script>
-  <script src="{{ url_for('web.static', filename='js/mobile.js') }}?v=1" defer></script>
+  <script src="{{ url_for('web.static', filename='js/mobile.js') }}?v=2" defer></script>
 </body>
 </html>

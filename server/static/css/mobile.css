@@ -24,16 +24,40 @@
     overscroll-behavior: none;
   }
 
-  /* 高度跟随 visualViewport（mobile.js 写入 --m-vvh / --m-vvtop）：
-     iOS 弹出键盘时布局视口不收缩，用可视视口高度把输入框托在键盘上方 */
+  /* --m-gap（mobile.js 测量）：iOS 主屏幕 Web App + black-translucent 状态栏时，
+     系统报告的视口比实际屏幕短约一个状态栏高度，fixed 的 bottom:0 / 100dvh 会在屏幕底部留下空白。
+     所有贴底的全屏元素都向下多延伸这一截；其它环境下 --m-gap 不设置，按 0 处理。 */
   .app {
     position: fixed;
     left: 0;
     right: 0;
-    top: var(--m-vvtop, 0px);
-    height: 100vh;
-    height: var(--m-vvh, 100dvh);
+    top: 0;
+    bottom: calc(0px - var(--m-gap, 0px));
+    height: auto;
   }
+
+  /* 软键盘弹出（html.m-kb）：高度改用可视视口，把输入框托在键盘上方 */
+  html.m-kb .app {
+    top: var(--m-vvtop, 0px);
+    bottom: auto;
+    height: var(--m-vvh, 100%);
+  }
+
+  .m-scrim,
+  .rail,
+  .agent-rail,
+  .controls,
+  .source-dialog,
+  .model-dialog,
+  .sheet-overlay,
+  .token-dialog,
+  .tool-detail-dialog,
+  .cwd-picker-overlay,
+  #auth-root {
+    bottom: calc(0px - var(--m-gap, 0px));
+  }
+
+
 
   .shell {
     display: flex;
@@ -228,9 +252,15 @@
   }
 
   .conv-group-trigger,
-  .conv-group-add,
   .conv-search input {
     min-height: 2.5rem;
+  }
+
+  /* 新建分组：放大为 40px 正圆（只设 min-height 会被拉成竖椭圆） */
+  .conv-group-add {
+    flex: none;
+    width: 2.5rem;
+    height: 2.5rem;
   }
 
   /* ---------- 5. 右抽屉：Agent 工作台 ---------- */
@@ -352,25 +382,14 @@
     transition: transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
+  /* 不画「拖拽条」：弹层不支持下拉收起，避免误导；关闭走 × / 遮罩 / Esc */
   .m-sheet-head {
-    position: relative;
     display: flex;
     align-items: center;
     justify-content: space-between;
     order: 0;
-    padding: 0.9rem 0 0.1rem 0.2rem;
+    padding: 0.55rem 0 0.1rem 0.2rem;
     color: var(--brown-800);
-  }
-
-  .m-sheet-grab {
-    position: absolute;
-    top: 0.1rem;
-    left: 50%;
-    width: 2.4rem;
-    height: 0.28rem;
-    margin-left: -1.2rem;
-    border-radius: 999px;
-    background: var(--cream-300);
   }
 
   .m-sheet-title {
@@ -445,10 +464,16 @@
     --thread-w: 100%;
   }
 
+  /* 正文只允许纵向滚动；表格 / 公式 / 代码等宽内容在各自块内横向滚动 */
   .thread {
+    overflow-x: hidden;
     padding: 0.9rem max(0.8rem, env(safe-area-inset-right)) 0.6rem max(0.8rem, env(safe-area-inset-left));
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
+  }
+
+  .thread > * {
+    max-width: 100%;
   }
 
   .msg-user .msg-inner {
@@ -472,13 +497,35 @@
     grid-template-columns: 1fr;
   }
 
-  /* ---------- 8. 输入云朵 ---------- */
+  /* ---------- 8. 输入框 ---------- */
+  /* aspect-ratio 必须清掉：桌面云朵贴图锁定 957:174，WebKit 会把 min-height 经宽高比
+     换算成 min-width（≈770px），输入框因此冲出屏幕右侧 */
   .composer {
     width: auto;
+    aspect-ratio: auto;
     margin: 0 max(0.55rem, env(safe-area-inset-right)) max(0.5rem, env(safe-area-inset-bottom)) max(0.55rem, env(safe-area-inset-left));
     min-height: 8.75rem; /* 16px 字号下文本区至少容纳两行 */
     padding: 0.9rem 0.6rem 4.1rem;
     box-shadow: none;
+  }
+
+  /* 经典主题的云朵贴图按固定比例绘制，拉伸到手机比例会变形：手机端统一换成纯色圆角卡片
+     （深色 / Cloudbell / PRiSM 本来就不用贴图，各自的规则优先级更高，不受影响） */
+  .composer::before {
+    background-image: none;
+    background-color: var(--card-bg);
+    border: 1px solid var(--cream-300);
+    border-radius: 22px;
+    filter: drop-shadow(0 4px 14px rgba(93, 78, 55, 0.1));
+  }
+
+  .composer:focus-within::before {
+    border-color: var(--mint-300);
+    filter: drop-shadow(0 4px 16px rgba(113, 129, 126, 0.18));
+  }
+
+  .composer-star {
+    display: none;
   }
 
   .composer textarea {
@@ -507,7 +554,7 @@
 
   .composer-tools {
     left: 1.2rem;
-    right: 7.2rem;
+    right: 6.2rem;
   }
 
   .composer .model-picker-btn {
@@ -517,7 +564,6 @@
 
   .composer .btn-send { width: 4.4rem; right: 1rem; }
   .composer .btn-stop { right: 1rem; }
-  .composer-star { right: 5.5rem; }
 
   .composer-chips {
     left: 0.9rem;
@@ -599,6 +645,54 @@
   .token-dialog,
   .tool-detail-dialog {
     padding: max(0.6rem, env(safe-area-inset-top)) 0.5rem max(0.6rem, env(safe-area-inset-bottom));
+  }
+
+  /* Token 组分：桌面是 6 列宽表（min-width 860px），手机改为两行——
+     第一行回复摘要占满，第二行 Hit / Miss / Out / Write / 开销 五等分；只纵向滚动 */
+  .token-dialog-body {
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  .token-ledger {
+    min-width: 0;
+  }
+
+  .token-ledger-grid {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 0.4rem 0.35rem;
+  }
+
+  .token-ledger-copy {
+    grid-column: 1 / -1;
+  }
+
+  .token-ledger-columns span:first-child {
+    display: none;
+  }
+
+  .token-ledger-columns,
+  .token-ledger-row {
+    padding-inline: 0.6rem;
+  }
+
+  .token-ledger-metric strong {
+    font-size: 0.76rem;
+  }
+
+  .token-ledger-metric small {
+    font-size: 0.56rem;
+  }
+
+  /* 工作目录选择器：随全屏遮罩铺满（原规则 100dvh 在 iOS 主屏幕模式下偏短） */
+  .cwd-picker {
+    height: 100%;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .cwd-picker-close {
+    top: calc(1rem + env(safe-area-inset-top, 0px));
   }
 
   /* ---------- 10. 主题微调 ---------- */
