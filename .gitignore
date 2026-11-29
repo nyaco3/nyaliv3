@@ -33,4 +33,8 @@ venv/
 /artifacts/
 /tests/artifacts/
 *.log
+
+# Build artifacts (build_deploy.py)
+dist/
+*.zip
 /server/static/fonts/

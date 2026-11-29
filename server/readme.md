@@ -46,12 +46,40 @@ python build_deploy.py                     # 输出 dist/nyaliv3-deploy.zip
 
 ## 启动
 
+在项目根目录安装依赖并启动本地模式：
+
 ```bash
-pip install -r server/requirements.txt
-python -m server          # 监听 0.0.0.0:5002
+python -m pip install -r requirements.txt
+python -m server  # 默认仅监听 127.0.0.1:5002，本地免认证
 ```
 
-浏览器访问 `http://127.0.0.1:5002` 即可打开对话控制台。
+浏览器访问 `http://127.0.0.1:5002`。不要通过反向代理或端口转发暴露本地模式。
+
+### 生产部署：HTTPS 反向代理
+
+让后端监听回环地址，由反向代理提供 HTTPS。将示例域名换成浏览器实际访问的域名：
+
+```bash
+python -m server --mode authenticated --host 127.0.0.1 --port 5002 \
+  --origin https://agent.example.com
+```
+
+Nginx 在 HTTPS 站点中转发到后端，并保留公开请求的 `Host`：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:5002;
+    proxy_set_header Host $http_host;
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+}
+```
+
+`host_forbidden` 表示后端收到的 `Host` 不在 `--origin` 对应的允许列表中。
+检查实际运行的启动参数，以及代理是否把 `Host` 改成了后端地址。若公开入口使用非默认端口（如 `8443`），
+`--origin` 也必须带该端口（如 `https://agent.example.com:8443`），而不是后端监听端口 `5002`。
+生效后可访问 `https://agent.example.com/api/auth/status` 确认不再返回 `host_forbidden`。
+认证登记与恢复见 [认证使用指南](../docs/authentication-usage.md)（完整版仓库）。
 
 也可作为模块集成到其他 Flask 应用：
 
