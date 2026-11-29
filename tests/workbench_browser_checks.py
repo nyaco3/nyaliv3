@@ -23,7 +23,7 @@ import sys
 import tempfile
 import time
 import traceback
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from urllib.request import urlopen
 
 from playwright.sync_api import expect, sync_playwright
@@ -35,6 +35,10 @@ TITLE_MAIN = '工作台冒烟 · 主会话'
 TITLE_MATH = '公式与分组 · 学习'
 TITLE_BLANK = '空白冒烟会话'
 TITLE_OHOS = '旧编译 Agent（只读历史）'
+TITLE_LONG = '长历史分页 · 冒烟'
+TOOL_TAIL = 'WB_TOOL_TAIL_'    # 与 workbench_smoke_server.LONG_TOOL_TAIL 一致
+
+
 def make_png(size=24):
     """生成一张真实的 RGB 渐变 PNG（标准库实现，不依赖 Pillow）。"""
     def chunk(tag, data):
@@ -257,7 +261,7 @@ def polish_mobile_editor(c: Ctx):
 @check
 def groups_single_popover(c: Ctx):
     page = c.page
-    expect(page.locator('#convList .conv-item')).to_have_count(4)
+    expect(page.locator('#convList .conv-item')).to_have_count(5)
     page.locator('#convGroupTrigger').click()
     pop = page.locator('#convGroupPop')
     expect(pop).to_be_visible()
@@ -270,7 +274,7 @@ def groups_single_popover(c: Ctx):
     expect(page.locator('#convList .conv-item')).to_have_count(1)
     expect(page.locator('#convList')).to_contain_text(TITLE_MATH)
     page.locator('#groupBackBtn').click()
-    expect(page.locator('#convList .conv-item')).to_have_count(4)
+    expect(page.locator('#convList .conv-item')).to_have_count(5)
 
 
 @check
@@ -780,6 +784,352 @@ def edit_cancel_then_confirm(c: Ctx):
     assert not {'messages', 'content', 'timezone_offset'} & retry.keys()
     c.wait_idle()
     assert snapshot() == after
+
+# ------------------------------------------------------------ 长历史分页（绝对序号）
+
+def long_head(c: Ctx):
+    """服务端当前最近页的真实游标 (history_start, history_total, history_revision)。"""
+    head = c.api(f'/api/conversations/{c.ids["long"]}/history')['conversation']
+    return head['history_start'], head['history_total'], head['history_revision']
+
+
+def user_indices(c: Ctx):
+    """当前已挂载的用户气泡的绝对序号（data-message-index）。"""
+    return c.page.locator('.msg-user').evaluate_all('(nodes) => nodes.map((n) => Number(n.dataset.messageIndex))')
+
+
+def history_queries(c: Ctx, since):
+    """since 之后页面发出的 GET /history?…（不含 /history/<n> 详情）的查询参数。"""
+    found = []
+    for method, url, _ in c.requests[since:]:
+        parts = urlparse(url)
+        if method == 'GET' and re.fullmatch(r'/api/conversations/[^/]+/history', parts.path):
+            found.append({k: v[0] for k, v in parse_qs(parts.query).items()})
+    return found
+
+
+def detail_requests(c: Ctx, since):
+    """since 之后页面发出的 GET /history/<ordinal>?revision=R 单条详情请求 → [(ordinal, revision)]。"""
+    found = []
+    for method, url, _ in c.requests[since:]:
+        parts = urlparse(url)
+        hit = re.fullmatch(r'/api/conversations/[^/]+/history/(\d+)', parts.path)
+        if method == 'GET' and hit:
+            found.append((int(hit.group(1)), parse_qs(parts.query).get('revision', [None])[0]))
+    return found
+
+
+def full_conversation_gets(c: Ctx, since):
+    cid = c.ids['long']
+    return [url for method, url, _ in c.requests[since:]
+            if method == 'GET' and urlparse(url).path == f'/api/conversations/{cid}']
+
+
+def is_chat_post(request):
+    return request.url.endswith('/api/chat') and request.method == 'POST'
+
+
+def is_history_get(request, **expect):
+    """匹配 GET /history?… 且查询参数包含给定键值（值用字符串比较）。"""
+    parts = urlparse(request.url)
+    if request.method != 'GET' or not re.fullmatch(r'/api/conversations/[^/]+/history', parts.path):
+        return False
+    query = {k: v[0] for k, v in parse_qs(parts.query).items()}
+    return all(query.get(k) == str(v) for k, v in expect.items())
+
+
+def reset_history_ui(c: Ctx):
+    """上一个检查失败时可能留下工具详情弹窗，会拦截后续点击。"""
+    if c.page.locator('#toolDetailDialog').is_visible():
+        c.page.keyboard.press('Escape')
+        expect(c.page.locator('#toolDetailDialog')).to_be_hidden()
+
+
+def open_tool_detail(c: Ctx, call_id):
+    chip = c.page.locator(f'.tool-chip[data-call-id="{call_id}"]')
+    expect(chip).to_have_count(1)
+    chip.scroll_into_view_if_needed()
+    chip.click()
+    dialog = c.page.locator('#toolDetailDialog')
+    expect(dialog).to_be_visible()
+    # 弹窗在下一帧才加 show；在此之前按 Esc 会被随后的 rAF 重新打开，须等动画态就绪。
+    expect(dialog).to_have_class(re.compile(r'\bshow\b'))
+
+
+def close_tool_detail(c: Ctx):
+    c.page.keyboard.press('Escape')
+    expect(c.page.locator('#toolDetailDialog')).to_be_hidden()
+
+
+def climb_to(c: Ctx, ordinal, timeout=25.0):
+    """真实上滚手势（鼠标滚轮）直到目标用户回合被渐进挂载。"""
+    page = c.page
+    page.locator('#thread').hover()
+    target = page.locator(f'.msg-user[data-message-index="{ordinal}"]')
+
+    def step():
+        if target.count() == 1:
+            return True
+        page.mouse.wheel(0, -1500)
+        return False
+
+    c.poll(step, timeout, f'上滚挂载序号 {ordinal} 的回合')
+    target.scroll_into_view_if_needed()
+
+
+def edit_user(c: Ctx, ordinal, text):
+    page = c.page
+    bubble = page.locator(f'.msg-user[data-message-index="{ordinal}"]')
+    expect(bubble).to_have_count(1)
+    bubble.locator('.response-action-edit').click()
+    editor = page.locator('.user-edit')
+    expect(editor).to_be_visible()
+    editor.locator('.user-edit-input').fill(text)
+    editor.get_by_role('button', name='确定').click()
+    with page.expect_request(is_chat_post) as info:
+        editor.get_by_role('button', name='确认发送').click()
+    return json.loads(info.value.post_data)
+
+
+def load_older_by_click(c: Ctx, before, revision):
+    """点击顶部「加载更早的消息」：断言请求游标与响应窗口，返回响应里的 conversation。"""
+    button = c.page.locator('.history-older-btn')
+    expect(button).to_be_visible()
+    expect(button).to_have_text('加载更早的消息')
+    expect(button).to_be_enabled()
+    with c.page.expect_response(lambda r: is_history_get(r.request, before=before, revision=revision)) as info:
+        button.click()
+    assert info.value.status == 200, info.value.status
+    data = info.value.json()['conversation']
+    assert data['history_mode'] == 'page' and data['history_revision'] == revision, data.get('history_mode')
+    assert data['history_start'] + len(data['messages']) == before, (data['history_start'], before)
+    return data
+
+
+@check
+def history_open_latest_page_and_lazy_detail(c: Ctx):
+    page, cid = c.page, c.ids['long']
+    reset_history_ui(c)
+    start, total, revision = long_head(c)
+    assert 0 < start < total and start % 4 == 0, (start, total)
+    mark = len(c.requests)
+    c.open_conv(TITLE_LONG)
+    # 打开只取最近一页：无 before / since 游标，不读完整会话，也不预取任何单条详情。
+    queries = history_queries(c, mark)
+    assert queries and all(set(q) == set() for q in queries), queries
+    assert not full_conversation_gets(c, mark), '打开长会话不应读取完整历史'
+    assert not detail_requests(c, mark), '打开时不应预取工具详情'
+    assert user_indices(c) == list(range(start, total, 4)), (user_indices(c), start, total)
+    expect(page.locator('#thread')).not_to_contain_text(f'长历史第 {start // 4 - 1:02d} 轮提问')
+    expect(page.locator('#thread')).to_contain_text(f'长历史第 {total // 4 - 1:02d} 轮提问')
+    button = page.locator('.history-older-btn')
+    expect(button).to_be_visible()
+    expect(button).to_have_text('加载更早的消息')
+    # 打开后落在底部；末回合操作条在运行状态查证后才出现（约 42px，当前不会再补滚动），故允许一个操作条高度的余量。
+    c.poll(lambda: page.locator('#thread').evaluate(
+        'n => n.scrollHeight - n.scrollTop - n.clientHeight') <= 64, desc='打开后定位到底部')
+    c.shot('history-latest-page')
+    # 预览之外的内容不在页面里。服务端对非 App Block 回执的 tool 消息一律 detail_deferred（含短结果），
+    # 因此短结果同样是点击才取：序号 4*12+2 = 50。
+    assert TOOL_TAIL not in page.locator('#thread').inner_text()
+    mark = len(c.requests)
+    with page.expect_request(lambda r: r.method == 'GET' and urlparse(r.url).path.endswith('/history/50')):
+        open_tool_detail(c, 'long-call-12')
+    expect(page.locator('#toolDetailJson')).to_contain_text('SHORT_RESULT_12')
+    assert detail_requests(c, mark) == [(50, str(revision))], detail_requests(c, mark)
+    close_tool_detail(c)
+    mark = len(c.requests)
+    # 长结果：点击详情才读取 /history/<绝对序号>?revision=R，序号 = 窗口起点 + 本地下标。
+    last_ordinal = 4 * (total // 4 - 1) + 2
+    with page.expect_request(lambda r: r.method == 'GET' and urlparse(r.url).path.endswith(f'/history/{last_ordinal}')) as info:
+        open_tool_detail(c, f'long-call-{total // 4 - 1}')
+    assert parse_qs(urlparse(info.value.url).query) == {'revision': [str(revision)]}, info.value.url
+    expect(page.locator('#toolDetailJson')).to_contain_text(f'{TOOL_TAIL}{total // 4 - 1:02d}')
+    assert detail_requests(c, mark) == [(last_ordinal, str(revision))], detail_requests(c, mark)
+    c.shot('history-lazy-detail')
+    close_tool_detail(c)
+    # 再次打开同一卡片复用已加载结果，不重复请求。
+    open_tool_detail(c, f'long-call-{total // 4 - 1}')
+    expect(page.locator('#toolDetailJson')).to_contain_text(f'{TOOL_TAIL}{total // 4 - 1:02d}')
+    assert len(detail_requests(c, mark)) == 1, detail_requests(c, mark)
+    close_tool_detail(c)
+
+
+@check
+def history_older_prepend_click_and_wheel(c: Ctx):
+    page, cid = c.page, c.ids['long']
+    reset_history_ui(c)
+    start, total, revision = long_head(c)
+    assert (start, total) == (36, 56), (start, total)   # 新种子：56 条 → 页起点 36 → 16 → 0（本检查须先于会改动历史的检查）
+    c.open_conv(TITLE_LONG)
+    thread = page.locator('#thread')
+    # 1) 点击：回到顶部后点「加载更早的消息」，请求游标是 (before=窗口起点, revision)。
+    thread.evaluate('(n) => { n.scrollTop = 0; }')   # CSS 为 smooth：等动画真正到顶
+    c.poll(lambda: thread.evaluate('(n) => n.scrollTop') == 0, desc='滚到顶部')
+    page.wait_for_timeout(200)
+    anchor = page.locator(f'.msg-user[data-message-index="{start}"]')
+    before_y = anchor.bounding_box()['y'] - thread.bounding_box()['y']
+    mark = len(c.requests)
+    data = load_older_by_click(c, start, revision)
+    older_start = data['history_start']
+    assert older_start == start - 20 and len(data['messages']) == 20, (older_start, len(data['messages']))
+    assert [m['role'] for m in data['messages']][0] == 'user'
+    assert sum(1 for q in history_queries(c, mark) if q.get('before') == str(start)) == 1
+    # 只挂载一个更早回合；原先的首个回合位置不跳动（scrollTop 补偿）。
+    c.poll(lambda: user_indices(c)[0] == start - 4, desc='更早的一个回合已挂载')
+    page.wait_for_timeout(300)
+    assert user_indices(c) == list(range(start - 4, total, 4)), user_indices(c)
+    after_y = anchor.bounding_box()['y'] - thread.bounding_box()['y']
+    assert abs(after_y - before_y) <= 6, (before_y, after_y)
+    c.shot('history-older-prepended')
+    # 2) 前插后的详情序号仍是绝对序号：新页回合与原最近页回合都保持正确。
+    mark = len(c.requests)
+    older_ordinal = 4 * (start // 4 - 1) + 2
+    open_tool_detail(c, f'long-call-{start // 4 - 1}')
+    expect(page.locator('#toolDetailJson')).to_contain_text(f'{TOOL_TAIL}{start // 4 - 1:02d}')
+    close_tool_detail(c)
+    latest = total // 4 - 1
+    open_tool_detail(c, f'long-call-{latest}')
+    expect(page.locator('#toolDetailJson')).to_contain_text(f'{TOOL_TAIL}{latest:02d}')
+    close_tool_detail(c)
+    assert detail_requests(c, mark) == [(older_ordinal, str(revision)), (4 * latest + 2, str(revision))], \
+        detail_requests(c, mark)
+    # 3) 上滚手势：滚轮连续上滚，挂完内存回合后自动拉取下一页（一次且仅一次），直到起点 0。
+    mark = len(c.requests)
+    climb_to(c, 0)
+    queries = [q for q in history_queries(c, mark) if 'before' in q]
+    assert older_start == 16 and [q['before'] for q in queries] == ['16'], (older_start, queries)
+    assert all(q['revision'] == str(revision) for q in queries), queries
+    expect(page.locator('.history-older-btn')).to_be_hidden()
+    assert user_indices(c) == sorted(set(user_indices(c))), '前插后气泡序号应严格递增且不重复'
+    assert user_indices(c)[0] == 0
+    expect(page.locator('#thread')).to_contain_text('长历史第 00 轮提问')
+    # 最早回合的详情：序号 2，不受前面多次前插影响。
+    mark = len(c.requests)
+    open_tool_detail(c, 'long-call-0')
+    expect(page.locator('#toolDetailJson')).to_contain_text(f'{TOOL_TAIL}00')
+    close_tool_detail(c)
+    assert detail_requests(c, mark) == [(2, str(revision))], detail_requests(c, mark)
+    c.shot('history-oldest')
+
+
+@check
+def history_append_delta_with_nonzero_offset(c: Ctx):
+    page, cid = c.page, c.ids['long']
+    reset_history_ui(c)
+    start, total, revision = long_head(c)
+    assert start > 0
+    c.open_conv(TITLE_LONG)
+    assert user_indices(c) == list(range(start, total, 4)), (user_indices(c), start, total)
+    mark = len(c.requests)
+    page.locator('#input').fill('增量追加验证一')
+    with page.expect_response(lambda r: is_history_get(r.request, since_revision=revision, start=start)) as resp:
+        with page.expect_request(is_chat_post) as req:
+            page.locator('#sendBtn').click()
+    body = json.loads(req.value.post_data)
+    assert body['operation'] == 'append' and 'message_index' not in body, body
+    assert body['expected_history_revision'] == revision and body['content'] == '增量追加验证一'
+    c.wait_idle()
+    delta = resp.value.json()['conversation']
+    assert (delta['history_mode'], delta['history_start'], delta['history_total']) == ('delta', total, total + 2), delta
+    assert [m['role'] for m in delta['messages']] == ['user', 'assistant'], delta['messages']
+    assert delta['messages'][0]['content'] == '增量追加验证一'
+    # 窗口起点不变、尾部追加；没有读取完整会话，也没有退回最近页重置。
+    assert user_indices(c) == list(range(start, total, 4)) + [total], user_indices(c)
+    expect(page.locator('.msg-assistant').last).to_contain_text('正文：增量追加验证一')
+    assert not full_conversation_gets(c, mark)
+    assert all('since_revision' in q for q in history_queries(c, mark)), history_queries(c, mark)
+    stored = c.conv(cid)
+    assert len(stored['messages']) == total + 2 and stored['messages'][total]['content'] == '增量追加验证一'
+    assert stored['history_revision'] == delta['history_revision']
+    c.shot('history-append-delta')
+    # 追加后更早分页使用新版本；前插后的第二次追加，增量游标 start 为新的窗口起点。
+    data = load_older_by_click(c, start, stored['history_revision'])
+    assert data['history_start'] == start - 20
+    revision2 = stored['history_revision']
+    mark = len(c.requests)
+    page.locator('#input').fill('增量追加验证二')
+    with page.expect_response(lambda r: is_history_get(r.request, since_revision=revision2, start=start - 20)) as resp2:
+        page.locator('#sendBtn').click()
+    c.wait_idle()
+    delta2 = resp2.value.json()['conversation']
+    assert (delta2['history_mode'], delta2['history_start'], delta2['history_total']) == ('delta', total + 2, total + 4), delta2
+    assert user_indices(c)[-2:] == [total, total + 2], user_indices(c)
+    assert min(user_indices(c)) >= start - 4
+    expect(page.locator('.msg-assistant').last).to_contain_text('正文：增量追加验证二')
+    assert not full_conversation_gets(c, mark)
+    assert len(c.conv(cid)['messages']) == total + 4
+
+
+@check
+def history_edit_regen_absolute_index_in_offset_window(c: Ctx):
+    page, cid = c.page, c.ids['long']
+    reset_history_ui(c)
+    start, total, _ = long_head(c)
+    assert start > 0
+    c.open_conv(TITLE_LONG)
+    indices = user_indices(c)
+    target = indices[len(indices) // 2]
+    assert target > start + 4, (target, start)   # 本地下标与绝对序号明显不同
+    before = [(m['role'], m['content']) for m in c.conv(cid)['messages']]
+    assert before[target][0] == 'user'
+    body = edit_user(c, target, '偏移窗口里的编辑')
+    assert body['operation'] == 'edit' and body['message_index'] == target, (body['message_index'], target, start)
+    assert body['content'] == '偏移窗口里的编辑' and 'messages' not in body
+    c.wait_idle()
+    after = [(m['role'], m['content']) for m in c.conv(cid)['messages']]
+    assert len(after) == target + 2 and after[:target] == before[:target], (len(after), target)
+    assert after[target] == ('user', '偏移窗口里的编辑')
+    assert user_indices(c)[-1] == target and user_indices(c)[0] >= start
+    expect(page.locator('.msg-assistant').last).to_contain_text('正文：偏移窗口里的编辑')
+    revision = c.conv(cid)['history_revision']
+    with page.expect_request(is_chat_post) as info:
+        page.locator('.response-action-retry').last.click()
+    retry = json.loads(info.value.post_data)
+    assert retry['operation'] == 'regenerate' and retry['message_index'] == target + 1, (retry, target)
+    assert retry['expected_history_revision'] == revision
+    assert not {'messages', 'content', 'timezone_offset'} & retry.keys()
+    c.wait_idle()
+    assert [(m['role'], m['content']) for m in c.conv(cid)['messages']] == after
+    c.shot('history-edit-regen-window')
+
+
+@check
+def history_edit_regen_absolute_index_after_prepend(c: Ctx):
+    page, cid = c.page, c.ids['long']
+    reset_history_ui(c)
+    start, total, revision = long_head(c)
+    assert start >= 24, (start, total)
+    c.open_conv(TITLE_LONG)
+    data = load_older_by_click(c, start, revision)
+    new_start = data['history_start']
+    assert new_start == start - 20 and new_start > 0
+    climb_to(c, new_start)              # 前插页最前面的回合：绝对序号 = new_start，本地下标 = 0
+    before = [(m['role'], m['content']) for m in c.conv(cid)['messages']]
+    assert before[new_start][0] == 'user'
+    mark = len(c.requests)
+    body = edit_user(c, new_start, '前插页里的编辑')
+    assert body['operation'] == 'edit' and body['message_index'] == new_start, (body['message_index'], new_start)
+    assert body['expected_history_revision'] == revision
+    c.wait_idle()
+    after = [(m['role'], m['content']) for m in c.conv(cid)['messages']]
+    assert len(after) == new_start + 2 and after[:new_start] == before[:new_start]
+    assert after[new_start] == ('user', '前插页里的编辑')
+    # 编辑点恰为窗口首条：同步后窗口可能重置为服务端最近页（含更早回合），但被编辑的回合必为末尾，序号不变。
+    shown = user_indices(c)
+    assert shown[-1] == new_start and shown == sorted(set(shown)) and set(shown) <= set(range(0, new_start + 1, 4)), \
+        (shown, new_start, history_queries(c, mark))
+    expect(page.locator('.msg-assistant').last).to_contain_text('正文：前插页里的编辑')
+    edited_revision = c.conv(cid)['history_revision']
+    with page.expect_request(is_chat_post) as info:
+        page.locator('.response-action-retry').last.click()
+    retry = json.loads(info.value.post_data)
+    assert retry['operation'] == 'regenerate' and retry['message_index'] == new_start + 1, (retry, new_start)
+    assert retry['expected_history_revision'] == edited_revision
+    c.wait_idle()
+    assert [(m['role'], m['content']) for m in c.conv(cid)['messages']] == after
+    c.shot('history-edit-regen-prepended')
+
 
 # --------------------------------------------------------------------------- runner
 

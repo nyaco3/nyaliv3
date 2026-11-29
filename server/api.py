@@ -12,7 +12,9 @@
     GET  /api/conversations/search?q=...&limit=...&group=... —— 按标题/内容搜索会话（按最近更新倒序）
     POST /api/conversations  —— 新建会话（选择场景时调用；可选 cwd / group_id）
     POST /api/conversations/move —— 批量移动会话到分组（{"ids": [...], "group_id": str|null}）
-    GET  /api/conversations/<id> —— 读取某会话的完整消息历史
+    GET  /api/conversations/<id> —— 读取某会话的完整消息历史（兼容接口）
+    GET  /api/conversations/<id>/history —— 最近页 / 更早页 / 尾部增量
+    GET  /api/conversations/<id>/history/<index>?revision=N —— 单条完整公开消息
     POST /api/conversations/<id>/branch —— 从指定消息处创建独立分支会话
     PATCH /api/conversations/<id> —— 更新会话设置（标题 / 模型 / 强度 / 思考 / 工作目录 / 分组）
     DELETE /api/conversations/<id> —— 删除会话
@@ -82,7 +84,9 @@ from .engine import (pending_store, prepare_prompt, resume_agent, resume_interru
                      run_agent, validate_pending_answer)
 from .subagent import SUBAGENT_RESUME_NAMESPACE, interrupted_subagent_records
 from .activity import conversation_activity
-from .conversations import GROUP_ALL, GROUP_NAME_MAX, GROUP_NONE
+from .conversations import (
+    GROUP_ALL, GROUP_NAME_MAX, GROUP_NONE, HISTORY_PAGE_MAX, HISTORY_PAGE_TURNS, HistoryConflict,
+)
 from .registry import RETIRED_ROLES, PromptRegistry
 from .settings import (
     HIGHLIGHT_MAX_GROUPS,
@@ -1219,6 +1223,57 @@ def get_conversation(cid: str):
     return jsonify({'conversation': _with_run_status(conv)})
 
 
+def _history_cursor(name: str) -> int | None:
+    value = request.args.get(name, type=int)
+    return value if value is not None and 0 <= value < 2**63 else None
+
+
+def _history_conflict_response(exc: HistoryConflict):
+    return jsonify({'error': HISTORY_CONFLICT, 'code': 'history_conflict',
+                    'history_revision': exc.revision}), 409
+
+
+@bp.get('/conversations/<cid>/history')
+def get_conversation_history(cid: str):
+    """按绝对位置分页；delta 可替换已有后缀，不连续的基线返回最近页 reset。"""
+    store = current_app.config['CONVERSATION_STORE']
+    delta = 'since_revision' in request.args or 'start' in request.args
+    older = 'before' in request.args
+    before, revision = _history_cursor('before'), _history_cursor('revision')
+    if (('revision' in request.args and not older)
+            or (older and (delta or before is None or revision is None))):
+        return jsonify({'error': '旧页请求需提供非负整数 before 和 revision，且不可与增量参数混用'}), 400
+    try:
+        conv = store.get_history_page(
+            cid, before=before, revision=revision, delta=delta,
+            since_revision=_history_cursor('since_revision'), loaded_start=_history_cursor('start'),
+            include_resumes=_subagent_resume_runtime() is not None,
+        )
+    except HistoryConflict as exc:
+        return _history_conflict_response(exc)
+    except IndexError as exc:
+        return jsonify({'error': str(exc)}), 400
+    if conv is None:
+        return jsonify({'error': f'会话不存在：{cid}'}), 404
+    return jsonify({'conversation': _with_run_status(conv)})
+
+
+@bp.get('/conversations/<cid>/history/<int:index>')
+def get_conversation_history_message(cid: str, index: int):
+    revision = _history_cursor('revision')
+    if revision is None:
+        return jsonify({'error': '详情请求需提供非负整数 revision'}), 400
+    store = current_app.config['CONVERSATION_STORE']
+    try:
+        message = store.get_history_message(cid, index, revision)
+    except HistoryConflict as exc:
+        return _history_conflict_response(exc)
+    except IndexError as exc:
+        return jsonify({'error': str(exc)}), 404
+    if message is None:
+        return jsonify({'error': f'会话不存在：{cid}'}), 404
+    return jsonify({'message': message})
+
 @bp.get('/conversations/<cid>/generated-images/<image_id>')
 def get_generated_image(cid: str, image_id: str):
     """返回该会话历史中已授权的生成图片。"""
@@ -1259,6 +1314,8 @@ def branch_conversation(cid: str):
     """从源会话开头复制到指定消息（含）并创建独立会话。
 
     请求体：{"message_index": int}，message_index 对应消息历史中的零基序号。
+    window=1 时须附 expected_history_revision，返回新会话的最近历史页；
+    否则兼容旧式完整历史，可选提供版本以检测冲突。
     新会话继承场景、模型设置与 cwd，不复制累计费用及会话状态。
     """
     data = request.get_json(silent=True)
@@ -1268,12 +1325,21 @@ def branch_conversation(cid: str):
     if isinstance(message_index, bool) or not isinstance(message_index, int) or message_index < 0:
         return jsonify({'error': '字段 "message_index" 必须是非负整数'}), 400
 
+    window = request.args.get('window') == '1'
+    revision = data.get('expected_history_revision')
+    if (window or 'expected_history_revision' in data) and (
+        isinstance(revision, bool) or not isinstance(revision, int) or not 0 <= revision < 2**63
+    ):
+        return jsonify({'error': 'expected_history_revision 必须是非负整数'}), 400
     store = current_app.config['CONVERSATION_STORE']
-    source = store.get(cid, public=True)
-    if source and source.get('read_only'):
+    source = store.get_history_head(cid)
+    if source and source['role'] in RETIRED_ROLES:
         return jsonify({'error': '该角色已退役，不能创建新分支', 'read_only': True}), 403
     try:
-        conv = store.branch(cid, message_index, public=True)
+        conv = store.branch(cid, message_index, public=True, window=window,
+                            expected_history_revision=revision)
+    except HistoryConflict as exc:
+        return _history_conflict_response(exc)
     except IndexError:
         return jsonify({'error': f'消息序号越界：{message_index}'}), 400
     if conv is None:
@@ -1588,6 +1654,8 @@ def get_run_status(cid: str):
             'last_seq': 0, 'base_seq': 0,
         })
     replay = (request.args.get('replay') or '').strip().lower() in ('1', 'true', 'yes')
+    if replay and request.args.get('window') == '1':
+        return jsonify(runtime.status(cid, include_recovery=True, history_window=(HISTORY_PAGE_TURNS, HISTORY_PAGE_MAX)))
     return jsonify(runtime.status(cid, include_recovery=replay))
 
 

@@ -67,6 +67,10 @@ TITLE_MAIN = '工作台冒烟 · 主会话'
 TITLE_MATH = '公式与分组 · 学习'
 TITLE_BLANK = '空白冒烟会话'
 TITLE_OHOS = '旧编译 Agent（只读历史）'
+TITLE_LONG = '长历史分页 · 冒烟'
+LONG_TURNS = 14          # 每轮 4 条：user / assistant(tool_calls) / tool / assistant → 共 56 条
+LONG_TOOL_TAIL = 'WB_TOOL_TAIL_'   # 只出现在 400 字符预览之后，用于证明详情确实按需加载
+LONG_SHORT_TURN = 12     # 此轮工具结果很短，内联返回，不会触发详情请求
 GROUP_LEARN = '学习资料'
 GROUP_SPRINT = '项目冲刺'
 FORMULA_REPLY = (
@@ -203,7 +207,8 @@ READ = frozenset({
     'api.list_roles', 'api.list_models', 'api.list_model_sources', 'api.list_skills',
     'api.get_permission_settings', 'api.get_highlight_settings', 'api.get_subagent_settings',
     'api.list_groups', 'api.list_conversations', 'api.search_conversations',
-    'api.get_conversation', 'api.get_conversation_state', 'api.get_run_status', 'api.active_runs',
+    'api.get_conversation', 'api.get_conversation_history', 'api.get_conversation_history_message',
+    'api.get_conversation_state', 'api.get_run_status', 'api.active_runs',
     'api.stream_run_events', 'api.cwd_options', 'api.list_directories', 'api.list_files',
     'api.conversation_tools', 'api.conversation_context', 'api.conversation_async_tasks',
     'api.attachment_preview', 'api.title_settings', 'api.get_compaction',
@@ -233,6 +238,34 @@ def _inside(root: Path, raw: str) -> bool:
         return False
 
 
+def long_history() -> list[dict]:
+    """确定性长历史：第 t 轮占绝对序号 4t..4t+3（user / assistant+tool_calls / tool / assistant）。
+
+    最近页从第 5 个用户回合边界起页，因此首屏窗口起点非 0（56 条时为 36），
+    再向前两页依次到 16、0。除 LONG_SHORT_TURN 外，工具结果超过 400 字符预览上限，
+    带 detail_deferred；LONG_TOOL_TAIL 标记只在预览之外，只有按需详情请求才会读到。
+    """
+    messages: list[dict] = []
+    for turn in range(LONG_TURNS):
+        call_id = f'long-call-{turn}'
+        messages.append({'role': 'user', 'content': f'长历史第 {turn:02d} 轮提问'})
+        messages.append({
+            'role': 'assistant', 'content': f'第 {turn:02d} 轮：先读取资料。',
+            'tool_calls': [{'id': call_id, 'type': 'function', 'function': {
+                'name': 'read_file', 'arguments': json.dumps({'path': f'notes-{turn:02d}.txt'})}}],
+        })
+        if turn == LONG_SHORT_TURN:
+            body = f'SHORT_RESULT_{turn:02d}'
+        else:
+            body = (f'第 {turn:02d} 轮资料开头。\n' + '这是一行用于撑过预览上限的填充文字。\n' * 40
+                    + f'{LONG_TOOL_TAIL}{turn:02d}')
+        messages.append({'role': 'tool', 'tool_call_id': call_id, 'content': body})
+        messages.append({'role': 'assistant', 'content': (
+            f'第 {turn:02d} 轮回复：\n\n- 要点一：保持现状\n- 要点二：继续观察\n- 要点三：记录结论\n'
+            '- 要点四：安排复盘\n- 要点五：同步团队\n\n以上为离线冒烟生成的确定性内容。')})
+    return messages
+
+
 def seed(app, store: ConversationStore, root: Path) -> dict[str, str]:
     """预置会话、分组、待办、上下文快照与计划任务（全部在临时库 / 进程内存里）。"""
     cwd = str(root)
@@ -260,6 +293,8 @@ def seed(app, store: ConversationStore, root: Path) -> dict[str, str]:
         {'role': 'user', 'content': '旧会话：帮我编译一个库。'},
         {'role': 'assistant', 'content': '旧会话历史仍然可读，但不能继续。'},
     ])
+    long = conv(TITLE_LONG)
+    store.save_messages(long, long_history())
     for index, (title, status) in enumerate([
             ('整理周报', 'completed'), ('核对数据口径', 'in_progress'), ('发送给团队', 'pending')], 1):
         store.set_state(main, 'todo', str(index), {'title': title, 'status': status, 'detail': '冒烟用待办'})
@@ -280,7 +315,8 @@ def seed(app, store: ConversationStore, root: Path) -> dict[str, str]:
         row = manager._tasks[main][soon['id']]
         row['next_run_at'] = time.time() + 8
         row['created_at'] = time.time() - 52
-    return {'main': main, 'math': math, 'blank': blank, 'ohos': ohos, 'learn': learn, 'sprint': sprint}
+    return {'main': main, 'math': math, 'blank': blank, 'ohos': ohos, 'long': long,
+            'learn': learn, 'sprint': sprint}
 
 
 def make_app(root: Path, port: int, nonce: str, expires_at: float):

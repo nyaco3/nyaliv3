@@ -104,19 +104,31 @@ class Element {
       add: (...names) => names.forEach((name) => classes.add(name)),
       remove: (...names) => names.forEach((name) => classes.delete(name)),
       contains: (name) => classes.has(name),
+      toggle: (name) => classes.has(name) ? (classes.delete(name), false) : (classes.add(name), true),
     };
     this.textContent = text;
   }
   set textContent(value) { this.text = String(value); this.children = []; }
   get textContent() { return this.text; }
   set innerHTML(_) { throw new Error('tool output must never enter innerHTML'); }
-  appendChild(child) { this.children.push(child); return child; }
+  appendChild(child) { child.parentElement = this; this.children.push(child); return child; }
+  append(...children) { children.forEach((child) => this.appendChild(child)); }
+  insertBefore(child, anchor) {
+    child.parentElement = this;
+    this.children.splice(this.children.indexOf(anchor), 0, child);
+    return child;
+  }
+  remove() {
+    if (this.parentElement) this.parentElement.children = this.parentElement.children.filter((child) => child !== this);
+    this.isConnected = false;
+  }
   setAttribute(key, value) { this.attributes[key] = String(value); }
   getAttribute(key) { return this.attributes[key]; }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
   click() { for (const fn of this.listeners.click || []) fn({ target: this }); }
   closest() { return null; }
   focus() {}
+  scrollIntoView() {}
   querySelector(selector) {
     for (const child of this.children) {
       if (selector.startsWith('.') && child.classList.contains(selector.slice(1))) return child;
@@ -128,7 +140,7 @@ class Element {
   querySelectorAll(selector) {
     const matches = [];
     for (const child of this.children) {
-      if (selector.startsWith('.') && child.classList.contains(selector.slice(1))) matches.push(child);
+      if (selector.startsWith('.') && child.classList.contains(selector.slice(1).split('[')[0])) matches.push(child);
       matches.push(...child.querySelectorAll(selector));
     }
     return matches;
@@ -149,20 +161,27 @@ function setup() {
     $: (selector) => nodes[selector.replace('#toolDetail', '')],
     el: (tag, cls, text) => new Element(tag, cls || '', text || ''),
     prefersReducedMotion: true, announce() {}, requestAnimationFrame: (fn) => fn(),
-    mountAppBlock() {}, followBottom() {}, queueVisual: (_, fn) => fn(),
+    mountAppBlock() {}, followBottom() {}, queueVisual: (_, fn) => fn(), syncOlderHistoryBar() {}, state: {}, authBlocked: () => false,
+    parseJsonObject(text) { try { return JSON.parse(text); } catch (_) { return null; } },
+    subagentEffortName() {}, updateSubagentCost() {},
   };
   vm.createContext(ctx);
   vm.runInContext(moduleSource, ctx);
   ctx.WB = ctx.window.NyaWorkbench;
+  ctx.WB.subagent = { createHeader({ canResume }) {
+    return { form: new Element(), status: new Element(), update() {}, refresh() {}, setActive() {}, canResume };
+  } };
   vm.runInContext(section('  function makeToolDetailAlert()', '  const APP_BLOCK_RESIZE_MESSAGE')
     + section('  function replayHistory(', '  /* 历史回放')
-    + section('  function formatToolResult(', '  /* 流结束后')
-    + section('  function hydrateVisibleToolRaw(', '  /* 与数据库对齐消息历史')
+    + section('  function mountSubagentReplay(', '  /* 历史回放期间')
+    + section('  function formatToolResult(', '  /* 与数据库对齐消息历史')
     + section('  function onRetry(', '  function clearRunRetryWaits(')
     + section('  function onTool(', '  function onImageGeneration(')
     + section('  function onToolResult(', '  /* ---------- 子代理卡片')
+    + section('  const SUBAGENT_TYPES', '  function questionTurn(')
+    + section('  function collapseSubagent(', '  /* ---------- 状态卡')
     + section('  function settleChips(', '  /* Web 挂起式提问')
-    + '\nthis.api = { toolDetailAlert, makeToolChip, appendToolResult, hydrateVisibleToolRaw, onTool, onToolResult, onRetry, settleChips, replayHistory };', ctx);
+    + '\nthis.api = { toolDetailAlert, makeToolChip, appendToolResult, hydrateVisibleToolRaw, onTool, onToolResult, onRetry, settleChips, replayHistory, onSubagent };', ctx);
   const api = ctx.api;
   const chip = (seed = {}) => {
     const value = api.makeToolChip({ id: 'call-1', name: 'grep', displayName: '搜索', ...seed });
@@ -476,6 +495,206 @@ test('history replay classifies original result, not truncated display fallback'
   }
 });
 
+function setupHistory() {
+  const h = setup();
+  const { ctx } = h;
+  const turns = [], blocks = [], requests = [];
+  Object.assign(ctx, {
+    state: { convId: 'c /1', historyStart: 20, historyRevision: 9, historyTotal: 23, conv: {}, models: [] }, SEGMENT_INITIAL: 5,
+    els: { thread: { querySelectorAll: () => [], scrollHeight: 1, clientHeight: 0 }, emptyState: new Element() },
+    resetAppBlocks() {}, mountSegment() {}, mountResponseActions() {}, scrollToBottom() {},
+    finalizePhase() {}, endTurn() {}, clearRetryWait() {}, endSummary() {}, toolDisplayName: name => name, buildTimingEl: () => null,
+    makeTurn() { const turn = { wrap: new Element(), inner: new Element(), phase: null }; turns.push(turn); return turn; },
+    ensurePhase(turn) { return turn.phase ||= { index: 0, chips: {} }; },
+    onContent(turn, text) { turn.inner.appendChild(new Element('div', 'content', text)); },
+    mountAppBlock(chip, result) { if (chip.dataset.toolName === 'visualize') blocks.push(result); },
+    fetch(url) { return new Promise((resolve) => requests.push({ url, resolve })); },
+  });
+  return { ...h, turns, blocks, requests };
+}
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+const historyResponse = (status, message) => ({ status, ok: status === 200, json: async () => ({ message }) });
+const call = (id, name = 'grep') => ({ id, function: { name, arguments: '{}' } });
+const deferredTool = (id) => ({ role: 'tool', tool_call_id: id, content: 'RAW PREVIEW', detail_deferred: true,
+  tool_results: [{ content: '友好摘要', ok: true }] });
+const deferredSubagent = (id) => ({ role: 'subagent', detail_deferred: true,
+  content: JSON.stringify({ id, task: '子任务', result: '未完成摘要', aborted: true, events: [] }) });
+
+test('paged replay fetches only an opened tool, keeps its preview bounded, and mounts App Blocks from a minimal receipt', async () => {
+  const { api, nodes, turns, blocks, requests } = setupHistory();
+  const inline = '{"rendered":true,"ok":true}';
+  api.replayHistory([{ role: 'assistant', tool_calls: [call('lazy'), call('inline', 'visualize')] }, deferredTool('lazy'),
+    { role: 'tool', tool_call_id: 'inline', content: inline, detail_deferred: true }]);
+  const lazy = turns[0].inner.children[0];
+  assert.deepEqual(blocks, [inline]);
+  assert.equal(requests.length, 0);
+  assert.equal(lazy.querySelector('.tool-result-text').textContent, '友好摘要');
+  lazy.click();
+  lazy.click();
+  assert.deepEqual(requests.map((req) => req.url), ['/api/conversations/c%20%2F1/history/21?revision=9']);
+  assert.match(nodes.Json.textContent, /正在加载/);
+  const content = raw([{ path: 'full', content: '1 exact' }]);
+  requests[0].resolve(historyResponse(200, { role: 'tool', tool_call_id: 'lazy', content,
+    tool_results: [{ content: '完整友好摘要', ok: true }] }));
+  await tick();
+  assert.equal(nodes.Json.textContent, 'full\n1 exact');
+  assert.equal(nodes.Summary.textContent, '完整友好摘要');
+  assert.equal(lazy.querySelector('.tool-result-text').textContent, '友好摘要');
+  nodes.ViewToggle.click();
+  api.toolDetailAlert.close();
+  lazy.click();
+  assert.equal(nodes.Json.textContent, content);
+  assert.equal(requests.length, 1);
+});
+
+test('stale or abandoned tool detail never presents a preview as raw nor applies to a newer page', async () => {
+  const { api, ctx, nodes, turns, requests } = setupHistory();
+  api.replayHistory([{ role: 'assistant', tool_calls: [call('lazy')] }, deferredTool('lazy')]);
+  const lazy = turns[0].inner.children[0];
+  lazy.click();
+  requests[0].resolve(historyResponse(409));
+  await tick();
+  assert.match(nodes.Json.textContent, /重新打开会话/);
+  assert.equal(nodes.Summary.textContent, '友好摘要');
+  lazy.click();
+  ctx.state.historyStart = 22; // ordinal 21 is no longer in the loaded window
+  requests[1].resolve(historyResponse(200, { role: 'tool', tool_call_id: 'lazy', content: raw([]) }));
+  await tick();
+  assert.match(nodes.Json.textContent, /正在加载/);
+  assert.equal(nodes.ViewToggle.hidden, true);
+  lazy.click();
+  await tick();
+  assert.match(nodes.Json.textContent, /重新打开会话/);
+  assert.equal(requests.length, 2);
+});
+
+test('paged hydration binds missing raw on live tools but never replaces raw from the stream', async () => {
+  const { api, chip, nodes, requests } = setupHistory();
+  const complete = chip({ id: 'complete', rawResult: raw([]), resolved: true, ok: true });
+  const missing = chip({ id: 'missing', resolved: true, ok: true });
+  api.hydrateVisibleToolRaw([deferredTool('complete'), deferredTool('missing')]);
+  assert.equal(requests.length, 0);
+  complete.click();
+  assert.equal(nodes.Json.textContent, '无匹配。');
+  assert.equal(requests.length, 0);
+  missing.click();
+  assert.equal(requests[0].url, '/api/conversations/c%20%2F1/history/21?revision=9');
+  requests[0].resolve(historyResponse(200, { role: 'tool', tool_call_id: 'missing', content: raw([]) }));
+  await tick();
+  assert.equal(nodes.Json.textContent, '无匹配。');
+});
+
+test('history sync refreshes deferred locators of built but unmounted tool chips', async () => {
+  const { api, ctx, turns, requests, nodes } = setupHistory();
+  const messages = [{ role: 'assistant', tool_calls: [call('lazy')] }, deferredTool('lazy')];
+  api.replayHistory(messages);
+  const chip = turns[0].inner.children[0];
+  chip.isConnected = false;
+  const segment = ctx.state.segments[0];
+  segment.els[0].appendChild(turns[0].inner);
+  ctx.state.historyRevision = 10;
+  api.hydrateVisibleToolRaw(messages);
+  assert.equal(requests.length, 0);
+  chip.isConnected = true;
+  chip.click();
+  assert.match(requests[0].url, /history\/21\?revision=10$/);
+  requests[0].resolve(historyResponse(200, { role: 'tool', tool_call_id: 'lazy', content: raw([]) }));
+  await tick();
+  assert.equal(nodes.Json.textContent, '无匹配。');
+});
+test('live nested tools missing raw can lazily hydrate from their persisted parent detail', async () => {
+  const { api, ctx, nodes, requests } = setupHistory();
+  const turn = { inner: new Element() };
+  api.onSubagent(turn, { id: 'child', state: 'start' });
+  api.onSubagent(turn, { id: 'child', sub: { type: 'tool', new: true, id: 'nested', name: 'grep' } });
+  api.onSubagent(turn, { id: 'child', sub: { type: 'tool_result', tool_call_id: 'nested', content: 'stream summary', ok: true } });
+  const nested = turn.subagents.child.subTurn.inner.querySelector('.tool-chip');
+  ctx.document.querySelectorAll = () => [nested];
+  api.hydrateVisibleToolRaw([{ role: 'assistant' }, deferredSubagent('child')]);
+  assert.equal(requests.length, 0);
+  nested.click();
+  assert.equal(requests[0].url, '/api/conversations/c%20%2F1/history/21?revision=9');
+  requests[0].resolve(historyResponse(200, { role: 'subagent', content: JSON.stringify({ id: 'child', events: [
+    { type: 'tool_result', tool_call_id: 'nested', content: 'persisted summary', raw_json: raw([]) },
+    { type: 'tool_result', tool_call_id: 'other', raw_json: 'unrelated' },
+  ] }) }));
+  await tick();
+  assert.equal(nodes.Json.textContent, '无匹配。');
+  assert.equal(nodes.Summary.textContent, 'persisted summary');
+});
+test('deferred subagent exposes summary and resume before loading, and replays events only on expansion', async () => {
+  const { api, ctx, turns, requests } = setupHistory();
+  ctx.state.conv.subagent_resumes = { child: 'checkpoint' };
+  api.replayHistory([{ role: 'assistant' }, deferredSubagent('child')]);
+  const sa = turns[0].subagents.child;
+  assert.equal(sa.card.classList.contains('collapsed'), true);
+  assert.equal(sa.card.querySelector('.subagent-result-text').textContent, '未完成摘要');
+  assert.equal(sa.controls.canResume().ok, true);
+  assert.equal(sa.subTurn.inner.childElementCount, 0);
+  assert.equal(requests.length, 0);
+  sa.toggle.click();
+  sa.toggle.click();
+  sa.toggle.click();
+  assert.deepEqual(requests.map((req) => req.url), ['/api/conversations/c%20%2F1/history/21?revision=9']);
+  requests[0].resolve(historyResponse(200, { role: 'subagent', content: JSON.stringify({ id: 'child', events: [
+    { type: 'content', content: '完整过程' },
+  ] }) }));
+  await tick();
+  assert.equal(sa.subTurn.inner.childElementCount, 1);
+  assert.equal(sa.subTurn.inner.querySelector('.content').textContent, '完整过程');
+  assert.equal(sa.card.classList.contains('collapsed'), false);
+  assert.equal(sa.controls.canResume().ok, true);
+  sa.toggle.click();
+  sa.toggle.click();
+  assert.equal(requests.length, 1);
+  const live = { inner: new Element() };
+  api.onSubagent(live, { id: 'live', state: 'start' });
+  api.onSubagent(live, { id: 'live', sub: { type: 'content', content: '实时过程' } });
+  assert.equal(live.subagents.live.subTurn.inner.querySelector('.content').textContent, '实时过程');
+  assert.equal(requests.length, 1);
+});
+
+test('detached subagent details keep their absolute ordinal across same-revision prepends', async () => {
+  const { api, ctx, turns, requests } = setupHistory();
+  const messages = [{ role: 'assistant' }, deferredSubagent('child')];
+  api.replayHistory(messages);
+  const sa = turns[0].subagents.child;
+  assert.equal(!!ctx.state.segments[0].mounted, false);
+  sa.card.isConnected = false;
+  ctx.state.historyStart = 19;
+  sa.card.isConnected = true;
+  sa.toggle.click();
+  assert.deepEqual(requests.map((req) => req.url), ['/api/conversations/c%20%2F1/history/21?revision=9']);
+
+  ctx.state.historyStart = 18;
+  api.hydrateVisibleToolRaw([{ role: 'user' }, { role: 'user' }, ...messages]);
+  assert.equal(requests.length, 1);
+  requests[0].resolve(historyResponse(200, { role: 'subagent', content: JSON.stringify({ id: 'child', events: [
+    { type: 'content', content: '前插后仍加载原详情' },
+  ] }) }));
+  await tick();
+  assert.equal(sa.subTurn.inner.querySelector('.content').textContent, '前插后仍加载原详情');
+});
+test('subagent pending detail is discarded when the history revision changes and is retryable on a current snapshot', async () => {
+  const { api, ctx, turns, requests } = setupHistory();
+  api.replayHistory([{ role: 'assistant' }, deferredSubagent('child')]);
+  const sa = turns[0].subagents.child;
+  sa.toggle.click();
+  ctx.state.historyRevision = 10;
+  requests[0].resolve(historyResponse(200, { role: 'subagent', content: JSON.stringify({ id: 'child', events: [
+    { type: 'content', content: '不应渲染' },
+  ] }) }));
+  await tick();
+  assert.equal(sa.subTurn.inner.querySelector('.content'), null);
+  api.hydrateVisibleToolRaw([{ role: 'assistant' }, deferredSubagent('child')]);
+  assert.match(requests[1].url, /history\/21\?revision=10$/);
+  requests[1].resolve(historyResponse(500));
+  await tick();
+  assert.match(sa.historyStatus.textContent, /重新展开重试/);
+  sa.toggle.click();
+  sa.toggle.click();
+  assert.equal(requests.length, 3);
+});
 test('pre-resolved main chips and opaque unknown results use the same detail state', () => {
   const { api, nodes, chip } = setup();
   for (const [seed, state] of [

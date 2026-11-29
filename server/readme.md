@@ -318,6 +318,20 @@ system prompt 的「环境信息 · 工作目录」行，随挂起恢复（`/api
 读取某会话的完整记录（含 `messages` 消息历史，与 `MessageSeq.to_list()` 兼容）。
 不存在返回 404。
 
+### `GET /api/conversations/<id>/history`（Web 历史窗口）
+
+同一数据库快照返回 `conversation`，含 `messages`、`history_revision`、`history_start`（零基绝对位置）、`history_total`、`history_mode`。位置不是 SQLite 主键，编辑、分支和重生成均使用绝对位置。
+
+| 请求 | 客户端如何采用结果 |
+| --- | --- |
+| 无参数 | `page`：首次取最近 5 个用户回合，最多 120 条消息。超长单回合可跨页。 |
+| `?before=S&revision=R` | 同版本，向前取不含 S 的一页；起点为 0 表示没有更早消息。版本不符返回 `409 history_conflict`，不能硬拼接。 |
+| `?since_revision=R&start=S` | `delta`：从返回的 `history_start` 替换到末尾，不是单纯追加。空后缀也可能表示截断。日志过期、变更早于窗口或超过单次上限时返回 `reset`，用最近页替换。 |
+
+服务端在消息写入事务内记录首个差异位置，每会话保留最近 64 个变更版本。旧库自动建表，不回填旧历史。`detail_deferred: true` 表示工具原文或子代理事件已折成摘要；展开时取 `GET /api/conversations/<id>/history/<绝对位置>?revision=R`，返回 `{message}`（无内部推理状态）；版本不符返回 409。
+
+Web 分支使用 `POST /api/conversations/<id>/branch?window=1`，提交 `message_index`、`expected_history_revision`，只返回新分支的最近页；旧调用不受影响。恢复活跃回合用 `/run?replay=1&window=1`，`recovery.history_offset` 是消息前缀窗口的绝对起点，事件游标不变。
+
 ### `PATCH /api/conversations/<id>`
 
 更新会话设置：`title` / `model` / `effort` / `thinking`（可选字段，缺省不改）。

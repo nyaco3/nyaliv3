@@ -73,6 +73,19 @@ class Conversation(db.Model):
     usage = db.Column(db.Text, nullable=True)
 
 
+class HistoryChange(db.Model):
+    """有限的历史修订日志：记录变更前的条数及稳定前缀长度。"""
+
+    __tablename__ = 'conversation_history_changes'
+
+    conversation_id = db.Column(
+        db.String(32), db.ForeignKey('conversations.id', ondelete='CASCADE'), primary_key=True,
+    )
+    revision = db.Column(db.Integer, primary_key=True)
+    start_ordinal = db.Column(db.Integer, nullable=False)
+    previous_total = db.Column(db.Integer, nullable=False)
+
+
 class Message(db.Model):
     """会话消息表（同一会话内按 seq 升序排列）。"""
 

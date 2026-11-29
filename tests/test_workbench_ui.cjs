@@ -1138,6 +1138,7 @@ test('static: retired OHOS featured flow is gone; read-only conversations are gu
 function appendFixture() {
   const input = el('textarea'), sendBtn = el('button'), stopBtn = el('button');
   const state = { convId: 'c/1', busy: true, readOnly: false, activeTurn: null, activeConversations: new Set(),
+    historyStart: 0, historySeq: 0, historyBase: null, historyRevision: null, historyTotal: null,
     run: { runId: 'answer-segment', rootRunId: null, status: 'running' } };
   const notices = [], calls = [], actions = [];
   const thread = FakeNode.root = el('div');
@@ -1160,9 +1161,14 @@ function appendFixture() {
     queueVisual: (turn, fn) => turn.writer ? turn.writer.enqueueAction(fn) : fn(),
     followBottom() {}, syncConvRunMarks() {}, clearRunRetryWaits() {},
     normalizeMsg: (m) => m, replayHistory() {}, makeStreamWriter() {},
+    historyInt: (n) => Number.isSafeInteger(n) && n >= 0,
+    setHistoryWindow(start, base, revision, total, display) {
+      Object.assign(state, { historyStart: start, historyBase: base, historyRevision: revision,
+        historyTotal: total, messages: display || (base ? base.slice() : []), historySeq: state.historySeq + 1 });
+    },
     bindTurn: (turn, cid) => Object.assign(turn, { convId: cid }),
     ownsTurn: (turn) => turn === state.activeTurn,
-    pendingAuthDraft: null, endTurn() {}, syncMessages: async () => true, showConnectionState() {}, refreshConvs() {},
+    pendingAuthDraft: null, endTurn() {}, syncMessages: async () => ({ mode: 'delta', splice: 1, unchanged: false, startChanged: false }), showConnectionState() {}, refreshConvs() {},
   };
   vm.createContext(sandbox);
   vm.runInContext(slice('  const composerDrafts =', '  async function submitUserText(')
@@ -1171,6 +1177,7 @@ function appendFixture() {
     + slice('  function mountResponseActions(', '  /* ---------- 原地编辑用户消息')
     + slice('  function mountUserActions(', '  /* 用户消息附带信息')
     + slice('  const ROUND_TIME_MARKER =', '  function onRoundStart(')
+    + slice('  function historyKeepsDom(', '  function renderEmpty(')
     + slice('  async function finalizeAfterStream(', '  /* 回合幂等键')
     + slice('  function dispatchRunEvent(', '  /* 问题/确认卡片收尾')
     + slice('  function rebuildRecovery(', '  async function followRun(')
@@ -1288,11 +1295,14 @@ test('202 clears only its own draft even if it arrives while another conversatio
   const pending = { type: 'user_message_unapplied', root_run_id: 'real-root', content: 'from another tab', client_message_id: 'external-1' };
   const turn = api.rebuildRecovery(originalCid, { status: 'waiting_input', run: {
     run_id: 'resumed-segment', root_run_id: 'real-root',
-    recovery: { messages: [{ role: 'user', content: 'initial message' }], events: [applied, pending], cursor: 17 },
+    recovery: { history_offset: 12, messages: [{ role: 'user', content: 'initial message' }], events: [applied, pending], cursor: 17 },
   }});
   api.dispatchRunEvent(turn, applied); // reconnect replay overlap
   assert.equal(input.value, '');
   assert.equal(state.run.runId, 'resumed-segment');
+  assert.equal(state.historyStart, 12);
+  assert.equal(state.historyBase, null, 'recovery without a version is not a trusted sync base');
+  assert.equal(turn.responseSearchStart, 13, 'recovery response indices are absolute');
   assert.equal(turn.inner.children.length, 2);
   assert.equal(turn.inner.children[0].textContent, 'queued draft');
   assert.match(turn.inner.children[1].textContent, /未应用.*another tab/);
@@ -1386,6 +1396,7 @@ test('terminal append mounts actions for each reply and the correct duplicate us
     { role: 'user', content: 'same' }, { role: 'assistant', content: 'between' },
     { role: 'user', content: 'last' }, { role: 'assistant', content: 'after' },
   ];
+  turn.historyBefore = { start: 0, prefixEnd: 1, display: state.messages.slice(0, 1) };
   const frame = el('iframe'), between = el('div', 'content', 'between'), after = el('div', 'content', 'after');
   turn.inner.appendChild(frame);
   const removeChild = turn.inner.removeChild.bind(turn.inner);
@@ -1425,11 +1436,24 @@ test('terminal append mounts actions for each reply and the correct duplicate us
   ]);
 });
 
-test('static: chat payload carries attachment ids, timezone offset and user_meta history', () => {
+test('static: branch requests a revision-checked history window and handles conflict', () => {
+  const branch = slice('  async function branchResponse(', '  function mountResponseActions(');
+  assert.match(branch, /!hasHistoryRevision\(\)/);
+  assert.match(branch, /\/branch\?window=1/);
+  assert.match(branch, /expected_history_revision: state\.historyRevision/);
+  assert.match(branch, /data\.code === "history_conflict"/);
+  assert.match(branch, /syncMessages\(conversationId, epoch\)/);
+});
+
+test('static: chat submits operation and revision, while user_meta stays in normalized history', () => {
   const run = slice('  async function runTurn(', '  /* 服务端明确拒绝（4xx）');
   assert.match(run, /attachment_ids: attachmentIds/);
   assert.match(run, /timezone_offset: new Date\(\)\.getTimezoneOffset\(\)/);
-  assert.match(run, /user_meta: m\.user_meta/);
+  assert.match(run, /expected_history_revision: state\.historyRevision/);
+  assert.match(run, /content: last\.content/);
+  assert.match(run, /message_index: turn\.extras\.messageIndex/);
+  const payload = run.slice(run.indexOf('const payload = {'), run.indexOf('\n    };', run.indexOf('const payload = {')));
+  assert.doesNotMatch(payload, /user_meta|messages\s*:/, 'chat must not send client history or frozen metadata');
   assert.match(slice('  function normalizeMsg(', '  /* 渐进渲染'), /out\.user_meta = m\.user_meta/);
   const adopt = slice('  function adoptConversation(', '  /* 服务端消息');
   assert.match(adopt, /selectedManualSkill = null/, 'switching sessions clears the transient skill');

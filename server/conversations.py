@@ -8,7 +8,8 @@ effort / thinking）与完整消息历史。前端左侧的会话列表、续聊
 表结构（server/db.py）：
     conversation_groups —— 会话分组（用户自建的会话文件夹）
     conversations —— 会话元数据（group_id 为 NULL 表示未分组）
-    messages      —— 消息（外键 conversation_id，seq 保序）
+    messages      —— 消息（按 seq, id 排序；对外使用稠密的绝对位置）
+    conversation_history_changes —— 每个会话最近若干次消息变更的稳定前缀
     recent_cwds   —— 最近使用的工作目录（独立于会话，删除会话后仍保留）
 
 设计要点（相比旧版单文件 JSON）：
@@ -28,20 +29,23 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import re
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import create_engine, delete, func, null, or_, select, text
+from sqlalchemy import case, create_engine, delete, func, null, or_, select, text
 from sqlalchemy.event import listens_for
 from sqlalchemy.orm import defer, sessionmaker
 
 from client import LEGACY_EFFORT_ALIASES
 
-from .db import Conversation, ConversationGroup, ConversationState, Message, RecentCwd, db
+from .db import Conversation, ConversationGroup, ConversationState, HistoryChange, Message, RecentCwd, db
+from .subagent import SUBAGENT_RESUME_NAMESPACE
 from .pricing import compute_cost_known
 from .registry import RETIRED_ROLES
 
@@ -57,6 +61,20 @@ GROUP_NAME_MAX = 40
 GROUP_ALL = 'all'
 GROUP_NONE = 'none'
 
+HISTORY_PAGE_TURNS = 5
+HISTORY_PAGE_MAX = 120
+HISTORY_DELTA_MAX = 120
+HISTORY_JOURNAL_LIMIT = 64
+_HISTORY_PREVIEW_MAX = 400
+_HISTORY_TOOL_RESULTS_MAX = 4
+_HISTORY_TOOL_APP_BLOCK_MAX = 4096  # 仅内联 visualize 的小型回执，不内联任意工具 JSON。
+_APP_BLOCK_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}')
+
+
+class HistoryConflict(Exception):
+    def __init__(self, revision: int) -> None:
+        super().__init__(revision)
+        self.revision = revision
 
 def _dumps(obj: Any) -> str | None:
     """结构化字段序列化为 JSON 文本；None / 不可序列化返回 None。"""
@@ -77,6 +95,82 @@ def _loads(raw: str | None) -> Any:
     except (TypeError, ValueError):
         return None
 
+
+def _preview(value: str, limit: int = _HISTORY_PREVIEW_MAX) -> str:
+    return value if len(value) <= limit else value[:limit - 1] + '…'
+
+
+def _subagent_summary(record: dict) -> dict:
+    summary = {'events': []}
+    for key, limit in (('id', 128), ('resume_id', 128), ('agent_type', 48), ('model', 128),
+                       ('effort', 32), ('task', 800), ('result', 400), ('error', 400)):
+        value = record.get(key)
+        if isinstance(value, str):
+            summary[key] = _preview(value, limit)
+    for key in ('aborted', 'cost_complete'):
+        if isinstance(record.get(key), bool):
+            summary[key] = record[key]
+    for key in ('tokens', 'cost', 'unknown_cost_attempts'):
+        value = record.get(key)
+        if type(value) in (int, float) and -2**63 <= value < 2**63 and math.isfinite(value):
+            summary[key] = value
+    return summary
+
+
+def _app_block_ack(raw: str) -> dict | None:
+    """验证并投影现代 / 旧版 visualize 回执：HTML 本身来自 assistant 的工具参数。"""
+    if len(raw) > _HISTORY_TOOL_APP_BLOCK_MAX or not raw.lstrip().startswith('{'):
+        return None
+    value = _loads(raw)
+    if not isinstance(value, dict) or value.get('ok') is not True or value.get('rendered') is not True:
+        return None
+    ack = {'ok': True, 'rendered': True}
+    for field, expected in (('language', 'html'), ('entrypoint', 'index.html'), ('bundle_version', 1)):
+        if field in value:
+            if value[field] != expected:
+                return None
+            ack[field] = expected
+    if 'blocks' in value:
+        blocks = value['blocks']
+        if not isinstance(blocks, list) or not 1 <= len(blocks) <= 12:
+            return None
+        output = []
+        for index, block in enumerate(blocks):
+            if not isinstance(block, dict):
+                return None
+            block_id = block.get('app_block_id')
+            if not isinstance(block_id, str) or not _APP_BLOCK_ID.fullmatch(block_id.strip()):
+                return None
+            item = {'app_block_id': block_id.strip()}
+            if block.get('index') == index:
+                item['index'] = index
+            if block.get('operation') in ('created', 'updated'):
+                item['operation'] = block['operation']
+            output.append(item)
+        ack['blocks'] = output
+        if value.get('kind') == 'app_block_bundle':
+            ack['kind'] = 'app_block_bundle'
+        if value.get('block_count') == len(output):
+            ack['block_count'] = len(output)
+    else:
+        block_id = value.get('app_block_id')
+        if isinstance(block_id, str) and _APP_BLOCK_ID.fullmatch(block_id.strip()):
+            ack['app_block_id'] = block_id.strip()
+    return ack
+
+
+def _tool_results_preview(results: Any) -> list[dict] | None:
+    if not isinstance(results, list):
+        return None
+    previews = []
+    for result in results[:_HISTORY_TOOL_RESULTS_MAX]:
+        if not isinstance(result, dict) or not isinstance(result.get('content'), str):
+            continue
+        entry: dict[str, Any] = {'content': _preview(result['content'])}
+        if isinstance(result.get('ok'), bool):
+            entry['ok'] = result['ok']
+        previews.append(entry)
+    return previews or None
 
 # 消息行的落库列（save_messages 的增量比对与写入共用，顺序固定）
 _MESSAGE_FIELDS = (
@@ -515,12 +609,13 @@ class ConversationStore:
         }
 
     @staticmethod
-    def _msg_to_dict(m: Message, public: bool = False) -> dict[str, Any]:
+    def _msg_to_dict(m: Message, public: bool = False, *, content: str | None = None) -> dict[str, Any]:
         """消息行 → dict（与 MessageSeq.to_list() 兼容）。
 
         ``public=True`` 为下发前端的视图：不含仅供服务端回传模型的 ``response_items``。
+        ``content`` 允许分页查询直接给出 SQLite 截取后的正文，避免重读原列。
         """
-        d: dict[str, Any] = {'role': m.role, 'content': m.content}
+        d: dict[str, Any] = {'role': m.role, 'content': m.content if content is None else content}
         if m.reasoning_content:
             d['reasoning_content'] = m.reasoning_content
         if m.reasoning_summary:
@@ -710,7 +805,7 @@ class ConversationStore:
             conv = s.get(Conversation, cid)
             if conv is None:
                 return None
-            stmt = select(Message).where(Message.conversation_id == cid).order_by(Message.seq)
+            stmt = select(Message).where(Message.conversation_id == cid).order_by(Message.seq, Message.id)
             if public:
                 stmt = stmt.options(defer(Message.response_items), defer(Message.response_origin))
             msgs = s.execute(stmt).scalars().all()
@@ -718,6 +813,163 @@ class ConversationStore:
             data['messages'] = [self._msg_to_dict(m, public) for m in msgs]
             return data
 
+    @staticmethod
+    def _history_page_start(s, cid: str, end: int, total: int) -> int:
+        """从 end 倒扫至多一页的角色，优先在第 5 个用户回合边界起页。"""
+        roles = s.scalars(
+            select(Message.role).where(Message.conversation_id == cid)
+            .order_by(Message.seq.desc(), Message.id.desc())
+            .offset(total - end).limit(min(end, HISTORY_PAGE_MAX))
+        ) if end else ()
+        turns = 0
+        for distance, role in enumerate(roles, 1):
+            if role == 'user':
+                turns += 1
+                if turns == HISTORY_PAGE_TURNS:
+                    return end - distance
+        # 一轮内也可能有大量工具消息：保留硬上限，下一页再补齐被切开的回合。
+        return max(0, end - HISTORY_PAGE_MAX)
+
+    @staticmethod
+    def _history_delta_start(s, cid: str, revision: int, total: int,
+                             since_revision: int | None, loaded_start: int | None) -> int | None:
+        """返回可替换 suffix 的绝对起点；None 表示必须重取最近一页。"""
+        if since_revision is None or loaded_start is None or not 0 <= since_revision <= revision:
+            return None
+        if since_revision == revision:
+            return total if 0 <= loaded_start <= total else None
+        if revision - since_revision > HISTORY_JOURNAL_LIMIT:
+            return None
+        changes = s.execute(
+            select(HistoryChange.start_ordinal, HistoryChange.previous_total)
+            .where(HistoryChange.conversation_id == cid, HistoryChange.revision > since_revision,
+                   HistoryChange.revision <= revision)
+            .order_by(HistoryChange.revision)
+        ).all()
+        # 旧版本创建的 revision 没有日志；日志不连续时不能猜增量边界。
+        if len(changes) != revision - since_revision or not 0 <= loaded_start <= changes[0].previous_total:
+            return None
+        start = min(change.start_ordinal for change in changes)
+        if not loaded_start <= start <= total or total - start > HISTORY_DELTA_MAX:
+            return None
+        return start
+
+    @staticmethod
+    def _page_subagent_resume(s, cid: str, record: dict, reply_id: int) -> bool:
+        """复用完整历史的配对约束，在同一快照校验紧随卡片的原始工具结果及检查点。"""
+        resume_id, sub_id, result = record.get('resume_id'), record.get('id'), record.get('result')
+        if (record.get('aborted') is not True or not isinstance(resume_id, str)
+                or not isinstance(sub_id, str) or not isinstance(result, str)):
+            return False
+        reply_call_id = s.scalar(select(Message.tool_call_id).where(
+            Message.id == reply_id, Message.role == 'tool', Message.content == result,
+        ))
+        if not reply_call_id:
+            return False
+        checkpoint = _loads(s.scalar(select(ConversationState.value).where(
+            ConversationState.conversation_id == cid,
+            ConversationState.namespace == SUBAGENT_RESUME_NAMESPACE,
+            ConversationState.key == resume_id,
+        )))
+        return isinstance(checkpoint, dict) and (checkpoint.get('id'), checkpoint.get('parent_call_id')) == (
+            sub_id, reply_call_id,
+        )
+
+    def get_history_page(
+        self, cid: str, *, before: int | None = None, revision: int | None = None,
+        delta: bool = False, since_revision: int | None = None, loaded_start: int | None = None,
+        include_resumes: bool = False,
+    ) -> dict[str, Any] | None:
+        """同一 WAL 快照返回分页、可原子替换的尾部增量或最近页重置。"""
+        with self._Session() as s:
+            s.execute(text('BEGIN'))
+            conv = s.get(Conversation, cid)
+            if conv is None:
+                return None
+            if before is not None and revision != conv.history_revision:
+                raise HistoryConflict(conv.history_revision)
+            total = s.scalar(select(func.count()).select_from(Message).where(Message.conversation_id == cid))
+            end, mode = total, 'page'
+            if delta:
+                start = self._history_delta_start(s, cid, conv.history_revision, total, since_revision, loaded_start)
+                if start is None:
+                    mode = 'reset'
+                    start = self._history_page_start(s, cid, end, total)
+                else:
+                    mode = 'delta'
+            else:
+                if before is not None:
+                    if not 0 <= before <= total:
+                        raise IndexError('历史分页位置越界')
+                    end = before
+                start = self._history_page_start(s, cid, end, total)
+            data = self._conv_to_dict(conv)
+            data.update(history_start=start, history_total=total, history_mode=mode, subagent_resumes={})
+            if start == end:
+                return data
+
+            # 工具正文最多读取小段；无需为普通工具解码整个原始 JSON。
+            content = case(
+                (Message.role == 'tool', func.substr(Message.content, 1, _HISTORY_TOOL_APP_BLOCK_MAX + 1)),
+                else_=Message.content,
+            )
+            rows = s.execute(
+                select(Message, content).where(Message.conversation_id == cid)
+                .options(defer(Message.content, raiseload=True), defer(Message.response_items), defer(Message.response_origin))
+                .order_by(Message.seq, Message.id).offset(start).limit(end - start)
+            ).all()
+            for offset, (message, raw) in enumerate(rows):
+                public = self._msg_to_dict(message, public=True, content=raw)
+                if message.role == 'tool':
+                    ack = _app_block_ack(raw)
+                    friendly = public.pop('tool_results', None)
+                    preview_results = _tool_results_preview(friendly)
+                    if preview_results:
+                        public['tool_results'] = preview_results
+                    if ack is None:
+                        public['content'] = _preview(raw)
+                    elif ack != _loads(raw):
+                        public['content'] = _dumps(ack)
+                    if ack is None or public['content'] != raw or preview_results != friendly:
+                        public['detail_deferred'] = True
+                elif message.role == 'subagent':
+                    record = _loads(raw)
+                    public['detail_deferred'] = True
+                    if isinstance(record, dict) and isinstance(record.get('events'), list):
+                        public['content'] = _dumps(_subagent_summary(record))
+                        if include_resumes and not data['read_only'] and record.get('aborted') is True:
+                            if offset + 1 < len(rows):
+                                reply_id = rows[offset + 1][0].id
+                            elif end < total:
+                                # 分页恰好切在卡片与其工具回复之间时，仍可校验续跑资格。
+                                reply_id = s.scalar(select(Message.id).where(Message.conversation_id == cid)
+                                                    .order_by(Message.seq, Message.id).offset(end).limit(1))
+                            else:
+                                reply_id = None
+                            if reply_id is not None and self._page_subagent_resume(s, cid, record, reply_id):
+                                data['subagent_resumes'][record['id']] = record['resume_id']
+                    else:
+                        public['content'] = _preview(raw)
+                data['messages'].append(public)
+            return data
+
+    def get_history_message(self, cid: str, index: int, revision: int) -> dict[str, Any] | None:
+        """按绝对位置读取单条公开详情，先在同一快照校验版本；越界抛 IndexError。"""
+        with self._Session() as s:
+            s.execute(text('BEGIN'))
+            conv = s.get(Conversation, cid)
+            if conv is None:
+                return None
+            if revision != conv.history_revision:
+                raise HistoryConflict(conv.history_revision)
+            if not 0 <= index < 2**63:
+                raise IndexError('消息序号越界')
+            message = s.scalar(select(Message).where(Message.conversation_id == cid)
+                               .options(defer(Message.response_items), defer(Message.response_origin))
+                               .order_by(Message.seq, Message.id).offset(index).limit(1))
+            if message is None:
+                raise IndexError('消息序号越界')
+            return self._msg_to_dict(message, public=True)
     def get_history_head(self, cid: str, message_index: int | None = None) -> dict[str, Any] | None:
         """单次查询读取运行设置、历史版本及可选的零基位置角色，不读取消息正文。"""
         target_role = null()
@@ -726,7 +978,7 @@ class ConversationStore:
             target_role = (
                 select(Message.role)
                 .where(Message.conversation_id == Conversation.id)
-                .order_by(Message.seq)
+                .order_by(Message.seq, Message.id)
                 .limit(1)
                 .offset(message_index)
                 .correlate(Conversation)
@@ -1027,7 +1279,10 @@ class ConversationStore:
                 s.commit()
             return self._conv_to_dict(conv)
 
-    def branch(self, cid: str, through_seq: int, *, public: bool = False) -> dict[str, Any] | None:
+    def branch(
+        self, cid: str, through_seq: int, *, public: bool = False, window: bool = False,
+        expected_history_revision: int | None = None,
+    ) -> dict[str, Any] | None:
         """从源会话开头复制到指定消息（含）并创建独立分支。
 
         新会话继承标题、角色、模型参数、工作目录与所属分组；累计 usage 和
@@ -1036,29 +1291,34 @@ class ConversationStore:
 
         Args:
             cid: 源会话 id。
-            through_seq: 最后一条需复制的消息序号（包含该条，从 0 开始）。
-            public: 返回值是否为下发前端的视图（不含 ``response_items``；库内照常复制）。
+            through_seq: 最后一条需复制的消息的零基绝对位置（包含该条，不是存储 seq）。
+            public: 旧式完整返回是否使用公开视图。
+            window: 返回公开的最近历史页，而非完整历史。
+            expected_history_revision: 指定时在复制事务内校验源历史版本。
 
         Returns:
-            含完整消息的新会话；源会话不存在时返回 None。
+            新会话的完整历史或最近页；源会话不存在时返回 None。
 
         Raises:
             IndexError: through_seq 越界或源会话在该位置没有消息。
+            HistoryConflict: 指定的源历史版本已过期。
         """
-        if isinstance(through_seq, bool) or not isinstance(through_seq, int) or through_seq < 0:
+        if isinstance(through_seq, bool) or not isinstance(through_seq, int) or not 0 <= through_seq < 2**63 - 1:
             raise IndexError('消息序号越界')
 
         now = time.time()
-        with self._Session() as s:
+        with self._immediate_session() as s:
             source = s.get(Conversation, cid)
             if source is None:
                 return None
+            if expected_history_revision is not None and source.history_revision != expected_history_revision:
+                raise HistoryConflict(source.history_revision)
             source_msgs = s.execute(
                 select(Message)
-                .where(Message.conversation_id == cid, Message.seq <= through_seq)
-                .order_by(Message.seq)
+                .where(Message.conversation_id == cid)
+                .order_by(Message.seq, Message.id).limit(through_seq + 1)
             ).scalars().all()
-            if not source_msgs or source_msgs[-1].seq != through_seq:
+            if len(source_msgs) != through_seq + 1:
                 raise IndexError('消息序号越界')
 
             suffix = '（分支）'
@@ -1115,11 +1375,13 @@ class ConversationStore:
                 if state.namespace == 'tool_policy' or state.key in aids:
                     s.add(ConversationState(conversation_id=branch_conv.id, namespace=state.namespace,
                                             key=state.key, value=state.value, updated_at=now))
-            s.commit()
 
-            data = self._conv_to_dict(branch_conv)
-            data['messages'] = [self._msg_to_dict(m, public) for m in source_msgs]
-            return data
+            if not window:
+                data = self._conv_to_dict(branch_conv)
+                data['messages'] = [self._msg_to_dict(m, public) for m in source_msgs]
+                return data
+            branch_id = branch_conv.id
+        return self.get_history_page(branch_id)
 
     def save_messages(self, cid: str, messages: list[dict]) -> dict[str, Any] | None:
         """覆盖会话消息历史（服务端 seq 是完整真相），结果与整段重写等价。
@@ -1141,26 +1403,32 @@ class ConversationStore:
             if conv is None:
                 return None
             stored = s.execute(
-                select(Message.seq, *(getattr(Message, name) for name in _MESSAGE_FIELDS))
+                select(Message.seq, Message.id, *(getattr(Message, name) for name in _MESSAGE_FIELDS))
                 .where(Message.conversation_id == cid)
-                .order_by(Message.seq)
+                .order_by(Message.seq, Message.id)
             ).all()
             keep = 0
-            # 本类写入的 seq 恒为 0..n-1；遗留的断档 / 重复数据直接整段重写
-            if all(row[0] == i for i, row in enumerate(stored)):
-                for row, new in zip(stored, rows):
-                    if tuple(row)[1:] != new:
-                        break
-                    keep += 1
+            for row, new in zip(stored, rows):
+                if tuple(row)[2:] != new:
+                    break
+                keep += 1
             if keep < len(stored):
-                stale = delete(Message).where(Message.conversation_id == cid)
-                if keep:
-                    stale = stale.where(Message.seq >= keep)
-                s.execute(stale)
+                first = stored[keep]
+                s.execute(delete(Message).where(Message.conversation_id == cid, or_(
+                    Message.seq > first.seq, (Message.seq == first.seq) & (Message.id >= first.id),
+                )))
+            next_seq = stored[keep - 1].seq + 1 if keep else 0
             for i in range(keep, len(rows)):
-                s.add(Message(conversation_id=cid, seq=i, **dict(zip(_MESSAGE_FIELDS, rows[i]))))
+                seq = min(next_seq + i - keep, 2**63 - 1)
+                s.add(Message(conversation_id=cid, seq=seq, **dict(zip(_MESSAGE_FIELDS, rows[i]))))
             if keep < len(stored) or keep < len(rows):
                 conv.history_revision += 1
+                s.add(HistoryChange(conversation_id=cid, revision=conv.history_revision,
+                                    start_ordinal=keep, previous_total=len(stored)))
+                s.execute(delete(HistoryChange).where(
+                    HistoryChange.conversation_id == cid,
+                    HistoryChange.revision <= conv.history_revision - HISTORY_JOURNAL_LIMIT,
+                ))
             if not conv.title:
                 conv.title = self._auto_title(msgs)
             conv.updated_at = time.time()

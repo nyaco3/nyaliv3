@@ -247,13 +247,25 @@ class _RootSnapshot:
         self.events.append(frozen)
         self._tails[source] = len(self.events) - 1
 
-    def export(self) -> dict[str, Any] | None:
+    def export(self, history_window: tuple[int, int] | None = None) -> dict[str, Any] | None:
         """导出快照；消息前缀尚未确定时返回 None（调用方不应下发半截 recovery）。"""
         if self.messages is None:
             return None
+        start = 0
+        if history_window is not None:
+            max_turns, max_messages = history_window
+            start = max(0, len(self.messages) - max_messages)
+            turns = 0
+            for i in range(len(self.messages) - 1, start - 1, -1):
+                if self.messages[i].get('role') == 'user':
+                    turns += 1
+                    if turns == max_turns:
+                        start = i
+                        break
         return {
             'root_run_id': self.root_run_id,
-            'messages': copy.deepcopy(self.messages),
+            **({'history_offset': start} if history_window is not None else {}),
+            'messages': copy.deepcopy(self.messages[start:]),
             'history_start_index': self.history_start_index,
             'events': copy.deepcopy(self.events),
             'cursor': self.cursor,
@@ -691,6 +703,7 @@ class RunManager:
 
     def status(
         self, conversation_id: str, *, include_recovery: bool = False,
+        history_window: tuple[int, int] | None = None,
     ) -> dict[str, Any]:
         """会话的 Run 状态快照。
 
@@ -705,7 +718,7 @@ class RunManager:
             buf = self._buffers.get(conversation_id)
             data = run.snapshot() if run else None
             if data is not None and include_recovery and run.root is not None:
-                recovery = run.root.export()   # 同锁内深拷贝，与后续 delta 隔离
+                recovery = run.root.export(history_window)  # 同锁内深拷贝，与后续 delta 隔离
                 if recovery is not None:
                     data['recovery'] = recovery
             return {

@@ -1029,10 +1029,12 @@
       viewToggle.setAttribute("aria-pressed", String(hasSource && detail.rawView));
       viewToggle.setAttribute("aria-label", showSource ? "切换为原始 JSON" : "切换为源码");
       // The grep raw view is verbatim; read_file business text is never JSON-parsed.
-      rawJson.textContent = showSource ? sourceText
-        : ((hasSource || detail.name === "read_file") && detail.rawResult != null
-          ? String(detail.rawResult)
-          : prettyRaw(detail.rawResult, stateName === "pending"));
+      rawJson.textContent = detail.historyDetail
+        ? (detail.historyError || "正在加载完整工具结果…")
+        : (showSource ? sourceText
+          : ((hasSource || detail.name === "read_file") && detail.rawResult != null
+            ? String(detail.rawResult)
+            : prettyRaw(detail.rawResult, stateName === "pending")));
       rawSize.textContent = "原始结果：" + rawByteSize(detail.rawResult);
       rawSize.setAttribute("aria-label", "原始结果字节数：" + rawByteSize(detail.rawResult));
     }
@@ -1066,11 +1068,13 @@
       requestAnimationFrame(() => dialog.classList.add("show"));
       closeBtn.focus({ preventScroll: true });
       announce("已打开" + (detail.displayName || detail.name || "工具") + "调用详情");
+      if (detail.historyDetail) void loadDeferredResult(chip, detail);
     }
 
     function close() {
       if (dialog.hidden) return;
       const returnTarget = source;
+      source = null;
       setOrigin(returnTarget);
       dialog.classList.remove("show");
       if (returnTarget) returnTarget.setAttribute("aria-expanded", "false");
@@ -1152,7 +1156,10 @@
       updatePrismToolVerdict(chip, result.ok, result.rawResult, result.missing);
       const text = result.content || (chip.dataset.prismVerdict === "success" ? "已执行" : "未提供结果简述");
       detail.summaries.push(String(text));
-      if (Object.prototype.hasOwnProperty.call(result, "rawResult")) detail.rawResult = result.rawResult;
+      if (Object.prototype.hasOwnProperty.call(result, "rawResult")) {
+        detail.rawResult = result.rawResult;
+        if (detail.rawResult != null) detail.historyDetail = null;
+      }
       if (source === chip && !dialog.hidden) render(detail);
       return text;
     }
@@ -1161,16 +1168,53 @@
       const detail = details.get(chip);
       if (!detail) return;
       detail.rawResult = value;
+      if (value != null) detail.historyDetail = null;
       updatePrismToolVerdict(chip, undefined, value);
       if (source === chip && !dialog.hidden) render(detail);
     }
 
+    function setDeferredResult(chip, ref) {
+      const detail = details.get(chip);
+      // 同步只为缺少原始输出的卡片补定位，不覆盖实时流或先前已展开的结果。
+      if (!detail || detail.rawResult != null || sameHistoryDetail(detail.historyDetail, ref)) return;
+      detail.historyDetail = ref;
+      detail.historyError = "";
+      if (source === chip && !dialog.hidden) void loadDeferredResult(chip, detail);
+    }
+
+    async function loadDeferredResult(chip, detail) {
+      const ref = detail.historyDetail;
+      if (!ref || detail.historyLoading === ref) return;
+      detail.historyLoading = ref;
+      detail.historyError = "";
+      if (source === chip && !dialog.hidden) render(detail);
+      const isTarget = () => chip.isConnected && detail.historyDetail === ref;
+      const requested = historyDetailIsCurrent(ref);
+      try {
+        const message = await fetchHistoryDetail(ref);
+        if (!isTarget() || !historyDetailIsCurrent(ref)) return;
+        const result = ref.nestedCallId ? historyNestedToolResult(message, ref) : message;
+        if (Array.isArray(result.tool_results) && result.tool_results.length) {
+          const summaries = result.tool_results.map((item) => item?.content).filter((item) => typeof item === "string" && item);
+          if (summaries.length) detail.summaries = summaries;
+        }
+        detail.historyDetail = null;
+        setRawResult(chip, result.content);
+        mountAppBlock(chip, result.content);
+      } catch (error) {
+        if (!isTarget() || (requested && !historyDetailIsCurrent(ref))) return;
+        detail.historyError = historyDetailErrorText(error, "关闭并重新打开详情重试");
+        if (source === chip && !dialog.hidden) render(detail);
+      } finally {
+        if (detail.historyLoading === ref) detail.historyLoading = null;
+      }
+    }
     function getArguments(chip) {
       const detail = details.get(chip);
       return detail ? detail.argumentsRaw : "";
     }
 
-    return { register, appendInput, addResult, setRawResult, getArguments, close };
+    return { register, appendInput, addResult, setRawResult, setDeferredResult, getArguments, close };
   }
 
   const toolDetailAlert = makeToolDetailAlert();
@@ -1793,6 +1837,12 @@
     role: null,         // 当前会话的场景 key
     messages: [],       // 当前会话消息历史（含 tool 消息，与数据库一致）
     historyRevision: null, // 与最后一次可信历史快照绑定，不能从设置响应更新
+    // 历史分页窗口：state.messages 只是会话尾部的一段（可信持久化前缀 + 乐观尾部）。
+    historyStart: 0,    // 窗口首条（state.messages[0]）在整段历史中的绝对序号
+    historyBase: null,  // 与 historyRevision 绑定的可信持久化窗口（null = 不可信，如 recovery 前缀）
+    historyTotal: null, // 该版本下历史总条数（= historyStart + historyBase.length）
+    historySeq: 0,      // 窗口替换代数（前插更早分页不递增），用于丢弃过期的分页 / 同步响应
+    historyOlderLoading: false, // 更早分页请求进行中（同一时刻最多一页）
     busy: false,
     readOnly: false,    // 当前会话只读（服务端 read_only：已退役角色的历史会话）
     usage: {            // 右栏「模型与上下文」统计：tokens 为最新一轮 total_tokens
@@ -1886,9 +1936,11 @@
     return button;
   }
 
+  /* start / end 为绝对序号（与服务端历史一致），按当前窗口换算。 */
   function responseMarkdown(start, end) {
+    const base = state.historyStart || 0;
     return state.messages
-      .slice(start, end + 1)
+      .slice(Math.max(0, start - base), Math.max(0, end - base + 1))
       .filter((m) => m.role === "assistant" && m.content)
       .map((m) => m.content)
       .join("\n\n");
@@ -1940,23 +1992,40 @@
     }
   }
 
-  function findResponseBounds(searchStart, searchEnd = state.messages.length) {
+  /* 绝对序号 → 当前窗口下标；不在窗口（或不在可信持久化前缀）内返回 -1。 */
+  function historyLocalIndex(absolute, persistedOnly = false) {
+    if (!Number.isSafeInteger(absolute)) return -1;
+    const local = absolute - (state.historyStart || 0);
+    const limit = persistedOnly ? (state.historyBase ? state.historyBase.length : 0) : state.messages.length;
+    return local >= 0 && local < Math.min(limit, state.messages.length) ? local : -1;
+  }
+
+  /* searchStart / searchEnd / 返回值均为绝对序号。 */
+  function findResponseBounds(searchStart, searchEnd = (state.historyStart || 0) + state.messages.length) {
+    const base = state.historyStart || 0;
     let start = -1;
     let end = -1;
-    for (let i = Math.max(0, searchStart); i < searchEnd; i++) {
+    for (let i = Math.max(0, searchStart - base); i < Math.min(searchEnd - base, state.messages.length); i++) {
       const role = state.messages[i].role;
       if (role === "user" && start >= 0) break;
       if (start < 0 && (role === "assistant" || role === "subagent")) start = i;
       if (start >= 0) end = i;
     }
-    return start >= 0 ? { start, end } : null;
+    return start >= 0 ? { start: base + start, end: base + end } : null;
   }
 
   async function retryResponse(conversationId, responseStart) {
     if (state.busy || state.readOnly || state.convId !== conversationId || !hasHistoryRevision()) return;
+    // 操作条捕获的是绝对序号：分页前插后仍指向同一条消息；不在可信窗口内则拒绝。
+    const local = historyLocalIndex(responseStart, true);
+    const target = local >= 0 ? state.messages[local] : null;
+    if (!target || (target.role !== "assistant" && target.role !== "subagent")) {
+      announce("该回复已不在当前历史中，请刷新会话后再试");
+      return;
+    }
     cancelInlineEdit("replace");
     const snapshot = state.messages.slice();
-    state.messages = state.messages.slice(0, responseStart);
+    state.messages = state.messages.slice(0, local);
     replayHistory(state.messages);
     setFollowBottom(true);
     announce("正在请求重新生成");
@@ -1964,17 +2033,29 @@
   }
 
   async function branchResponse(conversationId, responseEnd) {
-    if (state.busy || state.readOnly || state.convId !== conversationId) return;
+    if (state.busy || state.readOnly || state.convId !== conversationId || !hasHistoryRevision()) return;
+    if (historyLocalIndex(responseEnd, true) < 0) {
+      announce("该回复已不在当前历史中，请刷新会话后再试");
+      return;
+    }
     const epoch = state.epoch;
     const navigation = ++state.navigationSeq;
     setBusyUI(true);
     try {
-      const resp = await fetch("/api/conversations/" + encodeURIComponent(conversationId) + "/branch", {
+      const resp = await fetch("/api/conversations/" + encodeURIComponent(conversationId) + "/branch?window=1", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message_index: responseEnd }),
+        body: JSON.stringify({ message_index: responseEnd, expected_history_revision: state.historyRevision }),
       });
       const data = await resp.json();
       if (navigation !== state.navigationSeq || epoch !== state.epoch) return;
+      if (resp.status === 409 && data.code === "history_conflict") {
+        const synced = await syncMessages(conversationId, epoch);
+        if (navigation !== state.navigationSeq || epoch !== state.epoch) return;
+        if (!synced) state.historyRevision = null;
+        else { replayHistory(state.messages); if (!state.messages.length) renderEmpty(); }
+        renderError("历史已发生变化", synced ? "已同步最新历史，请核对后手动创建分支。" : "同步失败，请重新打开会话。");
+        return;
+      }
       if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
       // 刚创建的分支不可能已有 Run：响应里的历史即最终态
       adoptConversation(data.conversation, false, { status: "idle" });
@@ -2033,9 +2114,11 @@
     return node;
   }
 
+  /* messageIndex 为绝对序号；只允许编辑可信持久化窗口内的用户消息。 */
   function openInlineEdit(conversationId, messageIndex, restore = null) {
     if (authBlocked() || state.busy || state.readOnly || state.convId !== conversationId) return;
-    const message = state.messages[messageIndex];
+    const local = historyLocalIndex(messageIndex, true);
+    const message = local >= 0 ? state.messages[local] : null;
     if (!message || message.role !== "user") return;
     const wrap = userBubbleFor(messageIndex);
     const inner = wrap && wrap.querySelector(".msg-inner");
@@ -2056,11 +2139,11 @@
       bubble: inner.querySelector(".msg-bubble"),
       text: restore ? restore.text : stripRoundTime(message.content),
       extras,
-      describeLines: WB.edit.describe(WB.edit.impact(state.messages, messageIndex), toolDisplayName),
+      describeLines: WB.edit.describe(WB.edit.impact(state.messages, local), toolDisplayName),
       onCancel() {
         if (inlineEdit && inlineEdit.editor === editor) inlineEdit = null;
       },
-      onSubmit: (text, flags) => submitInlineEdit({ conversationId, messageIndex, epoch, text, flags, meta }),
+      onSubmit: (text, flags) => submitInlineEdit({ conversationId, messageIndex, epoch, text, flags, meta, message }),
     });
     inlineEdit = { editor, cid: conversationId, index: messageIndex, epoch };
     if (restore && restore.error) editor.showError(restore.error);
@@ -2068,14 +2151,18 @@
     wrap.scrollIntoView({ block: "nearest" });
   }
 
-  async function submitInlineEdit({ conversationId, messageIndex, epoch, text, flags, meta }) {
+  async function submitInlineEdit({ conversationId, messageIndex, epoch, text, flags, meta, message }) {
     if (authBlocked()) throw new Error("认证已失效，未提交");
     if (state.busy || state.readOnly || state.convId !== conversationId || state.epoch !== epoch) {
       throw new Error("会话状态已变化（运行中或已切换），未提交；历史保持原样");
     }
     if (!hasHistoryRevision()) throw new Error("历史版本不可用，请重新打开会话后再试");
-    const original = state.messages[messageIndex];
-    if (!original || original.role !== "user") throw new Error("原消息已不存在，未提交");
+    // 绝对序号在分页前插后仍有效；窗口被重置（消息对象不同）则拒绝，避免编辑错位。
+    const local = historyLocalIndex(messageIndex, true);
+    const original = local >= 0 ? state.messages[local] : null;
+    if (!original || original.role !== "user" || (message && original !== message)) {
+      throw new Error("原消息已不存在或历史已更新，未提交");
+    }
     if (!state.models.some((model) => model.id === els.modelSel.value)) {
       throw new Error("当前会话的模型源不可用，请先选择其他模型");
     }
@@ -2083,7 +2170,7 @@
     const attachments = flags.keepFiles && meta ? meta.files.filter((f) => f.id) : [];
     const manualSkill = flags.reloadSkill && meta && meta.skill && meta.skill.name ? { name: meta.skill.name } : null;
     inlineEdit = null;
-    state.messages = state.messages.slice(0, messageIndex);
+    state.messages = state.messages.slice(0, local);
     state.messages.push({
       role: "user", content: text,
       localMeta: { skill: manualSkill, files: attachments },
@@ -2294,6 +2381,7 @@
       cancelInlineEdit("busy"); // 运行开始：未提交的原地编辑安全作废，不改历史
     }
     syncWriteLocks();
+    syncOlderHistoryBar(); // 运行中暂停更早分页（顶部条给出原因）
     renderConversationInfo();
     foldOnBusyChange(busy);
     syncConvRunMarks();
@@ -2309,10 +2397,10 @@
     state.navigationSeq += 1;
     state.convId = null;
     state.conv = null;
-    state.historyRevision = null;
     state.role = null;
     state.readOnly = false;
-    state.messages = [];
+    setHistoryWindow(0, null, null, null);
+    syncOlderHistoryBar();
     state.subagentResumeCards?.clear();
     selectedManualSkill = null;
     renderSelectedManualSkill();
@@ -5821,7 +5909,8 @@
   /* 当前会话是否仍在服务端存在（级联删除后判断是否需要清空主区） */
   async function conversationStillExists(cid) {
     try {
-      const resp = await fetch("/api/conversations/" + encodeURIComponent(cid));
+      // 只需判断存在性：读轻量的运行状态（会话不存在时 404），不拉取历史。
+      const resp = await fetch("/api/conversations/" + encodeURIComponent(cid) + "/run");
       return resp.status !== 404;
     } catch (_) {
       return true; // 网络异常时不贸然清空主区
@@ -6179,6 +6268,7 @@
     els.thread.querySelectorAll(".msg, .note, .err").forEach((n) => n.remove());
     state.segments = []; // 渐进渲染游标复位：否则残留游标会在滚动时误挂载旧回合
     state.segmentStart = 0;
+    syncOlderHistoryBar();
     setFollowBottom(false); // 回到场景选择：关闭「保持底部」，进入新会话后由发送动作重新激活
     const e = els.emptyState;
     e.textContent = "";
@@ -6502,7 +6592,7 @@
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
       if (cid !== state.convId || epoch !== state.epoch) return;
-      state.conv = { ...state.conv, ...data.conversation };
+      state.conv = { ...state.conv, ...conversationMeta(data.conversation) }; // 只合并元信息，不触碰历史窗口与版本
       renderConversationInfo();
       announce(title ? "对话标题已修改" : "对话标题已重置");
       await refreshConvs();
@@ -6554,10 +6644,12 @@
       // 这次读到的历史就是最终态，attachRun 直接复用首次回放（不再重取、重放）。
       const loadedRun = await fetchRunStatus(id, false).catch(() => null);
       if (navigation !== state.navigationSeq) return;
-      const resp = await fetch("/api/conversations/" + encodeURIComponent(id));
+      // 只读最新一页（最近若干回合）；更早的历史滚动到顶部 / 点击时按页向前加载。
+      const resp = await fetch(historyUrl(id), { cache: "no-store" });
       if (!resp.ok) throw new Error("HTTP " + resp.status);
       const data = await resp.json();
       if (navigation !== state.navigationSeq) return;
+      if (!parseHistoryPayload(data.conversation)) throw new Error("历史分页响应无效");
       adoptConversation(data.conversation, false, loadedRun);
       scrollToBottom();
       void refreshRunMarks(); // 刚离开的会话可能仍在服务端运行：用服务端状态刷新列表标记
@@ -6594,7 +6686,7 @@
     switchComposerDraft(conv.id);
     state.navigationSeq += 1;
     state.convId = conv.id;
-    state.conv = conv;
+    state.conv = conversationMeta(conv); // 消息只存于历史窗口，元信息不保留分页消息副本
     state.role = conv.role;
     state.readOnly = !!conv.read_only;
     // 本次选择的 Skill 只属于当前草稿：切换会话即清除（历史消息里的 Skill 快照由服务端保存）。
@@ -6631,12 +6723,269 @@
     refreshProgress(conv.id); // 在订阅 epoch 确立后发起状态恢复
   }
 
+  /* ---------- 历史分页窗口 ----------
+     GET /api/conversations/<cid>/history → {conversation: {...元信息, messages, history_revision,
+     history_start（绝对起点）, history_total, history_mode: page|delta|reset, subagent_resumes}}
+       无参数                     → 最新一页（打开会话 / 版本不可用时重置）
+       ?before=N&revision=R       → N 之前的一页（版本过期 409）
+       ?since_revision=R&start=S  → 增量：history_start 为绝对拼接位置（未变化时 = total 且 messages 为空）；
+                                    reset 表示变化早于 S，整窗替换
+     不变量：可信窗口总是延伸到历史末尾（historyStart + historyBase.length === historyTotal）。
+     state.messages 是展示序列（可信前缀 + 乐观尾部）；同步只基于 historyBase 拼接，
+     因此乐观截断 / 追加与服务端「未变化」都能正确回到可信历史。 */
+  const HISTORY_MODES = ["page", "delta", "reset"];
+  let olderHistoryBar = null;    // 窗口顶部「加载更早的消息」条（{bar, button}）
+  let olderHistoryArmed = false; // 只有用户上滚手势能触发自动分页，程序性滚动补偿不会连锁拉取
+
+  function historyUrl(cid, params = null) {
+    const query = params
+      ? new URLSearchParams(Object.entries(params).map(([key, value]) => [key, String(value)])).toString()
+      : "";
+    return "/api/conversations/" + encodeURIComponent(cid) + "/history" + (query ? "?" + query : "");
+  }
+
+  function historyInt(value) {
+    return Number.isSafeInteger(value) && value >= 0;
+  }
+
+  function conversationMeta(conv) {
+    if (!conv || typeof conv !== "object") return conv;
+    const { messages: _messages, subagent_resumes: _resumes, ...meta } = conv;
+    return meta;
+  }
+
+  // 校验并规范化一次历史响应；无效返回 null。缺分页字段（如分支创建响应）按完整历史兼容：起点 0。
+  function parseHistoryPayload(conv) {
+    if (!conv || typeof conv !== "object" || !Array.isArray(conv.messages)) return null;
+    const start = conv.history_start == null ? 0 : conv.history_start;
+    if (!historyInt(start)) return null;
+    const messages = conv.messages.map(normalizeMsg);
+    const total = conv.history_total == null ? start + messages.length : conv.history_total;
+    if (!historyInt(total) || start > total) return null;
+    const revision = historyInt(conv.history_revision) ? conv.history_revision : null;
+    const mode = HISTORY_MODES.includes(conv.history_mode) ? conv.history_mode : "page";
+    return { start, total, revision, mode, messages, readOnly: conv.read_only === true, resumes: conv.subagent_resumes };
+  }
+
+  // 只合并服务端确认且与本批中断卡片匹配的检查点，不从卡片摘要推断续跑资格。
+  function mergeHistoryResumes(into, supplied, messages, end = messages.length) {
+    if (!supplied || typeof supplied !== "object" || Array.isArray(supplied) || !Object.keys(supplied).length) return;
+    for (let i = 0; i < end; i++) {
+      if (messages[i].role !== "subagent") continue;
+      const data = parseJsonObject(messages[i].content);
+      if (data?.aborted !== true || !Array.isArray(data.events) || typeof data.id !== "string" || !data.id) continue;
+      if (!Object.prototype.hasOwnProperty.call(supplied, data.id)) continue;
+      const resumeId = supplied[data.id];
+      if (typeof resumeId === "string" && resumeId && resumeId === data.resume_id) into[data.id] = resumeId;
+    }
+  }
+
+  function setHistoryResumes(page, retained = null) {
+    const resumes = Object.create(null);
+    if (page && !page.readOnly) {
+      Object.assign(resumes, retained);
+      mergeHistoryResumes(resumes, page.resumes, page.messages);
+    }
+    if (state.conv) state.conv.subagent_resumes = resumes;
+  }
+
+  // 整窗替换（打开 / 重置 / 增量拼接 / recovery / 离开）；display 缺省为可信窗口副本。
+  function setHistoryWindow(start, base, revision, total, display = null) {
+    state.historyStart = historyInt(start) ? start : 0;
+    state.historyBase = base;
+    state.historyRevision = base && historyInt(revision) ? revision : null;
+    if (state.historyRevision == null) setHistoryResumes(null);
+    state.historyTotal = base && historyInt(total) ? total : null;
+    state.messages = display || (base ? base.slice() : []);
+    state.historySeq += 1;
+    state.historyOlderLoading = false; // 进行中的更早分页按 historySeq 作废
+    olderHistoryArmed = false;
+  }
+
   // 只允许消息数组及其同一次读取的版本一起采用。
   function adoptHistorySnapshot(conv) {
-    const messages = Array.isArray(conv.messages) ? conv.messages.map(normalizeMsg) : [];
-    const revision = conv.history_revision;
-    state.messages = messages;
-    state.historyRevision = Array.isArray(conv.messages) && Number.isSafeInteger(revision) && revision >= 0 ? revision : null;
+    const page = parseHistoryPayload(conv);
+    if (!page || page.mode === "delta") {
+      setHistoryWindow(0, null, null, null);
+      return;
+    }
+    const trusted = page.revision != null && page.start + page.messages.length === page.total;
+    setHistoryWindow(page.start, trusted ? page.messages : null, page.revision, page.total,
+      trusted ? null : page.messages);
+    if (trusted) setHistoryResumes(page);
+  }
+
+  /* 把一次同步响应应用到窗口。返回 {mode, splice, unchanged, startChanged}；
+     无法安全拼接（缺口 / 越界 / 版本缺失）返回 null，由调用方改取最新页。 */
+  function applyHistoryPayload(page) {
+    if (!page || page.revision == null) return null;
+    const prevStart = state.historyStart || 0;
+    if (page.mode === "delta") {
+      const base = state.historyBase;
+      if (!base || !historyInt(state.historyRevision) || page.revision < state.historyRevision) return null;
+      const local = page.start - prevStart;
+      if (local < 0 || local > base.length) return null;
+      const next = base.slice(0, local).concat(page.messages);
+      if (prevStart + next.length !== page.total) return null;
+      const unchanged = page.revision === state.historyRevision;
+      if (unchanged && (page.messages.length || local !== base.length)) return null;
+      const retained = Object.create(null);
+      // 资格还依赖紧随卡片的工具结果；拼接点前一条卡片不能沿用旧资格。
+      mergeHistoryResumes(retained, state.conv?.subagent_resumes, base, local - 1);
+      setHistoryWindow(prevStart, next, page.revision, page.total);
+      setHistoryResumes(page, retained);
+      return { mode: "delta", splice: page.start, unchanged, startChanged: false };
+    }
+    if (page.start + page.messages.length !== page.total) return null;
+    setHistoryWindow(page.start, page.messages, page.revision, page.total);
+    setHistoryResumes(page);
+    return { mode: page.mode, splice: page.start, unchanged: false, startChanged: page.start !== prevStart };
+  }
+
+  /* 更早分页状态：运行中（含 recovery / 乐观尾部）或版本未确认时不加载，并在顶部条说明原因。 */
+  function olderHistoryState() {
+    if (!state.convId || !(state.historyStart > 0)) return "none";
+    if (state.historyOlderLoading) return "loading";
+    if (state.busy) return "busy";
+    if (!state.historyBase || !historyInt(state.historyRevision)) return "unknown";
+    return "ready";
+  }
+
+  const OLDER_HISTORY_TEXT = {
+    loading: "正在加载更早的消息…",
+    busy: "运行结束后可加载更早的消息",
+    unknown: "历史版本待确认，稍后可加载更早的消息",
+    ready: "加载更早的消息",
+  };
+
+  /* 顶部条只在内存中的回合全部挂载后出现（state.segmentStart === 0），始终是 thread 第一个子节点。 */
+  function syncOlderHistoryBar() {
+    if (!els.thread) return;
+    if (!olderHistoryBar) {
+      const bar = el("div", "history-older");
+      bar.style.cssText = "width:var(--thread-w,100%);max-width:100%;margin:0 auto 1rem;justify-content:center;";
+      const button = el("button", "pick-manage history-older-btn");
+      button.type = "button";
+      button.style.cssText = "margin-top:0;min-height:44px;";
+      button.addEventListener("click", () => { void loadOlderHistory(); });
+      bar.appendChild(button);
+      olderHistoryBar = { bar, button };
+    }
+    const { bar, button } = olderHistoryBar;
+    const status = olderHistoryState();
+    const show = status !== "none" && !state.segmentStart;
+    if (els.thread.firstChild !== bar) els.thread.insertBefore(bar, els.thread.firstChild);
+    bar.style.display = show ? "flex" : "none";
+    button.disabled = status !== "ready";
+    button.textContent = OLDER_HISTORY_TEXT[status] || "";
+    button.setAttribute("aria-busy", status === "loading" ? "true" : "false");
+  }
+
+  // 渐进挂载的插入锚点：始终在顶部条之后。
+  function olderHistoryAnchor() {
+    const bar = olderHistoryBar && olderHistoryBar.bar;
+    return bar && bar.parentNode === els.thread ? bar.nextSibling : els.thread.firstChild;
+  }
+
+  // 用户上滚手势：已在顶部则立即拉一页；否则武装，滚到顶部时由 scroll 事件消费。
+  function olderHistoryGesture() {
+    olderHistoryArmed = true;
+    if (els.thread.scrollTop <= 40 && !state.segmentStart && olderHistoryState() === "ready") {
+      olderHistoryArmed = false;
+      void loadOlderHistory();
+    }
+  }
+
+  /* 向前加载一页（同一时刻最多一页）。响应只在会话 / 订阅 / 窗口代数 / 起点 / 版本都未变化且空闲时采用；
+     409 表示版本已过期：增量同步后重放，由用户再次加载。 */
+  async function loadOlderHistory() {
+    if (authBlocked() || olderHistoryState() !== "ready" || state.segmentStart > 0) return false;
+    const cid = state.convId;
+    const epoch = state.epoch;
+    const seq = state.historySeq;
+    const before = state.historyStart;
+    const revision = state.historyRevision;
+    const token = {};
+    state.historyOlderLoading = token;
+    syncOlderHistoryBar();
+    const current = () => !authBlocked() && cid === state.convId && epoch === state.epoch && seq === state.historySeq
+      && before === state.historyStart && revision === state.historyRevision && !state.busy;
+    try {
+      const resp = await fetch(historyUrl(cid, { before, revision }), { cache: "no-store" });
+      if (resp.status === 409) {
+        if (!current()) return false;
+        state.historyOlderLoading = false;
+        announce("历史已更新，正在同步最新内容；请稍后再加载更早的消息");
+        const outcome = await syncMessages(cid, epoch);
+        if (outcome && !outcome.unchanged && cid === state.convId && epoch === state.epoch && !state.busy) {
+          replayHistory(state.messages);
+          if (!state.messages.length) renderEmpty();
+        }
+        return false;
+      }
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const data = await resp.json();
+      if (!current()) return false;
+      const page = parseHistoryPayload(data.conversation);
+      if (!page || page.mode !== "page" || page.revision !== revision || page.total !== state.historyTotal
+          || !page.messages.length || page.start + page.messages.length !== before) {
+        throw new Error("分页响应与当前窗口不衔接");
+      }
+      prependHistoryPage(page);
+      return true;
+    } catch (error) {
+      if (cid === state.convId && epoch === state.epoch && error.name !== "AbortError") {
+        announce("加载更早的消息失败：" + error.message);
+      }
+      return false;
+    } finally {
+      if (state.historyOlderLoading === token) state.historyOlderLoading = false;
+      olderHistoryArmed = false; // 加载期间累积的手势不延续到下一页，需新的上滚手势
+      syncOlderHistoryBar();
+    }
+  }
+
+  /* 前插一页：起点落在回合边界时只为新页构建回合并按需挂载（现有 DOM / iframe 不动，scrollTop 补偿）；
+     旧起点切在回合中间时整窗重建以合并该回合，并按距底部距离保持视口锚点。 */
+  function prependHistoryPage(page) {
+    const thread = els.thread;
+    const firstOld = state.messages[0];
+    const mountedBefore = state.segments.length - state.segmentStart;
+    state.historyStart = page.start;
+    state.historyBase = page.messages.concat(state.historyBase || []);
+    state.messages = page.messages.concat(state.messages);
+    setHistoryResumes(page, state.conv?.subagent_resumes);
+    if (!firstOld || firstOld.role === "user") {
+      const beforeH = thread.scrollHeight;
+      const beforeT = thread.scrollTop;
+      const segments = buildReplaySegments(page.messages);
+      state.segments = segments.concat(state.segments);
+      state.segmentStart += segments.length;
+      // 补齐新页与旧窗口跨页配对的工具详情，已构建回合仍使用原绝对序号。
+      hydrateVisibleToolRaw(state.messages);
+      loadOlderSegments();
+      syncOlderHistoryBar(); // 仍有未挂载回合时隐藏顶部条
+      // 顶部条隐藏与新回合插入都发生在视口上方：按总高度差补偿一次，视口内容不跳动
+      const prev = thread.style.scrollBehavior;
+      thread.style.scrollBehavior = "auto";
+      thread.scrollTop = beforeT + (thread.scrollHeight - beforeH);
+      thread.style.scrollBehavior = prev;
+    } else {
+      const fromBottom = thread.scrollHeight - thread.scrollTop;
+      cancelInlineEdit("replace"); // 整窗重建会移除编辑器所在气泡
+      replayHistory(state.messages);
+      for (let guard = 0; state.segmentStart > 0
+          && state.segments.length - state.segmentStart <= mountedBefore && guard < 500; guard++) {
+        loadOlderSegments();
+      }
+      const prev = thread.style.scrollBehavior;
+      thread.style.scrollBehavior = "auto";
+      thread.scrollTop = Math.max(0, thread.scrollHeight - fromBottom);
+      thread.style.scrollBehavior = prev;
+    }
+    state.subagentResumeCards?.forEach((sa) => sa.controls.refresh());
+    syncOlderHistoryBar();
+    announce("已加载更早的 " + page.messages.length + " 条消息");
   }
 
   function hasHistoryRevision() {
@@ -6655,6 +7004,7 @@
     if (m.tool_calls) out.tool_calls = m.tool_calls;
     if (m.tool_call_id) out.tool_call_id = m.tool_call_id;
     if (m.tool_results) out.tool_results = m.tool_results;
+    if (m.detail_deferred === true) out.detail_deferred = true;
     if (m.image_inputs) out.image_inputs = m.image_inputs;
     if (m.image_outputs) out.image_outputs = m.image_outputs;
     // response_items（Responses 内部推理状态）只在服务端流转，/chat 时由服务端按库回填。
@@ -6671,13 +7021,23 @@
   const SEGMENT_BATCH = 1;   // 滚动到顶部时每次追加的回合数
 
   /* 把历史消息回放到主区：用户气泡 + 助手（悄悄话 + 正文）+ 工具调用过程。
-     全部消息仍在前端内存（state.messages / state.segments），
-     HTML 仅挂载最近 SEGMENT_INITIAL 个问答回合。 */
+     当前历史窗口的消息在前端内存（state.messages / state.segments），
+     HTML 仅挂载最近 SEGMENT_INITIAL 个问答回合；messages 必须从 state.historyStart 开始。 */
   function replayHistory(messages, suppressLastActions = false) {
     toolDetailAlert.close();
     state.subagentResumeCards?.clear();
     resetAppBlocks();
     els.thread.querySelectorAll(".msg, .note, .err").forEach((n) => n.remove());
+    state.deferredActions = null; // 被抑制的最后回答操作条（运行状态查证后由 attachRun 补挂）
+    const segments = buildReplaySegments(messages, suppressLastActions);
+    mountReplaySegments(segments);
+  }
+
+  /* 只构建回合 DOM（不挂载）。messages[i] 的绝对序号为 state.historyStart + i：
+     循环内 messageIndex 是窗口内下标，用户气泡 / 操作条一律换算为绝对序号。
+     前插分页时先把 historyStart 设为新页起点，再只用新页消息调用。 */
+  function buildReplaySegments(messages, suppressLastActions = false) {
+    const base = state.historyStart || 0;
     // 一个带 tool_calls 的助手消息对应一个 turn；其后的 tool 消息按
     // tool_call_id 挂到对应工具卡片上，等下一个 user/assistant 或结尾再收尾，
     // 避免提前 endTurn 触发 settleChips 把未挂结果的卡片标成「已执行」。
@@ -6685,9 +7045,11 @@
     let openSeg = null;  // 等待助手回复归入的回合（user 消息创建，assistant 归入）
     let turn = null;
     let chips = {}; // tool_call_id -> 工具卡片（DOM）
-    state.deferredActions = null; // 被抑制的最后回答操作条（运行状态查证后由 attachRun 补挂）
     const closeTurn = (last = false) => {
       if (!turn) return;
+      // 窗口内下标 → 绝对序号：操作条闭包在分页前插 / 窗口起点变化后仍指向同一条消息
+      if (turn.responseStart != null) turn.responseStart += base;
+      if (turn.responseEnd != null) turn.responseEnd += base;
       finalizePhase(turn, true);
       const empty = !turn.inner.childElementCount;
       endTurn(turn);
@@ -6695,6 +7057,9 @@
         // 空回合（无任何产出）：从所属回合中剔除，避免挂载出空白消息
         turn.seg.els = turn.seg.els.filter((e) => e !== turn.wrap);
         if (!turn.seg.els.length) segments.pop();
+      } else if (!empty && base > 0 && turn.seg && turn.seg === segments[0] && turn.seg.els[0] === turn.wrap) {
+        // 窗口起点切在回复中间：真实起点未知，不挂操作条，避免重新生成 / 分支指向半截回复；
+        // 加载更早分页时整窗重建（见 prependHistoryPage）后再挂。
       } else if (!empty && last && suppressLastActions) {
         state.deferredActions = { turn, start: turn.responseStart, end: turn.responseEnd };
       } else if (!empty) {
@@ -6707,7 +7072,7 @@
       const m = messages[messageIndex];
       if (m.role === "user") {
         closeTurn();
-        const seg = { els: [addUserMsg(m.content || "", false, messageIndex, userMetaView(m))] };
+        const seg = { els: [addUserMsg(m.content || "", false, base + messageIndex, userMetaView(m))] };
         segments.push(seg);
         openSeg = seg;
       } else if (m.role === "subagent") {
@@ -6723,11 +7088,12 @@
         }
         if (turn.responseStart == null) turn.responseStart = messageIndex;
         turn.responseEnd = messageIndex;
-        let data = null;
-        try {
-          data = JSON.parse(m.content || "null");
-        } catch (_) { data = null; }
-        if (data && Array.isArray(data.events)) mountSubagentReplay(turn, data);
+        const data = parseJsonObject(m.content);
+        if (data && Array.isArray(data.events)) {
+          const ref = m.detail_deferred === true || data.detail_deferred === true
+            ? historyDetailRef(m, messageIndex, data.id) : null;
+          mountSubagentReplay(turn, data, ref);
+        }
       } else if (m.role === "assistant") {
         if (!turn) {
           // 首条 assistant 消息：归属到前置用户消息的回合（无则建独立回合）
@@ -6789,14 +7155,19 @@
         // （tool_results，与实时渲染一致）；旧数据没有时回退到原始 tool 输出。
         const chip = m.tool_call_id && chips[m.tool_call_id];
         if (chip && chip.dataset.resolved !== "true") {
+          const deferred = m.detail_deferred === true;
           const results = (m.tool_results && m.tool_results.length)
             ? m.tool_results
-            : [{ content: formatToolResult(m.content || "") }];
+            : [{ content: m.content || "" }];
           for (const r of results) {
-            appendToolResult(chip, formatToolResult(r.content || ""), r.ok, m.content || "");
+            appendToolResult(chip, formatToolResult(r.content || ""), r.ok, deferred ? undefined : (m.content || ""));
           }
-          // 多条友好提示都属于同一工具；原始结果只需设置一次，保持完整不截断。
-          toolDetailAlert.setRawResult(chip, m.content || "");
+          if (deferred) {
+            toolDetailAlert.setDeferredResult(chip, historyDetailRef(m, messageIndex));
+          } else {
+            toolDetailAlert.setRawResult(chip, m.content || "");
+          }
+          // 分页可能只给 visualize 最小回执：立即挂 App Block，但不将其当成完整原始结果。
           mountAppBlock(chip, m.content || "");
         }
         if (turn && m.image_outputs && m.image_outputs.length) {
@@ -6805,38 +7176,82 @@
       }
     }
     closeTurn(true);
+    return segments;
+  }
 
+  function mountReplaySegments(segments) {
     // 渐进挂载：只挂载最近 N 个回合，更早的留在内存（滚动到顶部时再追加）
     state.segments = segments;
     state.segmentStart = Math.max(0, segments.length - SEGMENT_INITIAL);
     for (let i = state.segmentStart; i < segments.length; i++) {
       mountSegment(segments[i]);
     }
-    // 内容不足一屏时继续向上补载，直到填满或全部加载完
+    // 内容不足一屏时继续向上补载内存中的回合（不会为填屏发起分页请求）
     while (state.segmentStart > 0 && els.thread.scrollHeight <= els.thread.clientHeight) {
       loadOlderSegments();
     }
+    syncOlderHistoryBar();
 
     els.emptyState.classList.add("hidden");
     scrollToBottom(); // 回放完历史后直接定位到最近聊天内容
   }
 
-  /* 历史回放：重建子代理卡片（完整过程，默认收起）。
-     data = 后端 role='subagent' 消息的 content JSON：
-     {id, task, result, tokens, events: [{type: reasoning|reasoning_summary|content|tool|tool_result|finish, ...}]}
-
-     复用实时渲染函数：构造「子 turn 壳」逐事件驱动，
-     detailed reasoning 以 replay=true 落地；reasoning_summary 使用紧凑轨迹。 */
-  function mountSubagentReplay(turn, data) {
+  /* 历史回放复用实时子 turn。延迟详情只构建头部与结果摘要，展开后才播放事件。 */
+  function mountSubagentReplay(turn, data, ref = null) {
     const id = data.id || "history-" + Object.keys(turn.subagents || {}).length;
     const replaying = turn.replaying;
     turn.replaying = true;
-    onSubagent(turn, { ...data, id, state: "start" });
-    const sa = turn.subagents[id];
-    sa.subTurn.historical = true;
-    for (const event of data.events || []) onSubagent(turn, { id, sub: event });
-    onSubagent(turn, { ...data, id, state: "done" });
-    turn.replaying = replaying;
+    try {
+      onSubagent(turn, { ...data, id, state: "start" });
+      const sa = turn.subagents[id];
+      sa.subTurn.historical = true;
+      if (ref) sa.historyDetail = ref;
+      else replaySubagentEvents(turn, id, data.events);
+      onSubagent(turn, { ...data, id, state: "done" });
+    } finally {
+      turn.replaying = replaying;
+    }
+  }
+
+  function replaySubagentEvents(turn, id, events) {
+    const replaying = turn.replaying;
+    turn.replaying = true;
+    try {
+      for (const event of events) onSubagent(turn, { id, sub: event });
+    } finally {
+      turn.replaying = replaying;
+    }
+  }
+
+  async function loadSubagentHistory(turn, sa) {
+    const ref = sa.historyDetail;
+    if (!ref || sa.historyLoading === ref) return;
+    sa.historyLoading = ref;
+    if (!sa.historyStatus) {
+      sa.historyStatus = el("div", "run-retry-status");
+      sa.historyStatus.setAttribute("role", "status");
+      sa.subTurn.inner.appendChild(sa.historyStatus);
+    }
+    sa.historyStatus.textContent = "正在加载子代理工作过程…";
+    const isTarget = () => sa.card.isConnected && sa.historyDetail === ref;
+    const requested = historyDetailIsCurrent(ref);
+    try {
+      const message = await fetchHistoryDetail(ref);
+      if (!isTarget() || !historyDetailIsCurrent(ref)) return;
+      const data = historySubagentData(message, ref);
+      sa.historyDetail = null;
+      sa.historyStatus.remove();
+      sa.historyStatus = null;
+      replaySubagentEvents(turn, sa.id, data.events);
+      finalizePhase(sa.subTurn, true);
+      updateSubagentCost(sa, data);
+      sa.controls.update({ model: data.model, effort: data.effort });
+    } catch (error) {
+      if (!isTarget() || (requested && !historyDetailIsCurrent(ref))) return;
+      sa.historyStatus.textContent = historyDetailErrorText(error, "收起后重新展开重试");
+    } finally {
+      if (sa.historyLoading === ref) sa.historyLoading = null;
+    }
   }
 
   /* 历史回放期间把昂贵的 Markdown 渲染挂到所属回合上，回合真正挂载时才执行：
@@ -6872,8 +7287,9 @@
       materializeSegment(seg); // 先在脱离文档的节点上完成渲染，再一次性插入
       const beforeH = els.thread.scrollHeight;
       const beforeT = els.thread.scrollTop;
-      const anchor = els.thread.firstChild; // 固定锚点：新回合整体插到最前
+      const anchor = olderHistoryAnchor(); // 固定锚点：新回合整体插到最前（顶部分页条之后）
       for (const e of seg.els) els.thread.insertBefore(e, anchor);
+      if (!state.segmentStart) syncOlderHistoryBar(); // 内存回合挂完才出现分页条，高度变化一并补偿
       // 补偿滚动位置（临时关闭 smooth：立即生效，避免动画与用户滚动竞态）
       const prev = els.thread.style.scrollBehavior;
       els.thread.style.scrollBehavior = "auto";
@@ -6889,16 +7305,92 @@
     return text.slice(0, MAX) + " …";
   }
 
-  /* 流结束后以持久化消息补齐当前 DOM 中的原始结果。
-     Web 挂起式工具的恢复流可能不携带 raw_json，但 tool 消息始终保存完整结果。 */
+  function historyDetailRef(message, index, subagentId) {
+    const start = state.historyStart ?? 0;
+    return { cid: state.convId, revision: state.historyRevision, ordinal: start + index,
+      role: message.role, callId: message.tool_call_id, subagentId };
+  }
+
+  function sameHistoryDetail(a, b) {
+    return !!a && a.cid === b.cid && a.revision === b.revision && a.ordinal === b.ordinal
+      && a.role === b.role && a.callId === b.callId && a.subagentId === b.subagentId && a.nestedCallId === b.nestedCallId;
+  }
+
+  function historyDetailViewMatches(ref) {
+    // 前插只扩大窗口，不改变同一版本中已构建（含尚未挂载）卡片的绝对序号。
+    return ref.cid === state.convId && ref.ordinal >= (state.historyStart ?? 0) && ref.ordinal < state.historyTotal;
+  }
+
+  function historyDetailIsCurrent(ref) {
+    return !!ref.cid && Number.isSafeInteger(ref.revision) && ref.revision >= 0
+      && Number.isSafeInteger(ref.ordinal) && ref.ordinal >= 0
+      && historyDetailViewMatches(ref) && ref.revision === state.historyRevision && !authBlocked();
+  }
+
+  function historyDetailErrorText(error, retry) {
+    return error?.historyStale ? "历史已更新或版本不可用，请重新打开会话后再试。"
+      : "加载历史详情失败，请" + retry + "。";
+  }
+
+  async function fetchHistoryDetail(ref) {
+    if (!historyDetailIsCurrent(ref)) throw Object.assign(new Error("stale history"), { historyStale: true });
+    const resp = await fetch("/api/conversations/" + encodeURIComponent(ref.cid)
+      + "/history/" + ref.ordinal + "?revision=" + ref.revision, { cache: "no-store" });
+    if (resp.status === 409) throw Object.assign(new Error("stale history"), { historyStale: true });
+    if (!resp.ok) throw new Error("history detail request failed");
+    const { message } = await resp.json();
+    if (!message || message.role !== ref.role || message.detail_deferred === true || typeof message.content !== "string"
+        || (ref.callId && message.tool_call_id !== ref.callId)) throw new Error("invalid history detail");
+    return message;
+  }
+
+  function historySubagentData(message, ref) {
+    const data = parseJsonObject(message.content);
+    if (!data || !Array.isArray(data.events) || (ref.subagentId && data.id !== ref.subagentId)) {
+      throw new Error("invalid subagent detail");
+    }
+    return data;
+  }
+
+  function historyNestedToolResult(message, ref) {
+    const events = historySubagentData(message, ref).events.filter((event) =>
+      event?.type === "tool_result" && event.tool_call_id === ref.nestedCallId);
+    let content = null;
+    for (const event of events) {
+      if (typeof event.raw_json === "string") content = event.raw_json;
+    }
+    return { content, tool_results: events };
+  }
+
+  /* 流结束后用快照补齐可见工具的原始结果。若本页只有摘要，则只记录按需加载的位置。 */
   function hydrateVisibleToolRaw(messages) {
     const rawByCall = new Map();
-    for (const message of messages || []) {
+    const deferredByCall = new Map();
+    const deferredSubagents = new Map();
+    for (let index = 0; index < (messages?.length || 0); index++) {
+      const message = messages[index];
       if (message.role === "tool" && message.tool_call_id) {
-        rawByCall.set(message.tool_call_id, message.content || "");
+        if (message.detail_deferred === true) {
+          deferredByCall.set(message.tool_call_id, { ref: historyDetailRef(message, index), preview: message.content || "" });
+        } else rawByCall.set(message.tool_call_id, message.content || "");
       } else if (message.role === "subagent") {
         try {
           const data = JSON.parse(message.content || "null");
+          if (message.detail_deferred === true || data?.detail_deferred === true) {
+            if (!data?.id) continue;
+            const ref = historyDetailRef(message, index, data.id);
+            deferredSubagents.set(data.id, ref);
+            const sa = state.subagentResumeCards?.get(data.id);
+            if (sa?.historyDetail) {
+              if (!sameHistoryDetail(sa.historyDetail, ref)) {
+                sa.historyDetail = ref;
+                if (sa.card.isConnected && !sa.card.classList.contains("collapsed")) {
+                  void loadSubagentHistory(sa.subTurn.parentTurn, sa);
+                }
+              }
+            }
+            continue;
+          }
           for (const event of (data && data.events) || []) {
             if (event.type === "tool_result" && event.tool_call_id && "raw_json" in event) {
               rawByCall.set(event.tool_call_id, event.raw_json);
@@ -6907,32 +7399,83 @@
         } catch (_) { /* 旧版子代理消息可能不是 JSON，忽略即可 */ }
       }
     }
-    document.querySelectorAll(".tool-chip[data-call-id]").forEach((chip) => {
+    const selector = ".tool-chip[data-call-id]";
+    const chips = new Set(document.querySelectorAll(selector));
+    // 渐进挂载仍可能留着已构建但未插入文档的回合；同步后也要更新它们的版本定位。
+    for (const segment of state.segments || []) {
+      if (!segment.mounted) {
+        for (const wrapper of segment.els) wrapper.querySelectorAll(selector).forEach((chip) => chips.add(chip));
+      }
+    }
+    chips.forEach((chip) => {
       if (rawByCall.has(chip.dataset.callId)) {
         const rawResult = rawByCall.get(chip.dataset.callId);
         toolDetailAlert.setRawResult(chip, rawResult);
         mountAppBlock(chip, rawResult);
+      } else if (deferredByCall.has(chip.dataset.callId)) {
+        const { ref, preview } = deferredByCall.get(chip.dataset.callId);
+        toolDetailAlert.setDeferredResult(chip, ref);
+        mountAppBlock(chip, preview);
+      } else if (chip.dataset.callId && deferredSubagents.has(chip.dataset.subagentId)) {
+        const ref = deferredSubagents.get(chip.dataset.subagentId);
+        toolDetailAlert.setDeferredResult(chip, { ...ref, nestedCallId: chip.dataset.callId });
       }
     });
   }
 
-  /* 与数据库对齐消息历史（服务端保存了 tool 消息等前端不渲染的内容） */
+  /* 与数据库对齐消息历史（服务端保存了 tool 消息等前端不渲染的内容）。
+     有可信窗口与版本时只取增量（since_revision + 窗口起点），否则 / 无法安全拼接时改取最新一页；
+     绝不读取完整会话。成功返回 applyHistoryPayload 的结果对象（真值），失败返回 false。
+     注意：只更新数据，不重放 DOM；调用方按结果决定是否 replayHistory。 */
   async function syncMessages(cid = state.convId, epoch = state.epoch) {
     if (authBlocked() || !cid) return false;
     try {
-      const resp = await fetch("/api/conversations/" + encodeURIComponent(cid));
-      if (!resp.ok) return false;
-      const data = await resp.json();
-      if (cid !== state.convId || epoch !== state.epoch || !data.conversation
-          || !Array.isArray(data.conversation.messages)
-          || !Number.isSafeInteger(data.conversation.history_revision) || data.conversation.history_revision < 0) return false;
-      adoptHistorySnapshot(data.conversation);
-      state.conv = { ...(state.conv || {}), ...data.conversation };
-      renderConversationInfo();
-      restoreUsage(data.conversation);
-      hydrateVisibleToolRaw(state.messages);
-      return true;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (cid !== state.convId || epoch !== state.epoch) return false;
+        const delta = attempt === 0 && !!state.historyBase && historyInt(state.historyRevision);
+        const seq = state.historySeq;
+        const url = historyUrl(cid, delta
+          ? { since_revision: state.historyRevision, start: state.historyStart || 0 } : null);
+        const resp = await fetch(url, { cache: "no-store" });
+        if (authBlocked() || cid !== state.convId || epoch !== state.epoch) return false;
+        if (!resp.ok) {
+          if (delta && resp.status >= 400 && resp.status < 500 && resp.status !== 404) continue; // 增量不可用 → 最新页
+          return false;
+        }
+        const data = await resp.json();
+        if (authBlocked() || cid !== state.convId || epoch !== state.epoch) return false;
+        if (seq !== state.historySeq) continue; // 期间窗口已被替换：增量基准失效，改取最新页
+        const page = parseHistoryPayload(data.conversation);
+        const outcome = page && (delta || page.mode !== "delta") ? applyHistoryPayload(page) : null;
+        if (!outcome) {
+          if (delta) continue; // 缺口 / 不衔接：整窗重置
+          return false;
+        }
+        state.conv = { ...(state.conv || {}), ...conversationMeta(data.conversation) };
+        renderConversationInfo();
+        restoreUsage(data.conversation);
+        state.subagentResumeCards?.forEach((sa) => sa.controls.refresh());
+        hydrateVisibleToolRaw(state.messages);
+        return outcome;
+      }
+      return false;
     } catch (_) { return false; }
+  }
+
+  /* 本轮 DOM 能否原样保留：窗口起点不变、增量拼接点不晚于已渲染可信前缀的终点（否则服务端保留了
+     DOM 已截掉的消息），且已渲染前缀与新窗口逐条一致（role + content）。
+     「未变化」意味着本轮没有写入任何历史，而 DOM 含乐观消息 / 截断 → 必须重放回可信历史。 */
+  function historyKeepsDom(outcome, before) {
+    if (!outcome || outcome.unchanged || outcome.startChanged || (state.historyStart || 0) !== before.start) return false;
+    if (outcome.mode === "delta" && outcome.splice > before.prefixEnd) return false;
+    const prefix = before.prefixEnd - before.start;
+    if (prefix < 0 || prefix > state.messages.length || prefix > before.display.length) return false;
+    for (let i = 0; i < prefix; i++) {
+      const a = before.display[i];
+      const b = state.messages[i];
+      if (a !== b && (!a || !b || a.role !== b.role || a.content !== b.content)) return false;
+    }
+    return true;
   }
 
   function renderEmpty() {
@@ -7919,6 +8462,7 @@
         resolved: false,
         live: !!turn.writer,
       });
+      if (turn.subagentRecord?.id) chip.dataset.subagentId = turn.subagentRecord.id;
       p.chips[key] = chip;
       queueVisual(turn, () => {
         turn.inner.appendChild(chip);
@@ -8189,7 +8733,10 @@
         const collapsed = card.classList.toggle("collapsed");
         toggle.textContent = collapsed ? "▸" : "▾";
         toggle.setAttribute("aria-expanded", String(!collapsed));
-        if (!collapsed) card.scrollIntoView({ block: "nearest" });
+        if (!collapsed) {
+          if (sa?.historyDetail) void loadSubagentHistory(turn, sa);
+          card.scrollIntoView({ block: "nearest" });
+        }
       });
       head.appendChild(toggle);
       const taskEl = el("div", "subagent-task", seg.task || "（无任务描述）");
@@ -8873,7 +9420,8 @@
     const cid = state.convId;
     const epoch = state.epoch;
     syncMessages(cid, epoch).then((synced) => {
-      if (!synced || cid !== state.convId || epoch !== state.epoch || state.busy) return;
+      // 增量同步：服务端未变化时 DOM 已与可信窗口一致，不必重放
+      if (!synced || synced.unchanged || cid !== state.convId || epoch !== state.epoch || state.busy) return;
       replayHistory(state.messages);
       followBottom();
       refreshConvs();
@@ -9716,7 +10264,7 @@
       message.localMeta = { skill: manualSkill ? { name: manualSkill.name } : null, files: attachments };
     }
     state.messages.push(message);
-    addUserMsg(text, true, state.messages.length - 1, userMetaView(message));
+    addUserMsg(text, true, (state.historyStart || 0) + state.messages.length - 1, userMetaView(message));
     setFollowBottom(true); // 发送后激活「保持底部」：立即到底并跟随本轮回复
     els.emptyState.classList.add("hidden");
     await runTurn(manualSkill, { attachments });
@@ -9758,8 +10306,16 @@
     detachRun();
     state.controller = new AbortController();
     const turn = bindTurn(makeTurn(), state.convId);
-    turn.responseSearchStart = state.messages.length;
+    // 绝对序号：本轮新消息在服务端历史中的起点（其前为已渲染的可信前缀 + 本轮乐观用户消息）
+    turn.responseSearchStart = (state.historyStart || 0) + state.messages.length;
     turn.extras = extras || {};
+    turn.historyBefore = {
+      start: state.historyStart || 0,
+      // 已渲染的可信前缀终点：append / edit 不含本轮乐观用户消息，regenerate 截断后即全部
+      prefixEnd: turn.responseSearchStart - ((turn.extras.operation || "append") === "regenerate" ? 0 : 1),
+      display: state.messages.slice(),
+      revision: state.historyRevision,
+    };
     state.activeConversations.add(turn.convId);
     setBusyUI(true);
     const operation = turn.extras.operation || "append";
@@ -9813,11 +10369,12 @@
           autosize();
         }
         if (error.status === 409 && error.code === "history_conflict") {
-          // 快照已过期；失败时禁止基于旧版本再次提交，不自动重发。
-          state.historyRevision = null;
+          // 快照已过期：以可信窗口做增量同步（不衔接时自动改取最新页）；
+          // 同步失败则作废版本，禁止基于旧版本再次提交，不自动重发。
           setBusyUI(true);
           const synced = await syncMessages(turn.convId, turn.epoch);
           if (!ownsTurn(turn)) return;
+          if (!synced) state.historyRevision = null;
           setBusyUI(false);
           if (synced) {
             replayHistory(state.messages);
@@ -9837,7 +10394,7 @@
         // 网络/服务端故障无法判断是否已提交，只 GET 探测，绝不自动 POST。
         if (state.run.runId) await followRun(turn);
         else {
-          const last = state.messages[turn.responseSearchStart - 1];
+          const last = state.messages[turn.responseSearchStart - 1 - (state.historyStart || 0)];
           await attachRun(turn.convId, {
             expectedRun: true, draft: operation !== "regenerate" && last && last.role === "user" ? last.content : "",
             notice: error.status ? "提交状态待确认（HTTP " + error.status + "）：" + error.message : "",
@@ -9855,7 +10412,7 @@
     if (pendingAuthDraft && pendingAuthDraft.convId === turn.convId) pendingAuthDraft = null;
     const extras = turn.extras || {};
     const edit = extras.editRestore && extras.editRestore.conversationId === turn.convId ? extras.editRestore : null;
-    const index = turn.responseSearchStart - 1;
+    const index = turn.responseSearchStart - 1 - (state.historyStart || 0); // 绝对序号 → 窗口下标
     const last = state.messages[index];
     if (edit) {
       state.messages = edit.snapshot.slice();
@@ -9929,31 +10486,58 @@
     }
     if (!ownsTurn(turn)) return;
     let attempt = 0;
-    while (!authBlocked() && ownsTurn(turn) && !turn.controller.signal.aborted && !(await syncMessages(turn.convId, turn.epoch))) {
+    let outcome = false;
+    // 只取增量（或版本不可用时的最新一页），绝不读取完整会话。
+    while (!authBlocked() && ownsTurn(turn) && !turn.controller.signal.aborted
+        && !(outcome = await syncMessages(turn.convId, turn.epoch))) {
       if (authBlocked() || !ownsTurn(turn)) return;
-      showConnectionState(turn, "本轮已结束，正在同步完整历史…");
+      showConnectionState(turn, "本轮已结束，正在同步历史…");
       await reconnectDelay(turn.controller.signal, attempt++);
     }
     if (!ownsTurn(turn)) return;
     showConnectionState(turn, "");
-    if (turn.subagentResume) {
-      // 手动继续写回原位置（不同于聊天追加）；恢复同一张卡片及其完整过程。
+    const before = turn.historyBefore || { start: -1, prefixEnd: -1, display: [] };
+    if (turn.subagentResume || !historyKeepsDom(outcome, before)) {
+      // 实时 DOM 与服务端历史不再一一对应（手动继续子代理写回原位置 / 窗口重置 /
+      // 历史被他处修改 / 本轮未写入任何历史）：以可信窗口整窗重放，操作条随重放挂载。
+      const errors = Array.from(turn.inner.querySelectorAll(".run-retry-status"))
+        .map((node) => node.textContent.trim()).filter(Boolean);
       replayHistory(state.messages);
-      if (turn.subagentResumeError) renderError("继续子代理失败", turn.subagentResumeError);
+      if (!state.messages.length) renderEmpty();
+      if (turn.subagentResume) {
+        if (turn.subagentResumeError) renderError("继续子代理失败", turn.subagentResumeError);
+      } else if (outcome && outcome.unchanged) {
+        const operation = (turn.extras && turn.extras.operation) || "append";
+        const draft = operation === "edit" ? turn.extras.editRestore?.text
+          : operation === "append" ? before.display[before.display.length - 1]?.content : "";
+        if (draft) {
+          restoreComposerDraft(stripRoundTime(draft));
+          autosize();
+        }
+        renderError("本轮未写入历史", [
+          "运行状态：" + (state.run.status || "未知") + "。已恢复为服务端记录。",
+          errors.length ? "最后的提示：" + errors[errors.length - 1] : "",
+          draft ? "原消息已放回输入框，不会自动重发。" : "",
+        ].filter(Boolean).join(" "));
+      }
+    } else {
+      // 按落库位置补挂各段操作条；正常续聊只插入控件，不搬动已有内容（包括 iframe）。
+      // responseSearchStart 与操作条均为绝对序号。
+      const base = state.historyStart || 0;
+      for (const { bubble, content } of turn.appendedBubbles || []) {
+        const local = state.messages.findIndex((message, i) => i >= responseSearchStart - base
+          && message.role === "user" && (message.content === content || stripRoundTime(message.content) === content));
+        if (local < 0) continue;
+        const index = base + local;
+        const bounds = findResponseBounds(responseSearchStart, index);
+        if (bounds) mountResponseActions(turn, bounds.start, bounds.end, bubble);
+        bubble.dataset.messageIndex = String(index);
+        mountUserActions(bubble.firstElementChild, index, stripRoundTime(content));
+        responseSearchStart = index + 1;
+      }
+      const bounds = findResponseBounds(responseSearchStart);
+      if (bounds && turn.wrap.isConnected) mountResponseActions(turn, bounds.start, bounds.end);
     }
-    // 按落库位置补挂各段操作条；正常续聊只插入控件，不搬动已有内容（包括 iframe）。
-    for (const { bubble, content } of turn.appendedBubbles || []) {
-      const index = state.messages.findIndex((message, i) => i >= responseSearchStart
-        && message.role === "user" && (message.content === content || stripRoundTime(message.content) === content));
-      if (index < 0) continue;
-      const bounds = findResponseBounds(responseSearchStart, index);
-      if (bounds) mountResponseActions(turn, bounds.start, bounds.end, bubble);
-      bubble.dataset.messageIndex = String(index);
-      mountUserActions(bubble.firstElementChild, index, stripRoundTime(content));
-      responseSearchStart = index + 1;
-    }
-    const bounds = findResponseBounds(responseSearchStart);
-    if (bounds && turn.wrap.isConnected) mountResponseActions(turn, bounds.start, bounds.end);
     state.activeConversations.delete(turn.convId);
     clearAppendRequests(turn.convId);
     state.run.runId = null;
@@ -10241,8 +10825,11 @@
       throw new Error("服务端未提供完整 recovery 快照");
     }
     // 数据库可能已经包含本轮中间落库内容，绝不与 events 叠加。
-    state.messages = recovery.messages.map(normalizeMsg);
-    state.historyRevision = null; // recovery 不带与消息绑定的版本，结束时再 GET 同步
+    // window=1：messages 只是最近若干回合，history_offset 为其绝对起点（缺省视为完整前缀，起点 0）。
+    // recovery 不带与消息绑定的版本：窗口不可信（base = null），结束时改取最新一页重置。
+    const offset = historyInt(recovery.history_offset) ? recovery.history_offset : 0;
+    const prefix = recovery.messages.map(normalizeMsg);
+    setHistoryWindow(offset, null, null, null, prefix);
     replayHistory(state.messages);
     state.run.runId = snapshot.run.run_id;
     state.run.rootRunId = snapshot.run.root_run_id || recovery.root_run_id || null;
@@ -10254,7 +10841,8 @@
     turn.subagentResume = snapshot.run.kind === "subagent_resume";
     if (turn.subagentResume) turn.subagentResumeError = snapshot.run.error;
     turn.writer = null; // 快照立即回放，避免逐字动画延迟授权/轮次恢复
-    turn.responseSearchStart = state.messages.length;
+    turn.responseSearchStart = offset + prefix.length; // 绝对序号
+    turn.historyBefore = { start: offset, prefixEnd: offset + prefix.length, display: prefix.slice(), revision: null };
     turn.replaying = true;
     recovery.events.forEach((event) => dispatchRunEvent(turn, event));
     state.run.status = snapshot.status;
@@ -10309,10 +10897,11 @@
     }
   }
 
-  /* 读取会话的后台 Run 状态；replay=true 时附带恢复快照（含整段消息前缀，体积大） */
+  /* 读取会话的后台 Run 状态；replay=true 时附带恢复快照。window=1 让消息前缀只含最近若干回合
+     （recovery.history_offset 为绝对起点），避免恢复时搬运整段历史。 */
   async function fetchRunStatus(cid, replay, signal) {
     const resp = await fetch("/api/conversations/" + encodeURIComponent(cid) + "/run"
-      + (replay ? "?replay=1" : ""), { signal });
+      + (replay ? "?replay=1&window=1" : ""), { signal });
     if (!resp.ok && resp.status !== 404) throw new Error(await streamErrorMessage(resp));
     return resp.status === 404 ? { status: "idle" } : await resp.json();
   }
@@ -10573,7 +11162,13 @@
 
     /* 主区滚动：滚到顶部时渐进加载更早回合 */
     els.thread.addEventListener("scroll", () => {
-      if (els.thread.scrollTop <= 40) loadOlderSegments();
+      if (els.thread.scrollTop > 40) return;
+      loadOlderSegments(); // 内存中的回合：随滚动逐个挂载
+      // 内存回合已挂完：仅当最近有用户上滚手势时才拉取一页更早历史（程序性滚动补偿不会连锁分页）
+      if (!state.segmentStart && olderHistoryArmed && olderHistoryState() === "ready") {
+        olderHistoryArmed = false;
+        void loadOlderHistory();
+      }
     }, { passive: true });
 
     /* 用户主动上滚 → 自动取消「保持底部」。
@@ -10581,7 +11176,10 @@
        scrollTop 被钳制都会触发 scroll，但都不应取消。 */
     const releaseFollow = () => { if (state.followBottom) setFollowBottom(false); };
     els.thread.addEventListener("wheel", (e) => {
-      if (e.deltaY < 0) releaseFollow();
+      if (e.deltaY < 0) {
+        releaseFollow();
+        olderHistoryGesture();
+      }
     }, { passive: true });
     let touchY = null;
     els.thread.addEventListener("touchstart", (e) => {
@@ -10590,7 +11188,10 @@
     els.thread.addEventListener("touchmove", (e) => {
       if (touchY === null || !e.touches.length) return;
       const y = e.touches[0].clientY;
-      if (y - touchY > 4) releaseFollow(); // 手指下拉 = 内容向上滚（查看更早内容）
+      if (y - touchY > 4) { // 手指下拉 = 内容向上滚（查看更早内容）
+        releaseFollow();
+        olderHistoryGesture();
+      }
       touchY = y;
     }, { passive: true });
     // 点击/拖动滚动条：pointerdown 的 target 是 thread 自身，且落点在内容区之外（滚动条轨道）
@@ -10598,10 +11199,16 @@
       if (e.target !== els.thread) return;
       const rect = els.thread.getBoundingClientRect();
       const onVBar = e.clientX - rect.left >= els.thread.clientWidth;
-      if (onVBar) releaseFollow();
+      if (onVBar) {
+        releaseFollow();
+        olderHistoryArmed = true; // 拖动滚动条到顶部时由 scroll 事件拉取一页
+      }
     });
     els.thread.addEventListener("keydown", (e) => {
-      if (["ArrowUp", "PageUp", "Home"].includes(e.key)) releaseFollow();
+      if (["ArrowUp", "PageUp", "Home"].includes(e.key)) {
+        releaseFollow();
+        if (!e.target.closest || !e.target.closest("input, textarea, select, [contenteditable]")) olderHistoryGesture();
+      }
     });
 
     /* 保持底部开关：已激活 → 取消（恢复停留原地）；未激活 → 滚到底并激活 */
