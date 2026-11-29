@@ -16,7 +16,7 @@
   <link rel="manifest" href="{{ url_for('web.static', filename='manifest.json') }}">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%237EC8B8'/%3E%3Cg fill='%23FFF9F0'%3E%3Ccircle cx='6.2' cy='10.3' r='2.5'/%3E%3Ccircle cx='9.9' cy='10.6' r='1.8'/%3E%3Ccircle cx='8' cy='8.7' r='2.3'/%3E%3C/g%3E%3C/svg%3E">
   <!-- 字体沿用本地资源与系统回退，登录页面不请求外部字体。 -->
-  <link rel="stylesheet" href="{{ url_for('web.static', filename='css/auth.css') }}?v=1">
+  <link rel="stylesheet" href="{{ url_for('web.static', filename='css/auth.css') }}?v=2">
   <link rel="stylesheet" href="{{ url_for('web.static', filename='css/style.css') }}?v=106">
   <link rel="stylesheet" href="{{ url_for('web.static', filename='css/extras.css') }}?v=5">
   <link rel="stylesheet" href="{{ url_for('web.static', filename='css/genui.css') }}?v=2">
@@ -930,7 +930,7 @@
         </form>
       </section>
 
-      <section class="settings-panel" id="auth-security-panel" role="tabpanel"
+      <section class="settings-panel skill-settings-panel auth-settings-panel" id="auth-security-panel" role="tabpanel"
                aria-labelledby="settingsTabSecurity" hidden></section>
 
       <!-- 子代理模型列表：每个模型附一段适用说明（+ 可选推理强度），整体写入主模型系统提示词，
@@ -1091,7 +1091,7 @@
   <script src="{{ url_for('web.static', filename='vendor/purify.min.js') }}" defer></script>
   <script src="{{ url_for('web.static', filename='vendor/jsQR.js') }}" defer></script>
   <script src="{{ url_for('web.static', filename='js/auth-keys.js') }}?v=1" defer></script>
-  <script src="{{ url_for('web.static', filename='js/auth.js') }}?v=1" defer></script>
+  <script src="{{ url_for('web.static', filename='js/auth.js') }}?v=2" defer></script>
   <script src="{{ url_for('web.static', filename='js/genui-language.js') }}?v=1" defer></script>
   <script src="{{ url_for('web.static', filename='js/genui.js') }}?v=2" defer></script>
   <script src="{{ url_for('web.static', filename='vendor/katex/katex.min.js') }}?v=0.19.1" defer></script>

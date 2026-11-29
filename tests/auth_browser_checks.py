@@ -59,10 +59,12 @@ def trust_candidate(page, env, scratch):
 def open_candidate_controls(page, gate=True):
     owner = page.locator('#auth-root' if gate else '#auth-security-panel')
     if gate:
-        owner.locator('summary').filter(has_text='新设备 / 首次准备').click()
+        owner.get_by_role('button', name='这是新设备？', exact=True).click()
     else:
-        owner.get_by_role('button', name='添加公钥 / 凭据', exact=True).click()
+        owner.get_by_role('button', name='添加新凭据', exact=True).click()
     owner.get_by_label('凭据名称，如「随身手机」', exact=True).fill('浏览器验收临时凭据')
+    # Browser-key / key-file creation lives under the small "more ways" disclosure.
+    owner.locator('summary').filter(has_text='更多方式').click()
     return owner
 
 
@@ -111,6 +113,8 @@ def main():
                       'title': '离线 Markdown 冒烟', 'thinking': False, 'effort': 'none'})
             assert created.status in (200, 201), created.text()
             page.reload()
+            # Let the app finish its initial load; an early send is silently ignored.
+            page.wait_for_load_state('networkidle')
             page.locator('#input').fill('验证离线流式展示\n# Markdown 标题')
             page.locator('#sendBtn').click()
             expect(page.locator('#thread h1.hd')).to_have_text('Markdown 标题', timeout=20000)
@@ -130,8 +134,10 @@ def main():
             panel.get_by_label('已通过可信渠道核对指纹', exact=True).check()
             panel.get_by_role('button', name='批准此公钥', exact=True).click()
             expect(panel.locator('[data-credential-list] .auth-record')).to_have_count(1)
+            panel.evaluate('element => { element.scrollTop = 0; }')
             page.screenshot(path=str(artifacts / 'auth-local-security.png'), full_page=False)
             page.set_viewport_size({'width': 390, 'height': 844})
+            panel.evaluate('element => { element.scrollTop = 0; }')
             page.screenshot(path=str(artifacts / 'auth-local-mobile.png'), full_page=False)
             print('PASS local mode: no login, browser key/IndexedDB, proof, approval and security panel')
 
@@ -139,13 +145,17 @@ def main():
             page.goto(auth_origin + '/')
             gate = page.locator('#auth-root')
             expect(gate).to_be_visible()
-            expect(gate.get_by_role('button', name='C · 使用 Passkey / 安全密钥', exact=True)).to_be_visible()
+            expect(gate.get_by_role('button', name='使用 Passkey 登录', exact=True)).to_be_visible()
+            # Passkey is the single prominent action; other entries are small corner links.
+            expect(gate.get_by_role('button', name='其他登录方式', exact=True)).to_be_visible()
+            expect(gate.get_by_role('button', name='使用选中的浏览器密钥', exact=True)).to_be_hidden()
             page.screenshot(path=str(artifacts / 'auth-login.png'), full_page=False)
             # No trusted keys: a generated candidate is never automatically trusted.
             owner = open_candidate_controls(page)
             owner.get_by_role('button', name='创建 A · 浏览器密钥', exact=True).click()
             first = trust_candidate(page, secured, scratch)
             assert first['credential']['type'] == 'p256'
+            gate.get_by_role('button', name='其他登录方式', exact=True).click()
             gate.locator('summary').filter(has_text='A · 本浏览器独立密钥').click()
             gate.get_by_role('button', name='刷新本浏览器密钥', exact=True).click()
             gate.get_by_role('button', name='使用选中的浏览器密钥', exact=True).click()
@@ -165,7 +175,7 @@ def main():
             panel = page.locator('#auth-security-panel')
             expect(panel).to_be_visible()
             owner = open_candidate_controls(page, gate=False)
-            owner.get_by_role('button', name='创建 C · Passkey', exact=True).click()
+            owner.get_by_role('button', name='创建 Passkey', exact=True).click()
             expect(panel.locator('textarea[aria-label="仅含公钥的登记包"]')).to_be_visible(timeout=20000)
             panel.get_by_role('button', name='在本机打开审批', exact=True).click()
             panel.get_by_label('已通过可信渠道核对指纹', exact=True).check()
@@ -173,7 +183,7 @@ def main():
             expect(panel.locator('[data-credential-list] .auth-record')).to_have_count(2)
             panel.get_by_role('button', name='退出当前登录', exact=True).click()
             expect(gate).to_be_visible()
-            gate.get_by_role('button', name='C · 使用 Passkey / 安全密钥', exact=True).click()
+            gate.get_by_role('button', name='使用 Passkey 登录', exact=True).click()
             expect(gate).to_be_hidden(timeout=20000)
             expect(page.locator('#auth-mode-badge')).to_have_text('认证模式 · 已登录')
             print('PASS virtual WebAuthn: create + independent assertion, approve, logout, discoverable C login')
@@ -205,6 +215,7 @@ def main():
             expect(import_button).to_be_enabled(timeout=20000)
             second = trust_candidate(page, secured, scratch)
             assert second['credential']['type'] == 'p256'
+            gate.get_by_role('button', name='其他登录方式', exact=True).click()
             gate.locator('summary').filter(has_text='B · 本地加密私钥文件').click()
             gate.get_by_label('本地加密私钥文件', exact=True).set_input_files(file_payload)
             gate.get_by_label('文件解锁口令', exact=True).fill(password)
@@ -233,7 +244,7 @@ def main():
                     expect(gate).to_be_visible()
             expect(gate).to_be_visible()
             assert page.locator('#input').input_value() == '仅保留草稿，认证恢复不能自动提交'
-            gate.get_by_role('button', name='C · 使用 Passkey / 安全密钥', exact=True).click()
+            gate.get_by_role('button', name='使用 Passkey 登录', exact=True).click()
             expect(gate).to_be_hidden()
             assert page.locator('#input').input_value() == '仅保留草稿，认证恢复不能自动提交'
             assert secured.app.config['CONVERSATION_STORE'].list()[0] == []

@@ -197,8 +197,9 @@
     if (reauth) { purpose = 'login'; closeGate(); tell('近期认证已完成。原操作没有自动重试，请核对后手动操作。', false, securityMessage); }
     else allow();
   }
-  async function localKeys(select) {
-    const selected = select.value;
+  let drawerSeq = 0;
+  async function localKeys(select, prefer) {
+    const selected = select.value || prefer;
     select.replaceChildren();
     try {
       const keys = await K.browserKeys();
@@ -208,12 +209,35 @@
       return keys;
     } catch (error) { append(select, new Option(friendly(error), '')); return []; }
   }
-  function methods(container) {
-    const passkey = button('C · 使用 Passkey / 安全密钥', () => login('webauthn'), 'auth-primary');
-    append(container, passkey, note('推荐：由系统或安全密钥验证。Passkey 可以同步，不等于一台物理设备。'));
+  // Low-emphasis text action. `sync` actions only toggle local UI and never go through run().
+  function link(label, action, sync) {
+    const b = node('button', label, 'auth-link'); b.type = 'button';
+    b.addEventListener('click', () => { if (sync) action(); else void run(b, action); });
+    return b;
+  }
+  // Row of small corner links; each drawer link opens exactly one pane below the row.
+  function corner(items) {
+    const wrap = node('div', null, 'auth-corner'), bar = node('div', null, 'auth-corner-bar'), panes = [];
+    items.forEach(item => {
+      if (item.action) { append(bar, link(item.label, item.action)); return; }
+      const pane = node('div', null, 'auth-drawer'); pane.id = 'auth-drawer-' + (++drawerSeq); pane.hidden = !item.open;
+      item.build(pane);
+      const toggle = node('button', item.label, 'auth-link'); toggle.type = 'button';
+      toggle.setAttribute('aria-expanded', String(!!item.open)); toggle.setAttribute('aria-controls', pane.id);
+      toggle.addEventListener('click', () => {
+        const open = pane.hidden;
+        panes.forEach(p => { p.pane.hidden = true; p.toggle.setAttribute('aria-expanded', 'false'); });
+        pane.hidden = !open; toggle.setAttribute('aria-expanded', String(open));
+      });
+      panes.push({ pane, toggle }); append(bar, toggle);
+    });
+    append(wrap, bar); panes.forEach(p => append(wrap, p.pane));
+    return wrap;
+  }
+  function otherMethods(container, prefer) {
     const a = node('details', null, 'auth-method'); append(a, node('summary', 'A · 本浏览器独立密钥'));
     const select = node('select'); select.setAttribute('aria-label', '本浏览器凭据'); let keys = [];
-    localKeys(select).then(rows => { keys = rows; });
+    localKeys(select, prefer).then(rows => { keys = rows; });
     append(a, select, button('使用选中的浏览器密钥', async () => {
       const key = keys.find(k => k.id === select.value); if (!key) throw new Error('请先创建并登记本浏览器密钥。');
       await login('p256', key);
@@ -232,38 +256,54 @@
     if (root.hidden) modalPrevious = document.activeElement;
     root.hidden = false; setAppInert(true); stopCamera();
     gateBody.replaceChildren();
-    const heading = purpose === 'reauth' ? '为敏感操作重新认证' : '为会客厅解锁';
-    append(gateBody, node('h2', heading), note(purpose === 'reauth' ? '5 分钟近期认证 · 只允许当前会话对应的凭据' : '单所有者实例 · 公钥挑战登录'));
-    if (message) append(gateBody, note(message));
-    if (status) methods(gateBody);
-    append(gateBody, button('重新读取认证状态', async () => {
+    const reauth = purpose === 'reauth';
+    const currentSession = reauth ? sessions.find(s => s.current) : null;
+    const current = currentSession ? credentials.find(c => c.id === currentSession.credential_id) : null;
+    const passkeyFirst = !current || current.type === 'webauthn';
+    const passkeyReady = !!(status && status.webauthn_available && navigator.credentials && window.PublicKeyCredential);
+    append(gateBody, node('p', reauth ? '安全确认' : '会客厅 · 已锁定', 'auth-eyebrow'),
+      node('h2', reauth ? '再确认一次是你本人' : '解锁会客厅'),
+      note(reauth ? '修改凭据或撤销登录需要 5 分钟内的验证。请使用当前登录所用的凭据。' : '用 Passkey 验证身份：指纹、面容、设备 PIN 或安全密钥都可以。'));
+    if (message) append(gateBody, node('p', message, 'auth-notice'));
+    const items = [];
+    if (status && passkeyFirst) {
+      const primary = button(reauth ? '使用 Passkey 验证' : '使用 Passkey 登录', () => login('webauthn'), 'auth-primary auth-passkey');
+      if (!passkeyReady) primary.disabled = true;
+      append(gateBody, primary);
+      if (!passkeyReady) append(gateBody, node('p', '当前地址或浏览器无法使用 Passkey（需要 HTTPS、匹配的站点域名和浏览器支持）。请从下方“其他登录方式”继续。', 'auth-hint'));
+    }
+    if (status) {
+      items.push({ label: reauth ? '其他验证方式' : '其他登录方式', open: !passkeyReady || !passkeyFirst,
+        build: pane => otherMethods(pane, current && current.type === 'p256' ? current.id : null) });
+      if (!reauth) items.push({ label: '这是新设备？', build: pane => {
+        enrollmentControls(pane);
+        const output = node('div', null, 'auth-candidate'); output.dataset.candidateOutput = 'true'; append(pane, output); renderCandidate();
+      } });
+    }
+    items.push({ label: '重新读取状态', action: async () => {
       await loadStatus();
       if (status.authenticated && purpose !== 'reauth') allow();
       else { showGate('状态已更新。请继续认证；不会重发之前的操作。'); tell('状态已更新。'); }
-    }));
-    if (purpose === 'reauth') append(gateBody, button('取消，暂不修改', () => { purpose = 'login'; closeGate(); }));
-    else if (status) {
-      const setup = node('details', null, 'auth-method'); append(setup, node('summary', '新设备 / 首次准备：创建候选凭据'));
-      enrollmentControls(setup); append(gateBody, setup);
-      const output = node('div', null, 'auth-candidate'); output.dataset.candidateOutput = 'true'; append(gateBody, output); renderCandidate();
-    }
-    requestAnimationFrame(() => { if (!root.hidden) gateBody.querySelector('button')?.focus(); });
+    } });
+    if (reauth) items.push({ label: '取消，暂不修改', action: () => { purpose = 'login'; closeGate(); } });
+    append(gateBody, corner(items));
+    requestAnimationFrame(() => { if (!root.hidden) (gateBody.querySelector('button:not(:disabled)') || gateBody.querySelector('button'))?.focus(); });
   }
   function enrollmentControls(container) {
     const name = input('text', '凭据名称，如「随身手机」'); name.maxLength = 80;
-    append(container, field('新凭据名称', name));
+    append(container, note('先给凭据起个名字再创建。创建后不会自动获得访问权限，需要已登录的设备批准。'), field('凭据名称', name));
     function label() { const value = name.value.trim(); if (!value) throw new Error('请先填写凭据名称。'); return value; }
-    const actions = node('div', null, 'auth-actions');
-    append(actions, button('创建 C · Passkey', async () => {
+    append(container, button('创建 Passkey', async () => {
       const title = label();
       if (!status.webauthn_available || !navigator.credentials || !window.PublicKeyCredential) throw new Error('此来源不支持 Passkey。请检查 HTTPS 与 RP ID。');
       await enroll('webauthn', null, title);
-    }), button('创建 A · 浏览器密钥', async () => { const title = label(); const key = await K.createBrowser(title); await enroll('p256', key, title); }));
-    append(container, actions);
+    }, 'auth-primary'));
+    const more = node('details', null, 'auth-method'); append(more, node('summary', '更多方式（浏览器密钥 / 私钥文件）'));
+    append(more, button('创建 A · 浏览器密钥', async () => { const title = label(); const key = await K.createBrowser(title); await enroll('p256', key, title); }));
     const existing = node('select'); existing.setAttribute('aria-label', '登记已有浏览器密钥'); let rows = [];
     const refresh = async () => { rows = await localKeys(existing); };
     refresh();
-    append(container, field('已有浏览器密钥（创建失败后可重新登记）', existing), button('刷新本地密钥', refresh), button('登记选中的 A 密钥', async () => {
+    append(more, field('已有浏览器密钥（创建失败后可重新登记）', existing), button('刷新本地密钥', refresh), button('登记选中的 A 密钥', async () => {
       await refresh(); const key = rows.find(k => k.id === existing.value); if (!key) throw new Error('此浏览器没有可用密钥。');
       await enroll('p256', key, label());
     }));
@@ -285,7 +325,8 @@
       try { const key = await K.importFile(selected, secret); secret = ''; await enroll('p256', key, title); }
       finally { secret = ''; }
     }));
-    append(container, create, importSection, note('创建候选不会授予信任。由已登录所有者核对指纹后批准；首把凭据需通过服务器文件访问权限手工预置。'));
+    append(more, create, importSection); append(container, more);
+    append(container, node('p', '如果这是第一把凭据，请把下载的公钥登记包交给服务器管理员，用命令行批准。', 'auth-hint'));
   }
   async function enroll(type, key, name) {
     // Never show a previous candidate as the result of a new in-flight ceremony.
@@ -305,14 +346,15 @@
       });
     }
     candidate = { id: created.id, token: created.token, result };
-    renderCandidate(); tell('持有证明完成。请在受信端核对指纹并批准；不会自动登录。');
+    renderCandidate(); tell('持有证明完成。请在已登录的设备上核对指纹并批准；批准后不会自动登录。');
   }
+  const CANDIDATE_STATUS = { registered: '等待二次验证', proved: '等待批准', approved: '已批准', expired: '已过期' };
   function renderCandidate() {
     const boxes = Array.from(document.querySelectorAll('[data-candidate-output]'));
     boxes.forEach(box => {
       box.replaceChildren(); if (!candidate) return;
       const result = candidate.result;
-      append(box, node('h4', '候选登记 · ' + result.status));
+      append(box, node('h4', '登记请求 · ' + (CANDIDATE_STATUS[result.status] || result.status)));
       if (result.package) {
         append(box, note('指纹（必须经可信渠道核对）'), node('code', result.fingerprint, 'auth-fingerprint'));
         if (result.qr_svg && typeof result.qr_svg === 'string' && result.qr_svg.length < 200000) {
@@ -326,7 +368,7 @@
       }
       append(box, button('检查批准状态（不会自动登录）', async () => {
         candidate.result = await api('/enrollments/' + encodeURIComponent(candidate.id) + '/status', 'POST', { token: candidate.token });
-        renderCandidate(); tell(candidate.result.status === 'approved' ? '已批准。请手动选择对应方式登录。' : '当前状态：' + candidate.result.status);
+        renderCandidate(); tell(candidate.result.status === 'approved' ? '已批准。请手动选择对应方式登录。' : '当前状态：' + (CANDIDATE_STATUS[candidate.result.status] || candidate.result.status));
       }));
       if (!locked && result.package && result.status === 'proved') append(box, button('在本机打开审批', () => inspectPackage(JSON.stringify(result.package))));
     });
@@ -340,39 +382,64 @@
     } catch (error) { tell(friendly(error), true, securityMessage); throw error; }
   }
   function date(value) { return value ? new Date(value * 1000).toLocaleString() : '—'; }
+  function ago(value) {
+    if (!value) return '—';
+    const s = Math.max(0, Math.floor(Date.now() / 1000 - value));
+    if (s < 60) return '刚刚';
+    if (s < 3600) return Math.floor(s / 60) + ' 分钟前';
+    if (s < 86400) return Math.floor(s / 3600) + ' 小时前';
+    return Math.floor(s / 86400) + ' 天前';
+  }
   function renderSecurityLists() {
     const keyList = panel.querySelector('[data-credential-list]'), sessionList = panel.querySelector('[data-session-list]');
+    const localMode = status.mode === 'local';
     keyList.replaceChildren(); sessionList.replaceChildren();
     panel.querySelector('[data-auth-revision]').textContent = revision ? 'revision · ' + revision : '尚未读取';
-    if (!credentials.length) append(keyList, note('尚无受信凭据。本地模式可为以后的认证模式准备首把公钥。'));
+    panel.querySelector('[data-auth-local]').hidden = !localMode;
+    panel.querySelector('[data-auth-summary]').textContent = localMode ? '本地模式 · ' + credentials.length + ' 个凭据'
+      : credentials.length + ' 个凭据 · ' + sessions.length + ' 个登录会话';
+    if (!credentials.length) append(keyList, node('p', '还没有登录凭据。在下方创建第一把，再由服务器管理员批准。', 'auth-empty'));
     credentials.forEach(c => {
-      const card = node('div', null, 'auth-record'), name = input('text', '凭据名称'); name.value = c.name; name.maxLength = 80;
-      append(card, node('strong', c.type === 'webauthn' ? 'C · Passkey / 安全密钥' : 'A / B · P-256 公钥'),
-        node('code', c.id, 'auth-fingerprint'), node('code', c.fingerprint || '', 'auth-fingerprint'), field('名称', name));
-      const actions = node('div', null, 'auth-actions');
-      append(actions, button('保存名称', async () => {
+      const card = node('article', null, 'auth-record skill-item'), head = node('div', null, 'auth-record-head');
+      const title = node('strong', c.name, 'auth-record-name');
+      append(head, title, node('span', c.type === 'webauthn' ? 'Passkey' : '浏览器 / 文件密钥', 'auth-chip'));
+      const used = sessions.some(s => s.credential_id === c.id);
+      const meta = node('p', '添加于 ' + date(c.created_at) + (used ? ' · 正在使用' : ''), 'auth-record-meta');
+      const more = node('details', null, 'auth-more'); append(more, node('summary', '查看完整标识'),
+        node('code', c.id, 'auth-fingerprint'), node('code', c.fingerprint || '', 'auth-fingerprint'));
+      const editor = node('div', null, 'auth-rename'); editor.hidden = true;
+      const name = input('text', '凭据名称'); name.value = c.name; name.maxLength = 80;
+      append(editor, name, button('保存名称', async () => {
         await api('/credentials/' + encodeURIComponent(c.id), 'PATCH', { expected_revision: revision, name: name.value.trim() }, true);
         await refreshSecurity(); tell('名称已保存。', false, securityMessage);
-      }), button('撤销此凭据', async () => {
+      }, 'auth-primary'), link('取消', () => { name.value = c.name; editor.hidden = true; }, true));
+      const actions = node('div', null, 'auth-actions auth-actions-end');
+      const rename = node('button', '重命名', 'auth-button'); rename.type = 'button';
+      rename.addEventListener('click', () => { editor.hidden = !editor.hidden; if (!editor.hidden) name.focus(); });
+      const remove = button('撤销此凭据', async () => {
         if (!window.confirm('撤销「' + c.name + '」？它建立的全部会话将失效；同步 Passkey 的所有副本都会受影响。')) return;
         await api('/credentials/' + encodeURIComponent(c.id), 'DELETE', { expected_revision: revision }, true);
         await loadStatus(); if (!status.authenticated) { block('当前会话凭据已撤销。'); return; }
         await refreshSecurity(); tell('凭据已撤销。', false, securityMessage);
-      }, 'auth-danger'));
-      append(card, actions); append(keyList, card);
+      }, 'auth-danger');
+      if (credentials.length < 2) { remove.disabled = true; remove.title = '至少保留一个凭据，否则会被锁在实例之外。'; }
+      append(actions, rename, remove);
+      append(card, head, meta, more, editor, actions); append(keyList, card);
     });
-    if (!sessions.length) append(sessionList, note(status.mode === 'local' ? '本地免认证模式不创建登录会话。' : '没有活动会话。'));
+    if (!sessions.length) append(sessionList, node('p', localMode ? '本地免认证模式不创建登录会话。' : '目前没有登录中的设备。', 'auth-empty'));
     sessions.forEach(s => {
-      const card = node('div', null, 'auth-record');
-      append(card, node('strong', (s.credential_name || s.credential_id) + (s.current ? ' · 当前会话' : '')),
-        note('建立 ' + date(s.created_at) + ' · 活动 ' + date(s.last_active_at) + ' · 最迟到期 ' + date(s.expires_at)),
-        button(s.current ? '撤销当前会话' : '撤销此会话', async () => {
-          if (!window.confirm('只撤销此会话？凭据仍可重新登录。')) return;
-          await api('/sessions/' + encodeURIComponent(s.id), 'DELETE', {}, true);
-          if (s.current) { block('当前会话已主动撤销。'); return; }
-          await refreshSecurity(); tell('会话已撤销。', false, securityMessage);
-        }, 'auth-danger'));
-      append(sessionList, card);
+      const card = node('article', null, 'auth-record skill-item'), head = node('div', null, 'auth-record-head');
+      append(head, node('strong', s.credential_name || s.credential_id, 'auth-record-name'));
+      if (s.current) append(head, node('span', '当前设备', 'auth-chip auth-chip-on'));
+      const meta = node('p', '登录于 ' + date(s.created_at) + ' · 最近活动 ' + ago(s.last_active_at) + ' · 最迟 ' + date(s.expires_at) + ' 到期', 'auth-record-meta');
+      const actions = node('div', null, 'auth-actions auth-actions-end');
+      append(actions, button(s.current ? '退出当前设备' : '撤销此会话', async () => {
+        if (!window.confirm(s.current ? '退出当前设备？凭据仍可重新登录。' : '只撤销此会话？凭据仍可重新登录。')) return;
+        await api('/sessions/' + encodeURIComponent(s.id), 'DELETE', {}, true);
+        if (s.current) { block('当前会话已主动撤销。'); return; }
+        await refreshSecurity(); tell('会话已撤销。', false, securityMessage);
+      }, 'auth-danger'));
+      append(card, head, meta, actions); append(sessionList, card);
     });
   }
   async function inspectPackage(text) {
@@ -399,7 +466,8 @@
   function renderApproval() {
     approvalBox.replaceChildren(); if (!approval) return;
     const c = approval.result.package.credential, name = input('text', '凭据名称'); name.value = c.name; name.maxLength = 80;
-    append(approvalBox, node('h4', '待批准 · ' + c.type), field('批准后的名称', name),
+    append(approvalBox, node('h4', '待批准 · ' + (c.type === 'webauthn' ? 'Passkey' : '浏览器 / 文件密钥')),
+      note('请在新设备上核对下面的指纹是否完全一致，再批准。'), field('批准后的名称', name),
       node('code', approval.result.fingerprint, 'auth-fingerprint'), node('code', c.id, 'auth-fingerprint'));
     const checked = input('checkbox', '已通过可信渠道核对指纹'); checked.checked = false;
     const label = node('label', null, 'auth-check'); append(label, checked, node('span', '我已通过可信渠道核对候选名称、完整指纹及此站点地址'));
@@ -409,10 +477,12 @@
       const approvedId = approval.id;
       await api('/credentials', 'POST', { expected_revision: revision, enrollment_id: approvedId, name: name.value.trim() }, true);
       if (candidate && candidate.id === approvedId) { candidate.result.status = 'approved'; renderCandidate(); }
-      approval = null; renderApproval(); await refreshSecurity(); tell('凭据已批准。候选端仍需手动登录。', false, securityMessage);
+      approval = null; renderApproval(); await refreshSecurity(); tell('凭据已批准。新设备仍需手动登录。', false, securityMessage);
     }, 'auth-primary'); approve.disabled = true;
     checked.addEventListener('change', () => { approve.disabled = !checked.checked; });
-    append(approvalBox, label, approve, button('放弃此审批', () => { approval = null; renderApproval(); }));
+    const decide = node('div', null, 'auth-actions');
+    append(decide, approve, link('放弃此审批', () => { approval = null; renderApproval(); }, true));
+    append(approvalBox, label, decide);
   }
   async function decodeCanvas(canvas) {
     if (typeof window.jsQR !== 'function') throw new Error('本地 jsQR 未加载；请改用粘贴链接 / 登记包。');
@@ -469,30 +539,36 @@
       await inspectPackage(text);
     } finally { URL.revokeObjectURL(url); image.src = ''; }
   }
+  function section(title, hint) {
+    const s = node('section', null, 'auth-section'), h = node('div', null, 'auth-section-head');
+    append(h, node('h5', title)); if (hint) append(h, node('p', hint));
+    s.appendChild(h); return s;
+  }
   function buildSecurity() {
     panel.replaceChildren();
-    append(panel, node('h4', '登录与安全'), note('受信凭据与单次登录会话分别管理。删除凭据会使它建立的所有会话失效；网页禁止删除最后一条。'));
+    const head = node('header', null, 'skill-settings-head'), intro = node('div');
+    const summary = node('span', '尚未读取'); summary.dataset.authSummary = 'true';
+    append(intro, node('h4', '登录与安全'), node('p', '管理哪些设备和凭据可以进入这个实例。撤销后立即生效，后台任务不会被取消。'));
+    append(head, intro, summary);
     securityMessage = node('p', '', 'auth-message'); securityMessage.setAttribute('role', 'status'); securityMessage.setAttribute('aria-live', 'polite');
-    const actions = node('div', null, 'auth-actions');
-    append(actions, button('刷新安全信息', async () => { await refreshSecurity(); tell('已读取最新安全信息。', false, securityMessage); }),
-      button('重新认证（5 分钟有效）', () => {
-        if (status.mode === 'local') return tell('本地免认证模式无需近期认证。', false, securityMessage);
-        purpose = 'reauth'; const current = sessions.find(s => s.current);
-        showGate('请使用当前会话的同一凭据：' + (current ? current.credential_name : '当前登录凭据') + '。认证后请手动重试原操作。');
-      }), button('退出当前登录', async () => {
-        if (status.mode === 'local') return tell('本地模式没有登录会话；退出不会启用认证。', false, securityMessage);
-        await api('/logout', 'POST', {}, true); block('已退出登录。后台任务不会被取消。');
-      }, 'auth-danger'));
-    const revisionText = node('code', '尚未读取', 'auth-fingerprint'); revisionText.dataset.authRevision = 'true';
+    const callout = node('div', '本地模式不需要登录，也不会创建登录会话。你仍可以先为将来的认证模式准备凭据。', 'auth-callout');
+    callout.dataset.authLocal = 'true'; callout.hidden = true;
+
+    // 1 · Credentials: what can sign in.
+    const keys = section('登录凭据', '任意一个凭据都能登录。建议至少保留两个，避免丢失设备后被锁在外面。');
     const keyList = node('div', null, 'auth-records'); keyList.dataset.credentialList = 'true';
-    const sessionList = node('div', null, 'auth-records'); sessionList.dataset.sessionList = 'true';
-    append(panel, actions, securityMessage, node('h4', '受信凭据'), revisionText, keyList, node('h4', '登录会话'), sessionList);
-    const create = node('details', null, 'auth-method'); append(create, node('summary', '创建 / 登记新凭据')); enrollmentControls(create);
-    actions.prepend(button('添加公钥 / 凭据', () => {
+    const create = node('details', null, 'auth-method'); append(create, node('summary', '在这台设备上创建新凭据')); enrollmentControls(create);
+    candidateBox = node('div', null, 'auth-candidate'); candidateBox.dataset.candidateOutput = 'true';
+    const add = node('button', '添加新凭据', 'auth-button auth-primary'); add.type = 'button';
+    add.addEventListener('click', () => {
       create.open = true; create.scrollIntoView({ block: 'nearest', behavior: 'auto' });
       create.querySelector('input[type="text"]')?.focus();
-    }, 'auth-primary'));
-    candidateBox = node('div', null, 'auth-candidate'); candidateBox.dataset.candidateOutput = 'true';
+    });
+    keys.querySelector('.auth-section-head').appendChild(add);
+    append(keys, keyList, create, candidateBox);
+
+    // 2 · Approve another device.
+    const pair = section('批准其他设备', '新设备在登录页选「这是新设备？」创建请求后，在这里核对指纹并批准。');
     const scan = node('details', null, 'auth-method'); append(scan, node('summary', '批准其他设备 · 扫码 / 图片 / 登记包'));
     const text = node('textarea'); text.rows = 4; text.maxLength = 65536; text.placeholder = '粘贴配对链接或仅含公钥的 JSON 登记包'; text.setAttribute('aria-label', text.placeholder);
     append(scan, text, button('读取并核对候选', () => inspectPackage(text.value)));
@@ -505,14 +581,38 @@
       button('手动开启摄像头扫码', async () => { try { await startCamera(video); } catch (error) { stopCamera(); throw error; } }), button('停止摄像头', stopCamera), video,
       note('摄像头仅在点击后开启；停止、切换面板、锁定、后台或离开页面时释放轨道。无需上传图片。'));
     scan.addEventListener('toggle', () => { if (!scan.open) stopCamera(); });
-    approvalBox = node('div', null, 'auth-candidate'); append(panel, create, candidateBox, scan, approvalBox); renderCandidate();
-    const local = node('details', null, 'auth-method'); append(local, node('summary', '仅删除此浏览器保存的 A 密钥（不撤销服务器信任）'));
+    approvalBox = node('div', null, 'auth-candidate'); append(pair, scan, approvalBox);
+
+    // 3 · Active sessions.
+    const live = section('已登录的设备', '每次登录会产生一个会话，最长 30 天，7 天无操作自动失效。');
+    const sessionList = node('div', null, 'auth-records'); sessionList.dataset.sessionList = 'true'; append(live, sessionList);
+
+    // 4 · This session + advanced.
+    const account = section('当前会话');
+    const actions = node('div', null, 'auth-actions');
+    append(actions, button('重新认证（5 分钟有效）', () => {
+      if (status.mode === 'local') return tell('本地免认证模式无需近期认证。', false, securityMessage);
+      purpose = 'reauth'; const current = sessions.find(s => s.current);
+      showGate('请使用当前会话的同一凭据：' + (current ? current.credential_name : '当前登录凭据') + '。认证后请手动重试原操作。');
+    }), button('退出当前登录', async () => {
+      if (status.mode === 'local') return tell('本地模式没有登录会话；退出不会启用认证。', false, securityMessage);
+      await api('/logout', 'POST', {}, true); block('已退出登录。后台任务不会被取消。');
+    }, 'auth-danger'), button('刷新安全信息', async () => { await refreshSecurity(); tell('已读取最新安全信息。', false, securityMessage); }));
+    append(account, actions);
+    const advanced = node('details', null, 'auth-method auth-advanced'); append(advanced, node('summary', '高级 · 技术信息与本地密钥'));
+    const revisionText = node('code', '尚未读取', 'auth-fingerprint'); revisionText.dataset.authRevision = 'true';
+    const local = node('div', null, 'auth-local-keys'); append(local, node('p', '仅删除此浏览器保存的 A 密钥（不撤销服务器信任）', 'auth-note'));
     const localSelect = node('select'); localSelect.setAttribute('aria-label', '本地密钥'); localKeys(localSelect);
     append(local, localSelect, button('刷新本地列表', () => localKeys(localSelect)), button('永久删除选中的本地私钥', async () => {
       if (!localSelect.value) throw new Error('没有选中本地密钥。');
       if (!window.confirm('此私钥不可恢复。此操作不撤销服务器公钥或现有会话。确认删除本地私钥？')) return;
       await K.removeBrowser(localSelect.value); await localKeys(localSelect); tell('本地私钥已删除。服务器信任列表未改动。', false, securityMessage);
-    }, 'auth-danger')); append(panel, local);
+    }, 'auth-danger'));
+    append(advanced, node('p', '凭据列表版本（用于并发修改保护）', 'auth-note'), revisionText, local);
+    append(account, advanced);
+
+    append(panel, head, securityMessage, callout, keys, pair, live, account);
+    renderCandidate();
   }
   function openSecurity() {
     if (locked) { showGate('请先登录后管理安全设置。'); return; }
@@ -556,7 +656,7 @@
     window.addEventListener('focus', () => { void recheckStatus(); });
     window.addEventListener('pagehide', stopCamera);
     document.addEventListener('pointerdown', activity, { passive: true }); document.addEventListener('keydown', activity, { passive: true });
-    try { await loadStatus(); if (status.authenticated) allow(); else showGate('请使用已登记的受信凭据登录。'); }
+    try { await loadStatus(); if (status.authenticated) allow(); else showGate(); }
     catch (error) { showGate('认证服务未就绪，已阻止业务访问。'); tell(friendly(error), true); }
     const fragment = new URLSearchParams(location.hash.slice(1));
     if (fragment.has('enroll')) {

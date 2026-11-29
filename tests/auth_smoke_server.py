@@ -69,6 +69,15 @@ class OfflinePrompt(ScenarioPrompt):
 class AppPendingProxy:
     """Resolve only explicitly injected pending stores; never touch the default."""
 
+    # api._with_run_status inspects the store's lock/items directly.
+    @property
+    def _lock(self):
+        return current_app.config["SMOKE_PENDING"]._lock
+
+    @property
+    def _items(self):
+        return current_app.config["SMOKE_PENDING"]._items
+
     @staticmethod
     def get(qid):
         return current_app.config["SMOKE_PENDING"].get(qid)
