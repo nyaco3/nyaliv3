@@ -29,7 +29,7 @@
   <link rel="stylesheet" href="{{ url_for('web.static', filename='css/cloudbell.css') }}?v=5">
   <link rel="stylesheet" href="{{ url_for('web.static', filename='css/prism.css') }}?v=7">
   <!-- 手机布局（≤760px 或横屏矮视口）：统一在最后加载，覆盖前面所有桌面规则 -->
-  <link rel="stylesheet" href="{{ url_for('web.static', filename='css/mobile.css') }}?v=3">
+  <link rel="stylesheet" href="{{ url_for('web.static', filename='css/mobile.css') }}?v=4">
 </head>
 <body>
   <div id="auth-root" hidden></div>
@@ -535,6 +535,8 @@
     <!-- 手机：抽屉 / 参数弹层共用遮罩 -->
     <div class="m-scrim" id="mScrim" hidden></div>
   </div>
+  <!-- 手机：把文档撑到整屏高度（100lvh），绕开 iOS 26 主屏幕模式视口短一截的问题，见 mobile.css -->
+  <div class="m-viewport-spacer" aria-hidden="true"></div>
 
   <noscript>
     <p style="padding:2rem;text-align:center">Nyaliv3 需要 JavaScript 才能与后端对话。</p>
@@ -1150,6 +1152,6 @@
   <script src="{{ url_for('web.static', filename='js/wb/tool-output.js') }}?v=1" defer></script>
   <script src="{{ url_for('web.static', filename='js/personalization.js') }}?v=9" defer></script>
   <script src="{{ url_for('web.static', filename='js/app.js') }}?v=86" defer></script>
-  <script src="{{ url_for('web.static', filename='js/mobile.js') }}?v=4" defer></script>
+  <script src="{{ url_for('web.static', filename='js/mobile.js') }}?v=5" defer></script>
 </body>
 </html>

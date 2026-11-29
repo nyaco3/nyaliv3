@@ -12,7 +12,8 @@
    ========================================================================== */
 
 /* 手机专用元素：桌面一律不显示 */
-.m-only {
+.m-only,
+.m-viewport-spacer {
   display: none;
 }
 
@@ -38,6 +39,22 @@ html {
     top: 0;
     bottom: 0;
     height: auto;
+  }
+
+  /* iOS 26 主屏幕模式 + black-translucent：文档内容不超过「屏幕减状态栏」时，
+     视口（innerHeight / fixed 的 bottom:0）也只有这么高，底部留下一条画不了内容的空白。
+     真机实测：文档里只要有内容延伸到 100lvh（= 整屏），视口就会扩成整屏，空白消失。
+     这个元素不可见、不可交互，只负责把文档撑到整屏；html / body 已 overflow:hidden，页面不会因此滚动。 */
+  .m-viewport-spacer {
+    display: block;
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 1px;
+    height: 100vh;
+    height: 100lvh;
+    visibility: hidden;
+    pointer-events: none;
   }
 
   /* 软键盘弹出（html.m-kb）：高度改用可视视口，把输入框托在键盘上方 */

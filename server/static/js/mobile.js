@@ -301,7 +301,6 @@
       /* 键盘收起后 iOS 偶尔把文档停在偏移处：复位 */
       if (mq.matches && !focused && (window.scrollY || window.pageYOffset)) window.scrollTo(0, 0);
     }
-    if (diag) diag.render();
   }
   const scheduleViewport = rafBatch(syncViewport);
   if (vv) {
@@ -316,89 +315,6 @@
     [120, 300, 600].forEach((ms) => setTimeout(scheduleViewport, ms));
   });
   document.addEventListener("focusout", () => setTimeout(scheduleViewport, 60));
-
-  /* ---------- 临时诊断面板（排查 iOS 26 主屏幕模式底部空白用，定位后删除） ----------
-     连续点击顶栏标题 5 次显示 / 隐藏；面板不拦截触摸，只读取尺寸，不发任何请求。 */
-  let diag = null;
-  function createDiag() {
-    const panel = document.createElement("pre");
-    panel.setAttribute("aria-hidden", "true");
-    panel.style.cssText = "position:fixed;left:6px;right:6px;top:calc(env(safe-area-inset-top,0px) + 52px);"
-      + "z-index:99999;margin:0;padding:8px 10px;border-radius:10px;background:rgba(0,0,0,.78);color:#7CFFB2;"
-      + "font:11px/1.45 ui-monospace,Menlo,monospace;white-space:pre-wrap;pointer-events:none;";
-    /* 探针：各种视口单位与安全区的实际像素值，以及 fixed bottom:0 实际停在哪里 */
-    const probe = document.createElement("div");
-    probe.style.cssText = "position:fixed;left:0;top:0;width:1px;visibility:hidden;pointer-events:none;";
-    const units = {};
-    ["100vh", "100svh", "100lvh", "100dvh"].forEach((u) => {
-      const d = document.createElement("div");
-      d.style.height = u;
-      d.style.position = "absolute";
-      probe.appendChild(d);
-      units[u] = d;
-    });
-    const safe = document.createElement("div");
-    safe.style.cssText = "position:absolute;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);";
-    probe.appendChild(safe);
-    const bottomProbe = document.createElement("div");
-    bottomProbe.style.cssText = "position:fixed;left:0;bottom:0;width:1px;height:1px;visibility:hidden;pointer-events:none;";
-    /* 绘制实验：三条色带分别用不同方式贴底，看哪种能画进底部空白区
-         红：文档内 absolute，底边 = 100lvh（非 fixed）
-         蓝：fixed，底边 = 100lvh
-         绿：fixed bottom:0（对照：当前布局的底边） */
-    const bar = (css, color, label) => {
-      const b = document.createElement("div");
-      b.textContent = label;
-      b.style.cssText = css + "width:33.3%;height:40px;z-index:99998;pointer-events:none;background:" + color
-        + ";color:#fff;font:bold 11px/40px ui-monospace,Menlo,monospace;text-align:center;";
-      return b;
-    };
-    const bars = [
-      bar("position:absolute;left:0;top:calc(100lvh - 40px);", "rgba(230,40,40,.9)", "ABS lvh"),
-      bar("position:fixed;left:33.3%;top:calc(100lvh - 40px);", "rgba(40,90,230,.9)", "FIX lvh"),
-      bar("position:fixed;right:0;bottom:0;", "rgba(30,170,80,.9)", "FIX b:0"),
-    ];
-    document.body.append(probe, bottomProbe, panel, ...bars);
-    const r = (n) => Math.round(n * 10) / 10;
-    const rect = (sel) => {
-      const node = typeof sel === "string" ? document.querySelector(sel) : sel;
-      if (!node) return "-";
-      const b = node.getBoundingClientRect();
-      return r(b.top) + ".." + r(b.bottom);
-    };
-    const cs = getComputedStyle(safe);
-    const render = () => {
-      const a = document.activeElement;
-      panel.textContent = [
-        "standalone " + navigator.standalone + " / display-mode " + window.matchMedia("(display-mode: standalone)").matches,
-        "screen " + screen.width + "x" + screen.height + "  dpr " + window.devicePixelRatio,
-        "inner " + window.innerWidth + "x" + window.innerHeight + "  outerH " + window.outerHeight,
-        "client " + root.clientWidth + "x" + root.clientHeight + "  scrollY " + r(window.scrollY),
-        vv ? "vv " + r(vv.width) + "x" + r(vv.height) + "  offTop " + r(vv.offsetTop) + "  pageTop " + r(vv.pageTop) + "  scale " + r(vv.scale) : "vv -",
-        Object.keys(units).map((u) => u + " " + r(units[u].getBoundingClientRect().height)).join("  "),
-        "safe top " + cs.paddingTop + "  bottom " + cs.paddingBottom,
-        "fixed bottom:0 -> y " + r(bottomProbe.getBoundingClientRect().bottom),
-        "app " + rect(".app") + "  composer " + rect("#composer"),
-        "focus " + (a ? a.tagName + (a.id ? "#" + a.id : "") : "-") + "  m-kb " + root.classList.contains("m-kb")
-          + "  --m-vvh " + (rootStyle.getPropertyValue("--m-vvh") || "-"),
-        "ua " + navigator.userAgent.replace(/^Mozilla\/5\.0 /, "").slice(0, 90),
-      ].join("\n");
-    };
-    const timer = setInterval(render, 500);
-    render();
-    return { render, destroy() { clearInterval(timer); panel.remove(); probe.remove(); bottomProbe.remove(); bars.forEach((b) => b.remove()); } };
-  }
-  const mTitleEl = byId("mTitle");
-  if (mTitleEl) {
-    let taps = [];
-    mTitleEl.addEventListener("click", () => {
-      const now = Date.now();
-      taps = taps.filter((t) => now - t < 2000).concat(now);
-      if (taps.length < 5) return;
-      taps = [];
-      if (diag) { diag.destroy(); diag = null; } else { diag = createDiag(); }
-    });
-  }
 
   applyMode();
   syncTitle();
