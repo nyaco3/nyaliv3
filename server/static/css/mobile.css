@@ -1,0 +1,639 @@
+/* ==========================================================================
+   mobile.css —— 手机布局（最后加载，覆盖桌面规则）
+   断点：宽 ≤760px，或横屏矮视口（高 ≤500px）的触屏设备。
+   与 js/mobile.js 中的 PHONE_QUERY 保持一致，改一处必须同步另一处。
+
+   结构：
+     顶栏 44px 单行：☰ 会话 / 当前标题 / 参数入口 / 工作台入口
+     对话区独占整屏；输入云朵贴底（让出 Home 指示条安全区）
+     .rail        → 左抽屉（.app.m-rail-open）
+     .agent-rail  → 右抽屉（.app.m-agent-open）
+     .controls    → 底部弹层（.app.m-params-open），三个参数滑杆直接平铺
+   ========================================================================== */
+
+/* 手机专用元素：桌面一律不显示 */
+.m-only {
+  display: none;
+}
+
+@media (max-width: 760px), (max-height: 500px) and (pointer: coarse) {
+  /* ---------- 1. 外壳 ---------- */
+  html,
+  body {
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
+  /* 高度跟随 visualViewport（mobile.js 写入 --m-vvh / --m-vvtop）：
+     iOS 弹出键盘时布局视口不收缩，用可视视口高度把输入框托在键盘上方 */
+  .app {
+    position: fixed;
+    left: 0;
+    right: 0;
+    top: var(--m-vvtop, 0px);
+    height: 100vh;
+    height: var(--m-vvh, 100dvh);
+  }
+
+  .shell {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 0;
+    min-height: 0;
+    padding: 0;
+    gap: 0;
+  }
+
+  .main {
+    flex: 1 1 0;
+    min-height: 0;
+  }
+
+  .rail-handle {
+    display: none;
+  }
+
+  /* ---------- 2. 顶栏 ---------- */
+  /* 去掉 backdrop-filter 与 z-index：否则顶栏会成为 fixed 子元素（参数弹层）的包含块 / 层叠上下文 */
+  .topbar {
+    flex: none; /* 不参与收缩：否则会被高内容的 .shell 挤扁 */
+    flex-wrap: nowrap;
+    gap: 0.3rem;
+    padding: 0.3rem max(0.4rem, env(safe-area-inset-right)) 0.3rem max(0.4rem, env(safe-area-inset-left));
+    padding-top: calc(0.3rem + env(safe-area-inset-top, 0px));
+    z-index: auto;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .topbar .brand {
+    display: none;
+  }
+
+  .m-topbtn {
+    position: relative;
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 2.75rem;
+    height: 2.75rem;
+    padding: 0;
+    border: 0;
+    border-radius: 14px;
+    background: transparent;
+    color: var(--brown-600);
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color 0.16s ease, color 0.16s ease;
+  }
+
+  .m-topbtn:active,
+  .m-topbtn[aria-expanded="true"] {
+    background: var(--mint-50);
+    color: var(--mint-500);
+  }
+
+  .m-topbtn:focus-visible {
+    outline: 2px solid var(--mint-300);
+    outline-offset: 1px;
+  }
+
+  /* 其它会话正在后台运行：汉堡按钮右上角的小绿点 */
+  .m-run-dot {
+    position: absolute;
+    top: 0.55rem;
+    right: 0.5rem;
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 50%;
+    background: var(--mint-400);
+    box-shadow: 0 0 0 2px var(--card-bg);
+  }
+
+  .m-title {
+    display: block;
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 0 0.2rem;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    color: var(--brown-800);
+    font-family: var(--font-display);
+    font-size: 1rem;
+    line-height: 1.3;
+    letter-spacing: 0.02em;
+  }
+
+  /* 参数入口：沿用 .effort-btn 的胶囊外观与档位圆点颜色 */
+  .m-params-btn {
+    display: inline-flex;
+    flex: none;
+    max-width: 7.2rem;
+    min-height: 2.25rem;
+    padding: 0.3rem 0.7rem 0.3rem 0.6rem;
+    font-size: 0.82rem;
+  }
+
+  .m-params-name {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .m-params-fast {
+    flex: none;
+    color: #c98a12;
+  }
+
+  /* 工作台入口：外圈圆环 = 上下文占比（--m-ctx 0..1，mobile.js 同步） */
+  .m-agent-btn {
+    --m-ctx: 0;
+  }
+
+  .m-ctx-ring {
+    position: absolute;
+    inset: 0.3rem;
+    border-radius: 50%;
+    background: conic-gradient(var(--mint-400) calc(var(--m-ctx) * 360deg), var(--cream-300) 0);
+    -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 2px));
+    mask: radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 2px));
+    pointer-events: none;
+  }
+
+  .m-agent-btn.is-warn .m-ctx-ring {
+    background: conic-gradient(var(--coral) calc(var(--m-ctx) * 360deg), var(--cream-300) 0);
+  }
+
+  /* ---------- 3. 遮罩 ---------- */
+  .m-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    background: rgba(40, 32, 24, 0.4);
+    opacity: 0;
+    transition: opacity 0.22s ease;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .m-scrim.show {
+    opacity: 1;
+  }
+
+  /* ---------- 4. 左抽屉：会话列表 ---------- */
+  .rail {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 50;
+    width: min(86vw, 22rem);
+    margin: 0;
+    gap: 0.9rem;
+    padding: calc(0.9rem + env(safe-area-inset-top, 0px)) 0.9rem calc(1.1rem + env(safe-area-inset-bottom, 0px));
+    padding-left: max(0.9rem, env(safe-area-inset-left));
+    border-left: 0;
+    border-radius: 0 22px 22px 0;
+    box-shadow: 0 0 40px rgba(40, 32, 24, 0.22);
+    overflow: hidden;
+    transform: translateX(-104%);
+    visibility: hidden;
+    transition: transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0s linear 0.26s;
+  }
+
+  .app.m-rail-open .rail {
+    transform: none;
+    visibility: visible;
+    transition: transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .rail:focus {
+    outline: none;
+  }
+
+  /* 底部工具条：渐变区一直铺到安全区底边 */
+  .rail-tools {
+    margin: -0.9rem -0.9rem calc(-1.1rem - env(safe-area-inset-bottom, 0px));
+    padding: 0.9rem 0.9rem calc(0.8rem + env(safe-area-inset-bottom, 0px));
+  }
+
+  .tool-btn {
+    width: 2.75rem;
+    height: 2.75rem;
+  }
+
+  /* 会话项：触控高度 ≥44px */
+  .conv-main {
+    min-height: 2.9rem;
+  }
+
+  .conv-group-trigger,
+  .conv-group-add,
+  .conv-search input {
+    min-height: 2.5rem;
+  }
+
+  /* ---------- 5. 右抽屉：Agent 工作台 ---------- */
+  .agent-rail {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    z-index: 50;
+    display: flex;
+    flex-direction: column;
+    gap: 0.7rem;
+    width: min(90vw, 24rem);
+    margin: 0;
+    padding: calc(0.55rem + env(safe-area-inset-top, 0px)) max(0.7rem, env(safe-area-inset-right)) calc(0.7rem + env(safe-area-inset-bottom, 0px)) 0.7rem;
+    overflow: hidden;
+    background: var(--theme-canvas, var(--cream-100));
+    border-radius: 22px 0 0 22px;
+    box-shadow: 0 0 40px rgba(40, 32, 24, 0.22);
+    transform: translateX(104%);
+    visibility: hidden;
+    transition: transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0s linear 0.26s;
+  }
+
+  .app.m-agent-open .agent-rail {
+    transform: none;
+    visibility: visible;
+    transition: transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .agent-rail:focus {
+    outline: none;
+  }
+
+  .m-drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    flex: none;
+    padding: 0 0.15rem 0 0.35rem;
+    color: var(--brown-700);
+    font-size: 0.92rem;
+  }
+
+  .m-drawer-head strong {
+    font-family: var(--font-display);
+    font-weight: 400;
+  }
+
+  /* 覆盖中等屏 / 1200px 以下的「底部横条」规则：抽屉内恢复竖向、工作台占满剩余高度 */
+  .agent-rail-top {
+    flex: 1 1 auto;
+    flex-direction: column;
+    min-height: 0;
+    gap: 0.7rem;
+    overflow: hidden;
+  }
+
+  .agent-card {
+    min-width: 0;
+    padding: 0.95rem 0.95rem;
+  }
+
+  .agent-workbench {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .agent-workbench .wb-panels {
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: none;
+  }
+
+  .agent-tools-list {
+    max-height: none;
+  }
+
+  .agent-model-card {
+    flex: none;
+  }
+
+  .wb-tab {
+    min-height: 2.25rem;
+    font-size: 0.78rem;
+  }
+
+  /* ---------- 6. 底部弹层：模型参数（强度 / 温度 / top_p 平铺） ---------- */
+  .controls {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 60;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.75rem;
+    margin: 0;
+    max-height: 88%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 0.4rem max(0.9rem, env(safe-area-inset-right)) calc(0.9rem + env(safe-area-inset-bottom, 0px)) max(0.9rem, env(safe-area-inset-left));
+    background: var(--card-bg);
+    border-top: 1px solid var(--cream-300);
+    border-radius: 22px 22px 0 0;
+    box-shadow: 0 -10px 40px rgba(40, 32, 24, 0.2);
+    transform: translateY(104%);
+    visibility: hidden;
+    transition: transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0s linear 0.26s;
+  }
+
+  .app.m-params-open .controls {
+    transform: none;
+    visibility: visible;
+    transition: transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .m-sheet-head {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    order: 0;
+    padding: 0.9rem 0 0.1rem 0.2rem;
+    color: var(--brown-800);
+  }
+
+  .m-sheet-grab {
+    position: absolute;
+    top: 0.1rem;
+    left: 50%;
+    width: 2.4rem;
+    height: 0.28rem;
+    margin-left: -1.2rem;
+    border-radius: 999px;
+    background: var(--cream-300);
+  }
+
+  .m-sheet-title {
+    font-family: var(--font-display);
+    font-weight: 400;
+    font-size: 1.02rem;
+  }
+
+  .m-sheet-close {
+    display: inline-grid;
+    place-items: center;
+    width: 2.5rem;
+    height: 2.5rem;
+    padding: 0;
+    border: 1px solid var(--cream-300);
+    border-radius: 50%;
+    background: var(--white);
+    color: var(--brown-500);
+  }
+
+  .m-sheet-close:focus-visible {
+    outline: 2px solid var(--mint-300);
+    outline-offset: 1px;
+  }
+
+  /* 温度 / top_p 仍受「对话细节」设置约束：标准 / 简洁模式下与桌面一样隐藏 */
+  .controls .ctl-effort,
+  :root:not([data-chat-detail="standard"]):not([data-chat-detail="concise"]) .controls .ctl-sampling {
+    display: block;
+  }
+
+  .controls .ctl-effort { order: 1; }
+  .controls .ctl-sampling { order: 2; }
+  .controls #auth-mode-badge { order: 3; align-self: flex-start; min-height: 2.5rem; }
+
+  /* 弹层内不再需要触发按钮与标签：滑杆卡片直接常驻显示 */
+  .controls .ctl-label,
+  .controls .effort-ctl > .effort-btn {
+    display: none;
+  }
+
+  .controls .effort-ctl {
+    position: static;
+  }
+
+  .controls .effort-pop,
+  .controls .effort-pop[hidden] {
+    position: static;
+    display: block !important;
+    width: auto;
+    opacity: 1;
+    visibility: visible;
+    transform: none;
+    pointer-events: auto;
+    box-shadow: none;
+    padding: 0.85rem 0.95rem 0.75rem;
+    border-radius: 16px;
+    transition: none;
+  }
+
+  .controls .effort-pop-head {
+    margin-bottom: 0.7rem;
+  }
+
+  .controls .sampling-reset {
+    min-height: 2.25rem;
+  }
+
+  /* ---------- 7. 消息区 ---------- */
+  :root,
+  :root[data-line-width] {
+    --thread-w: 100%;
+  }
+
+  .thread {
+    padding: 0.9rem max(0.8rem, env(safe-area-inset-right)) 0.6rem max(0.8rem, env(safe-area-inset-left));
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .msg-user .msg-inner {
+    max-width: 86%;
+  }
+
+  /* 宽内容在块内横向滚动，不撑破页面 */
+  .content table {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .katex-display {
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding-bottom: 0.2rem;
+  }
+
+  .pick-grid {
+    grid-template-columns: 1fr;
+  }
+
+  /* ---------- 8. 输入云朵 ---------- */
+  .composer {
+    width: auto;
+    margin: 0 max(0.55rem, env(safe-area-inset-right)) max(0.5rem, env(safe-area-inset-bottom)) max(0.55rem, env(safe-area-inset-left));
+    min-height: 8.75rem; /* 16px 字号下文本区至少容纳两行 */
+    padding: 0.9rem 0.6rem 4.1rem;
+    box-shadow: none;
+  }
+
+  .composer textarea {
+    line-height: 1.5;
+  }
+
+  :root[data-theme="prism"] .composer:not(.is-expanded) {
+    height: auto;
+  }
+
+  /* iOS 对 <16px 的输入框聚焦时会自动放大页面 */
+  .composer textarea,
+  input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="color"]),
+  select,
+  textarea {
+    font-size: max(16px, 1em);
+  }
+
+  /* 展开长文本：仍在文档流内，高度取主区的 62%（键盘弹出时随可视视口一起收缩） */
+  .composer.is-expanded {
+    position: relative;
+    height: 62%;
+    min-height: 11rem;
+    max-height: none;
+  }
+
+  .composer-tools {
+    left: 1.2rem;
+    right: 7.2rem;
+  }
+
+  .composer .model-picker-btn {
+    font-size: 0.88rem;
+    padding-inline: 0.2rem;
+  }
+
+  .composer .btn-send { width: 4.4rem; right: 1rem; }
+  .composer .btn-stop { right: 1rem; }
+  .composer-star { right: 5.5rem; }
+
+  .composer-chips {
+    left: 0.9rem;
+    right: 3.6rem;
+  }
+
+  .composer-attach-pop {
+    left: 0.6rem;
+    width: calc(100% - 1.2rem);
+  }
+
+  .composer-attach-item {
+    min-height: 2.9rem;
+  }
+
+  .composer-attach-item strong { font-size: 0.86rem; }
+  .composer-attach-item span { font-size: 0.74rem; }
+
+  .jump-bottom {
+    width: 2.6rem;
+    height: 2.6rem;
+  }
+
+  /* ---------- 9. 弹窗 ---------- */
+  /* 设置：全屏（内部子面板沿用各自 ≤560/840px 规则） */
+  .source-dialog {
+    padding: 0;
+  }
+
+  .source-dialog-panel {
+    width: 100%;
+    height: 100%;
+    max-height: none;
+    border-radius: 0;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .title-settings-panel {
+    padding: 0.9rem 0.85rem 1rem;
+  }
+
+  /* 模型选择 / 分组去向：底部弹出 */
+  .model-dialog,
+  .sheet-overlay {
+    grid-template-rows: minmax(0, 1fr);
+    place-items: end stretch;
+    padding: 0;
+  }
+
+  .model-dialog-panel,
+  .sheet-panel {
+    width: 100%;
+    max-height: 86vh;
+    max-height: 86dvh;
+    border-radius: 22px 22px 0 0;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .sheet-panel {
+    padding: 1.1rem 1rem calc(0.95rem + env(safe-area-inset-bottom, 0px));
+  }
+
+  .model-dialog-head,
+  .model-dialog-body,
+  .model-dialog-foot {
+    padding-inline: 1rem;
+  }
+
+  .model-dialog-body {
+    overflow-x: auto;
+  }
+
+  .model-dialog-close {
+    width: 2.5rem;
+    height: 2.5rem;
+  }
+
+  .token-dialog,
+  .tool-detail-dialog {
+    padding: max(0.6rem, env(safe-area-inset-top)) 0.5rem max(0.6rem, env(safe-area-inset-bottom));
+  }
+
+  /* ---------- 10. 主题微调 ---------- */
+  :root[data-theme="prism"] .thread {
+    margin: 0.35rem 0.45rem 0.5rem;
+  }
+
+  :root[data-theme="prism"] .rail {
+    --glass-a: 0.9;
+  }
+
+  :root[data-theme="prism"] .agent-rail {
+    background: rgba(238, 242, 255, 0.86);
+    -webkit-backdrop-filter: blur(18px) saturate(1.3);
+    backdrop-filter: blur(18px) saturate(1.3);
+  }
+
+  :root[data-theme="prism"] .controls {
+    background: rgba(255, 255, 255, 0.94);
+  }
+}
+
+/* 横屏矮视口：抽屉略窄，留出更多遮罩可点区域 */
+@media (max-height: 500px) and (pointer: coarse) and (min-width: 761px) {
+  .rail { width: min(50vw, 22rem); }
+  .agent-rail { width: min(55vw, 24rem); }
+  .controls { left: 50%; right: auto; width: min(30rem, 92vw); transform: translate(-50%, 104%); }
+  .app.m-params-open .controls { transform: translateX(-50%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rail,
+  .agent-rail,
+  .controls,
+  .m-scrim {
+    transition: none !important;
+  }
+}

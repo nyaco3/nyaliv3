@@ -1,0 +1,295 @@
+/* mobile.js —— 手机布局的交互层（样式见 css/mobile.css）
+ *
+ * 只在 PHONE_QUERY 命中时生效；桌面上所有入口都被 CSS 隐藏，本脚本不改变桌面行为。
+ *   - 三个面板：rail（左抽屉）/ agent（右抽屉）/ params（底部参数弹层），同一时刻最多开一个
+ *   - 打开时：遮罩 + 其余区域 inert + 焦点移入面板；Esc / 点遮罩 / 关闭按钮 / 横滑关闭，焦点归还触发按钮
+ *   - 在会话列表里打开会话或新建对话后自动收起左抽屉
+ *   - 顶栏镜像：当前对话标题、思考强度档位、上下文占比圆环、后台运行小绿点
+ *   - visualViewport：把 .app 托在 iOS 软键盘上方（写入 --m-vvh / --m-vvtop）
+ * 不依赖 app.js 内部状态，只读取 DOM，因此 app.js 无需改动。
+ */
+(function () {
+  "use strict";
+
+  /* 与 css/mobile.css 的 @media 条件保持一致 */
+  const PHONE_QUERY = "(max-width: 760px), (max-height: 500px) and (pointer: coarse)";
+  const mq = window.matchMedia(PHONE_QUERY);
+  const byId = (id) => document.getElementById(id);
+
+  const app = document.querySelector(".app");
+  const topbar = document.querySelector(".topbar");
+  const shell = document.querySelector(".shell");
+  const main = document.querySelector(".main");
+  const rail = byId("rail");
+  const agent = byId("agentRail");
+  const controls = byId("topControls");
+  const scrim = byId("mScrim");
+  const railBtn = byId("mRailBtn");
+  const agentBtn = byId("mAgentBtn");
+  const paramsBtn = byId("mParamsBtn");
+  if (!app || !topbar || !shell || !main || !rail || !agent || !controls || !scrim
+      || !railBtn || !agentBtn || !paramsBtn) return;
+
+  const PANELS = {
+    rail: { cls: "m-rail-open", el: rail, btn: railBtn, open: "打开会话列表", close: "关闭会话列表" },
+    agent: { cls: "m-agent-open", el: agent, btn: agentBtn, open: "打开 Agent 工作台", close: "关闭 Agent 工作台" },
+    params: { cls: "m-params-open", el: controls, btn: paramsBtn, open: null, close: null },
+  };
+
+  let current = null;
+  let returnFocus = null;
+  let scrimTimer = null;
+
+  /* 打开某面板时需要置为 inert 的区域（面板之外的一切可交互内容） */
+  function inertTargets(name) {
+    const topButtons = [railBtn, paramsBtn, agentBtn, byId("mTitle")];
+    if (name === "params") return [shell].concat(topButtons);
+    if (name === "rail") return [main, agent].concat(topButtons);
+    return [main, rail].concat(topButtons);
+  }
+
+  function setInert(name, on) {
+    inertTargets(name).forEach((node) => {
+      if (!node) return;
+      if (on) node.setAttribute("inert", "");
+      else node.removeAttribute("inert");
+    });
+  }
+
+  function showScrim() {
+    clearTimeout(scrimTimer);
+    scrim.hidden = false;
+    requestAnimationFrame(() => scrim.classList.add("show"));
+  }
+
+  function hideScrim() {
+    scrim.classList.remove("show");
+    clearTimeout(scrimTimer);
+    scrimTimer = setTimeout(() => { if (!current) scrim.hidden = true; }, 240);
+  }
+
+  function open(name) {
+    if (!mq.matches || !PANELS[name]) return false;
+    if (current === name) return true;
+    const active = document.activeElement;
+    if (current) close(false);
+    const panel = PANELS[name];
+    current = name;
+    returnFocus = active && active !== document.body ? active : panel.btn;
+    app.classList.add(panel.cls);
+    panel.btn.setAttribute("aria-expanded", "true");
+    if (panel.close) panel.btn.setAttribute("aria-label", panel.close);
+    setInert(name, true);
+    showScrim();
+    if (!panel.el.hasAttribute("tabindex")) panel.el.setAttribute("tabindex", "-1");
+    /* 聚焦面板容器本身而不是输入框：避免一打开抽屉就弹出软键盘 */
+    requestAnimationFrame(() => panel.el.focus({ preventScroll: true }));
+    return true;
+  }
+
+  function close(restoreFocus = true) {
+    if (!current) return;
+    const panel = PANELS[current];
+    const name = current;
+    current = null;
+    app.classList.remove(panel.cls);
+    panel.btn.setAttribute("aria-expanded", "false");
+    if (panel.open) panel.btn.setAttribute("aria-label", panel.open);
+    setInert(name, false);
+    hideScrim();
+    if (restoreFocus) {
+      const target = returnFocus && document.contains(returnFocus) && !panel.el.contains(returnFocus)
+        ? returnFocus : panel.btn;
+      if (target && typeof target.focus === "function") target.focus({ preventScroll: true });
+    }
+    returnFocus = null;
+  }
+
+  function toggle(name) {
+    if (current === name) close();
+    else open(name);
+  }
+
+  railBtn.addEventListener("click", () => toggle("rail"));
+  agentBtn.addEventListener("click", () => toggle("agent"));
+  paramsBtn.addEventListener("click", (e) => {
+    /* 阻止冒泡到 document：参数弹层的「点外部关闭」逻辑不需要处理这次点击 */
+    e.stopPropagation();
+    toggle("params");
+  });
+  scrim.addEventListener("click", () => close());
+  const paramsClose = byId("mParamsClose");
+  const agentClose = byId("mAgentClose");
+  if (paramsClose) paramsClose.addEventListener("click", () => close());
+  if (agentClose) agentClose.addEventListener("click", () => close());
+
+  /* Esc：只在焦点位于当前面板（或页面本身）时处理，避免抢走上层弹窗的 Esc */
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !current) return;
+    const panel = PANELS[current];
+    if (panel.el.contains(e.target) || e.target === document.body || e.target === panel.el) {
+      e.preventDefault();
+      close();
+    }
+  });
+
+  /* 左抽屉：打开会话 / 新建对话后自动收起（多选模式下点击只是勾选，不收起）。
+     app.js 的处理器绑定在按钮本身，冒泡到这里时已经执行完毕。 */
+  rail.addEventListener("click", (e) => {
+    if (current !== "rail") return;
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target) return;
+    const convMain = target.closest(".conv-main");
+    if (convMain && !convMain.closest(".conv-item.selectable")) {
+      close();
+      return;
+    }
+    if (target.closest("#newChatBtn")) close();
+  });
+
+  /* 横滑关闭抽屉：左抽屉向左滑、右抽屉向右滑；纵向滚动列表不受影响 */
+  function bindSwipe(panelName, direction) {
+    const el = PANELS[panelName].el;
+    let x0 = 0;
+    let y0 = 0;
+    let tracking = false;
+    el.addEventListener("touchstart", (e) => {
+      if (current !== panelName || e.touches.length !== 1) { tracking = false; return; }
+      tracking = true;
+      x0 = e.touches[0].clientX;
+      y0 = e.touches[0].clientY;
+    }, { passive: true });
+    el.addEventListener("touchend", (e) => {
+      if (!tracking || current !== panelName) return;
+      tracking = false;
+      const t = e.changedTouches[0];
+      const dx = (t.clientX - x0) * direction;
+      const dy = Math.abs(t.clientY - y0);
+      if (dx > 70 && dx > dy * 2) close();
+    }, { passive: true });
+  }
+  bindSwipe("rail", -1);
+  bindSwipe("agent", 1);
+
+  /* 断点切换（旋转屏幕 / 调整窗口）：离开手机布局时收起所有面板并撤销 inert */
+  function applyMode() {
+    if (mq.matches) {
+      controls.setAttribute("role", "dialog");
+      controls.setAttribute("aria-label", "模型参数");
+    } else {
+      close(false);
+      Object.keys(PANELS).forEach((name) => setInert(name, false));
+      scrim.hidden = true;
+      scrim.classList.remove("show");
+      controls.removeAttribute("role");
+      controls.removeAttribute("aria-label");
+    }
+    syncViewport();
+  }
+  if (mq.addEventListener) mq.addEventListener("change", applyMode);
+  else if (mq.addListener) mq.addListener(applyMode);
+
+  /* ---------- 顶栏镜像 ---------- */
+  function rafBatch(fn) {
+    let queued = false;
+    return () => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(() => { queued = false; fn(); });
+    };
+  }
+
+  function observe(node, fn, options) {
+    if (!node) return;
+    new MutationObserver(fn).observe(node, options);
+  }
+
+  /* 标题：在对话中显示对话标题，否则显示品牌名 */
+  const mTitle = byId("mTitle");
+  const convInfo = byId("conversationInfo");
+  const convTitle = byId("conversationTitle");
+  const brandText = document.querySelector(".brand-name-text");
+  const syncTitle = rafBatch(() => {
+    if (!mTitle) return;
+    const inConversation = convInfo && !convInfo.hidden && convTitle;
+    const text = (inConversation ? convTitle.textContent : (brandText && brandText.textContent)) || "";
+    if (mTitle.textContent !== text.trim()) mTitle.textContent = text.trim();
+  });
+  observe(convInfo, syncTitle, { attributes: true, attributeFilter: ["hidden"] });
+  observe(convTitle, syncTitle, { childList: true, characterData: true, subtree: true });
+  observe(brandText, syncTitle, { childList: true, characterData: true, subtree: true });
+
+  /* 参数入口：镜像思考强度档位 / 名称 / Fast 标记，以及运行中禁用 */
+  const effortBtn = byId("effortBtn");
+  const effortName = byId("effortName");
+  const fastMark = byId("effortFastMark");
+  const mParamsName = byId("mParamsName");
+  const mParamsFast = byId("mParamsFast");
+  const syncParams = rafBatch(() => {
+    if (!effortBtn) return;
+    paramsBtn.dataset.step = effortBtn.dataset.step || "1";
+    if (mParamsName && effortName) mParamsName.textContent = effortName.textContent;
+    if (mParamsFast && fastMark) mParamsFast.hidden = fastMark.hidden;
+    const label = effortBtn.getAttribute("aria-label") || "";
+    paramsBtn.setAttribute("aria-label", "模型参数（" + label + "）");
+  });
+  observe(effortBtn, syncParams, { attributes: true, attributeFilter: ["data-step", "aria-label"] });
+  observe(effortName, syncParams, { childList: true, characterData: true, subtree: true });
+  observe(fastMark, syncParams, { attributes: true, attributeFilter: ["hidden"] });
+
+  /* 工作台入口圆环：上下文占比 */
+  const ctxBar = byId("ctxBar");
+  const syncCtx = rafBatch(() => {
+    if (!ctxBar) return;
+    const now = Number(ctxBar.getAttribute("aria-valuenow")) || 0;
+    const max = Number(ctxBar.getAttribute("aria-valuemax")) || 0;
+    const ratio = max > 0 ? Math.min(1, Math.max(0, now / max)) : 0;
+    agentBtn.style.setProperty("--m-ctx", ratio.toFixed(3));
+    agentBtn.classList.toggle("is-warn", ctxBar.classList.contains("warn"));
+    agentBtn.title = "Agent 工作台 · 上下文 " + Math.round(ratio * 100) + "%";
+  });
+  observe(ctxBar, syncCtx, { attributes: true, attributeFilter: ["aria-valuenow", "aria-valuemax", "class"] });
+
+  /* 汉堡按钮小绿点：除当前会话外，还有会话在后台运行 / 等待回答 */
+  const convList = byId("convList");
+  const runDot = byId("mRunDot");
+  const syncRunDot = rafBatch(() => {
+    if (!convList || !runDot) return;
+    runDot.hidden = !convList.querySelector(".conv-item.is-running:not(.active)");
+  });
+  observe(convList, syncRunDot, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
+
+  /* ---------- 软键盘：visualViewport ---------- */
+  const vv = window.visualViewport;
+  const rootStyle = document.documentElement.style;
+  function syncViewport() {
+    if (!vv || !mq.matches || Math.abs((vv.scale || 1) - 1) > 0.01) {
+      rootStyle.removeProperty("--m-vvh");
+      rootStyle.removeProperty("--m-vvtop");
+      return;
+    }
+    rootStyle.setProperty("--m-vvh", Math.round(vv.height) + "px");
+    rootStyle.setProperty("--m-vvtop", Math.max(0, Math.round(vv.offsetTop)) + "px");
+    /* 键盘收起后 iOS 偶尔把文档停在偏移处：复位 */
+    if (vv.offsetTop === 0 && (window.scrollY || window.pageYOffset)) window.scrollTo(0, 0);
+  }
+  const scheduleViewport = rafBatch(syncViewport);
+  if (vv) {
+    vv.addEventListener("resize", scheduleViewport);
+    vv.addEventListener("scroll", scheduleViewport);
+  }
+
+  applyMode();
+  syncTitle();
+  syncParams();
+  syncCtx();
+  syncRunDot();
+
+  window.NyaliMobile = {
+    query: PHONE_QUERY,
+    isPhone: () => mq.matches,
+    open,
+    close,
+    get current() { return current; },
+  };
+})();

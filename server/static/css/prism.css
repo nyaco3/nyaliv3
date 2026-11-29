@@ -619,12 +619,8 @@
   :root[data-theme="prism"] .topbar { background: linear-gradient(180deg, rgba(255, 255, 255, .64), rgba(255, 255, 255, .36)); }
   :root[data-theme="prism"] :is(.rail, .agent-card) { border-radius: 22px; }
   :root[data-theme="prism"] .composer { --composer-r: 22px; }
-  /* 上下侧栏占用窄屏高度时，允许外层滚动，避免工作台盖住输入框。 */
-  :root[data-theme="prism"] .shell {
-    grid-template-rows: max-content minmax(min(76dvh, 40rem), 1fr) max-content;
-    overflow-y: auto;
-  }
-  :root[data-theme="prism"] .thread { margin: .5rem .9rem .7rem; border-radius: 22px; }
+  /* 外壳（抽屉 / 底部弹层）见 css/mobile.css；这里只保留 PRiSM 的玻璃圆角 */
+  :root[data-theme="prism"] .thread { border-radius: 22px; }
 }
 
 /* ---------- 17. 减弱透明度：玻璃接近不透明，去掉模糊 ---------- */

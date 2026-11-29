@@ -1891,50 +1891,7 @@
   }
 }
 
-@media (max-width: 760px) {
-  .agent-workbench {
-    width: 300px;
-    min-width: 280px;
-  }
-
-  .composer {
-    padding: 0.9rem 0.6rem 4.1rem;
-  }
-
-  /* 窄屏的上下侧栏会挤占原布局：同一输入框展开后固定在视口内，工具条不掉出屏幕。 */
-  .composer.is-expanded {
-    position: fixed;
-    left: 0.9rem;
-    right: 0.9rem;
-    bottom: max(0.6rem, env(safe-area-inset-bottom));
-    z-index: 30;
-    width: auto;
-    margin: 0;
-    height: min(65dvh, 32rem);
-    min-height: 0;
-    max-height: calc(100dvh - 5rem);
-  }
-
-  .composer-tools {
-    left: 1.2rem;
-    right: 7.2rem;
-  }
-
-  .composer .model-picker-btn {
-    font-size: 0.88rem;
-    padding-inline: 0.2rem;
-  }
-
-  .composer .btn-send { width: 4.4rem; right: 1rem; }
-  .composer .btn-stop { right: 1rem; }
-  .composer-star { right: 5.5rem; }
-  .title-settings-panel { padding: 0.9rem 0.85rem 1rem; }
-
-  .composer-chips {
-    left: 0.9rem;
-    right: 3.6rem;
-  }
-}
+/* 手机布局（输入云朵、工作台抽屉）统一见 css/mobile.css */
 
 @media (pointer: coarse) {
   .wb-tab {
