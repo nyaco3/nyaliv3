@@ -18,6 +18,7 @@ import socket
 import threading
 import time
 from types import SimpleNamespace
+from uuid import uuid4
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -645,10 +646,13 @@ def _install_api_worker(env, monkeypatch, kind, *, cid=None):
         def fake_agent(*args, cancel_event=None, **kwargs):
             yield from worker.events(cancel_event)
         monkeypatch.setattr(api, "run_agent", fake_agent)
-        data = {"role": ROLE, "model": MODEL, "effort": "none", "thinking": False,
-                "messages": [{"role": "user", "content": "offline only"}]}
-        if cid is not None:
-            data["conversation_id"] = cid
+        data = {"model": MODEL, "effort": "none", "thinking": False}
+        if cid is None:
+            data.update(role=ROLE, messages=[{"role": "user", "content": "offline only"}])
+        else:
+            data.update(conversation_id=cid, operation="append", content="offline only",
+                        expected_history_revision=env.store.get(cid)["history_revision"],
+                        client_turn_id=str(uuid4()))
         path = "/api/chat"
     else:
         qid = "auth-integration-pending"

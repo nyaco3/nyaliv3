@@ -202,6 +202,7 @@ class _RootSnapshot:
 
     def __init__(self, root_run_id: str, start_seq: int, max_events: int) -> None:
         self.root_run_id = root_run_id
+        self.client_turn_id: str | None = None
         self.start_seq = start_seq            # 根回合开始前的水位（replay_since）
         self.messages: list[dict] | None = None
         self.history_start_index = 0
@@ -426,6 +427,7 @@ class RunManager:
         initial_messages: Iterable[dict] | None = None,
         allow_orphan_resume: bool = False,
         resume_question: dict[str, Any] | None = None,
+        admit: Callable[[], str | None] | None = None,
     ) -> tuple[Run | None, str | None]:
         """提交一个后台执行段。
 
@@ -437,6 +439,8 @@ class RunManager:
                 允许恢复没有 Run 的遗留挂起；不放宽已有 Run 的状态/qid 校验。
             resume_question: API 从可信检查点提取的公开卡片，供 orphan 准备失败
                 后重发。不得传入完整 pending（含模型内部状态及存储对象）。
+            admit: 在幂等和忙闲判断之后、发布新 Run 前，在同一锁内复核提交前置条件。
+                仅做短查询；完整历史由 worker 在会话锁内读取。
 
         Returns:
             (run, error)。error 非 None 时表示被拒绝（会话忙 / 已关闭）；
@@ -449,8 +453,8 @@ class RunManager:
                 return None, '服务正在关闭，暂不接受新的对话请求'
             current = self._runs.get(conversation_id)
             if current is not None and client_turn_id and not resume_qid:
-                # 提交响应丢失后的重试：返回同一个 Run，不产生第二个回合。
-                if current.client_turn_id == client_turn_id:
+                # 即使根回合已进入回答后的恢复段，也不能再次执行原始提交。
+                if current.root is not None and current.root.client_turn_id == client_turn_id:
                     return current, None
             if resume_qid:
                 if current is None:
@@ -475,6 +479,8 @@ class RunManager:
                     return None, '该会话正在等待你回答挂起的问题，请先回答或取消'
                 else:
                     return None, '该会话已有正在执行的对话，请等待完成或先取消'
+            if admit is not None and (error := admit()) is not None:
+                return None, error
             buf = self._buffer(conversation_id)
             inherited = None
             if resume_qid and current is not None and current.status == 'waiting_input':
@@ -505,6 +511,7 @@ class RunManager:
                     start_seq=buf.last_seq,
                     max_events=self._recovery_max_events,
                 )
+                run.root.client_turn_id = client_turn_id
                 run.root.set_messages(initial_messages)
                 if kind == 'subagent_resume':
                     run.root.accepting_user_messages = False

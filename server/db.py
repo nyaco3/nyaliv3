@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import text
 
 db = SQLAlchemy()
 
@@ -62,6 +63,8 @@ class Conversation(db.Model):
     temperature = db.Column(db.Float, nullable=True)
     top_p = db.Column(db.Float, nullable=True)
     service_tier = db.Column(db.String(16), nullable=True)
+    # 只在该会话的已持久化消息变更时递增，不跟随设置或计费变更。
+    history_revision = db.Column(db.Integer, nullable=False, server_default=text('0'))
     created_at = db.Column(db.Float, nullable=False)
     updated_at = db.Column(db.Float, nullable=False, index=True)
     # Token 用量摘要（JSON 文本）：{prompt, hit, miss, completion,

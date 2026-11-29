@@ -25,20 +25,8 @@
     GET/PATCH /api/settings/personalization —— 读取 / 部分更新实例级个性化设置
     POST /api/chat           —— 运行 Agent，以 NDJSON 流式返回结果
 
-请求体（application/json）：
-    {
-        "model":    "deepseek-v4-flash",   # 模型名称（必填）
-        "role":     "nyaliv3_code",           # 场景 key（必填，见 GET /api/roles）
-        "effort":   "high",                # 思考强度：none | minimal | low | medium | high | xhigh | max | ultra（默认 high；旧值 fast→none、turbo→low 仍兼容）
-        "thinking": true,                  # 是否启用思考模式（可选，默认 true）
-        "conversation_id": "...",          # 会话 id（可选；提供时自动持久化历史）
-        "cwd": "Y:\\...",                  # 会话工作目录（可选；关联会话时以会话记录为准，忽略本字段）
-        "messages": [                      # 消息历史（必填，MessageSeq.to_list() 兼容格式）
-            {"role": "user", "content": "你好"},
-            {"role": "assistant", "content": "...", "reasoning_content": "...",
-             "tool_calls": [...], "tool_call_id": "..."}
-        ]
-    }
+已保存会话的请求只提交 append / edit / regenerate 操作和预期历史版本；
+不关联会话时仍可提交独立的 role、model 和 messages（不持久化）。
 
 响应（application/x-ndjson，每行一个 JSON，与 client.stream_completions 的 yield 格式一致）：
     {"type": "reasoning", "content": "..."}  # 可见详细 CoT（如 DeepSeek）
@@ -57,7 +45,7 @@ from __future__ import annotations
 import json
 import os
 
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -92,7 +80,7 @@ from model_sources import (
 
 from .engine import (pending_store, prepare_prompt, resume_agent, resume_interrupted_subagent,
                      run_agent, validate_pending_answer)
-from .subagent import SUBAGENT_RESUME_NAMESPACE, interrupted_subagent_records, subagent_result_pairs
+from .subagent import SUBAGENT_RESUME_NAMESPACE, interrupted_subagent_records
 from .activity import conversation_activity
 from .conversations import GROUP_ALL, GROUP_NAME_MAX, GROUP_NONE
 from .registry import RETIRED_ROLES, PromptRegistry
@@ -114,7 +102,7 @@ from .skills import SkillError, SkillExistsError, SkillNotFoundError
 
 VALID_EFFORTS = EFFORT_LEVELS
 VALID_HISTORY_ROLES = ('user', 'assistant', 'tool', 'subagent')
-SUBAGENT_HISTORY_CHANGED = '子代理的中断记录已更新，请刷新会话后重试'
+HISTORY_CONFLICT = '会话历史已更新，请刷新后重试'
 CONVERSATION_TITLE_MAX = 120
 # 批量移动分组的单次会话数上限（防止超大请求体长时间占用写事务）
 MOVE_IDS_MAX = 200
@@ -1215,7 +1203,7 @@ def search_conversations():
 def get_conversation(cid: str):
     """读取某会话的完整记录（含消息历史），用于续聊与回放。
 
-    消息不含 ``response_items``：该字段只在服务端流转，/chat 时按库内历史回填。
+    消息不含 ``response_items``（仅在服务端流转）；``history_revision`` 与消息同一快照。
     """
     store = current_app.config['CONVERSATION_STORE']
     conv = store.get(cid, public=True)
@@ -1741,13 +1729,12 @@ def _bridge_stream(
 
 def _chat_events(
     *,
-    reg: PromptRegistry,
+    instance,
     role: str,
     model: str,
     effort: str,
     thinking: bool,
     messages: list[dict],
-    manual_skill_prompt: str | None,
     max_rounds: int | None,
     skill_catalog,
     store,
@@ -1764,11 +1751,6 @@ def _chat_events(
             绑定路径传 None）。引擎在模型请求、退避等待与工具边界检查它，
             置位后按「已取消」收敛，绝不降级成一次普通失败后继续重试。
     """
-    instance = reg.get(role)
-    if instance is None:
-        # 不可能发生：_validate_request 已确保角色存在
-        yield {'type': 'error', 'content': f'未知角色 "{role}"'}
-        return
     prompt = prepare_prompt(instance, model, skill_catalog=skill_catalog)
     if conversation_cwd:
         # 会话工作目录注入 system prompt（环境信息「工作目录」行）；
@@ -1777,7 +1759,7 @@ def _chat_events(
     seq = MessageSeq()
     seq.system(prompt.build())
 
-    for index, m in enumerate(messages):
+    for m in messages:
         # Skill 与时间都已冻结在可信 user_meta 中；原始 content 永不改写。
         seq.append(
             m['role'],
@@ -1823,6 +1805,132 @@ def _chat_events(
     )
 
 
+def _prepare_user_message(data, store, cid, skill_catalog, model):
+    """只由服务端构造新 user 消息，客户端不能携带历史或冻结元数据。"""
+    manual_skill = data.get('manual_skill')
+    if manual_skill is not None and not isinstance(manual_skill, str):
+        return None, '字段 "manual_skill" 必须是 Skill name 字符串'
+    offset = data.get('timezone_offset')
+    if offset is not None and (type(offset) is not int or not -1439 <= offset <= 1439):
+        return None, 'timezone_offset 必须是 -1439～1439 的整数'
+    try:
+        skill_prompt = skill_catalog.loaded_prompt(manual_skill) if manual_skill is not None else None
+        files, images = resolve_attachments(store, cid, data.get('attachment_ids', []))
+    except (SkillError, AttachmentError, OSError, ValueError) as exc:
+        return None, str(exc)
+    if images and not current_app.config['MODEL_SOURCE_STORE'].require(model).get('supports_vision', True):
+        return None, '当前模型不支持图片，请切换视觉模型后发送'
+    message = {
+        'role': 'user', 'content': data.get('content', ''),
+        'user_meta': freeze_user_meta(
+            timezone_offset=offset,
+            skill={'name': manual_skill, 'title': manual_skill, 'content': skill_prompt}
+                  if skill_prompt is not None else None,
+            files=files,
+        ),
+    }
+    if images:
+        message['image_inputs'] = images
+    return message, None
+
+
+def _chat_saved(data, reg, store, skill_catalog, max_rounds):
+    cid = data['conversation_id']
+    if not isinstance(cid, str) or not cid:
+        return jsonify({'error': '字段 "conversation_id" 必须是非空字符串'}), 400
+    if 'messages' in data:
+        return jsonify({'error': '已保存会话只接受操作，不接受 messages 历史'}), 400
+    operation = data.get('operation')
+    if operation not in ('append', 'edit', 'regenerate'):
+        return jsonify({'error': 'operation 必须是 append、edit 或 regenerate'}), 400
+    revision = data.get('expected_history_revision')
+    if type(revision) is not int or revision < 0:
+        return jsonify({'error': 'expected_history_revision 必须是非负整数'}), 400
+    turn_id = data.get('client_turn_id')
+    if not isinstance(turn_id, str) or not turn_id.strip() or len(turn_id) > 128:
+        return jsonify({'error': 'client_turn_id 必须是 1～128 字符的非空字符串'}), 400
+    index = data.get('message_index')
+    if operation == 'append' and 'message_index' in data:
+        return jsonify({'error': 'append 不接受 message_index'}), 400
+    if operation != 'append' and (type(index) is not int or not 0 <= index < 2**63):
+        return jsonify({'error': 'message_index 必须是有效的非负整数'}), 400
+    if operation == 'regenerate':
+        if any(key in data for key in ('content', 'manual_skill', 'attachment_ids', 'timezone_offset')):
+            return jsonify({'error': 'regenerate 只使用原有消息，不接受新内容、附件、Skill 或时间'}), 400
+    else:
+        content = data.get('content')
+        if not isinstance(content, str) or (not content.strip() and not data.get('attachment_ids')):
+            return jsonify({'error': 'content 必须是字符串，空消息至少需要一个附件'}), 400
+
+    model = data['model']
+    effort = normalize_effort(data.get('effort', 'high'))
+    _, thinking = _resolve_effort_thinking(model, effort, data.get('thinking', True))
+    settings = {'model': model, 'effort': effort, 'thinking': thinking}
+    for key in SAMPLING_FIELDS:
+        present, value, error = _sampling_value(data, key)
+        if error:
+            return jsonify({'error': error}), 400
+        if present:
+            settings[key] = value
+
+    user = None
+    if operation != 'regenerate':
+        user, error = _prepare_user_message(data, store, cid, skill_catalog, model)
+        if error:
+            return jsonify({'error': error}), 400
+
+    runtime = current_app.config.get('RUN_MANAGER')
+    if runtime is None:
+        return jsonify({'error': '已保存会话需要后台运行时', 'code': 'runtime_unavailable'}), 503
+
+    rejection = None
+
+    def admit():
+        nonlocal rejection
+        head = store.get_history_head(cid, index)
+        if head is None:
+            rejection = (404, {'error': f'会话不存在：{cid}'})
+        elif head['role'] in RETIRED_ROLES:
+            rejection = (403, {'error': '该角色已退役，旧会话仅允许查看历史', 'read_only': True})
+        elif head['history_revision'] != revision:
+            rejection = (409, {'error': HISTORY_CONFLICT, 'code': 'history_conflict',
+                               'history_revision': head['history_revision']})
+        elif operation == 'edit' and head['target_role'] != 'user':
+            rejection = (400, {'error': 'edit 必须指向现有的用户消息'})
+        elif operation == 'regenerate' and head['target_role'] not in ('assistant', 'subagent'):
+            rejection = (400, {'error': 'regenerate 必须指向现有的回复消息'})
+        return rejection[1]['error'] if rejection else None
+
+    def events(run):
+        # 在会话执行锁内才加载整段模型历史；HTTP 接受阶段只读取版本和目标角色。
+        conv = store.get(cid)
+        if conv is None or conv['history_revision'] != revision:
+            raise RuntimeError(HISTORY_CONFLICT)
+        instance = reg.get(conv['role'])
+        if instance is None:
+            raise RuntimeError(f'会话角色已不可用：{conv["role"]}')
+        if store.update(cid, expected_history_revision=revision, **settings) is None:
+            raise RuntimeError(HISTORY_CONFLICT)
+        messages = conv['messages'] if operation == 'append' else conv['messages'][:index]
+        if user is not None:
+            messages.append(user)
+        runtime.attach_initial_messages(run, messages)
+        yield from _chat_events(
+            instance=instance, role=conv['role'], model=model, effort=effort, thinking=thinking,
+            messages=messages, max_rounds=max_rounds, skill_catalog=skill_catalog,
+            store=store, conversation_id=cid, conversation_cwd=conv['cwd'] or '',
+            cancel_event=run.cancel,
+        )
+
+    run, error = runtime.submit(cid, events, kind='chat', client_turn_id=turn_id, admit=admit)
+    if run is None:
+        if rejection:
+            status, body = rejection
+            return jsonify(body), status
+        return jsonify({'error': error, 'code': 'run_busy'}), 409
+    return _bridge_stream(runtime, cid, run, follow=bool(data.get('follow')))
+
+
 @bp.post('/chat')
 def chat():
     data = request.get_json(silent=True)
@@ -1830,204 +1938,72 @@ def chat():
         return jsonify({'error': '请求体必须是 JSON 对象'}), 400
 
     reg: PromptRegistry = current_app.config['PROMPT_REGISTRY']
-    error = _validate_request(data, reg, current_app.config['MODEL_ALLOWLIST'])
+    error = _validate_chat_settings(data, current_app.config['MODEL_ALLOWLIST'])
     if error:
         return jsonify({'error': error}), 400
+    store = current_app.config['CONVERSATION_STORE']
+    skill_catalog = current_app.config['SKILL_CATALOG']
+    max_rounds = current_app.config['MAX_ROUNDS']
+    if data.get('conversation_id') is not None:
+        return _chat_saved(data, reg, store, skill_catalog, max_rounds)
 
-    role = data['role']
+    error = _validate_ephemeral_chat(data, reg)
+    if error:
+        return jsonify({'error': error}), 400
+    _, _, error = _sampling_value(data, 'service_tier')
+    if error:
+        return jsonify({'error': error}), 400
     model = data['model']
     effort = normalize_effort(data.get('effort', 'high'))
-    thinking = bool(data.get('thinking', True))
+    _, thinking = _resolve_effort_thinking(model, effort, data.get('thinking', True))
     messages = data['messages']
-    # 无会话输入也必须剥离来源/密文；关联会话稍后只从库内匹配历史回填。
-    _reconcile_response_items(messages, [])
-    reconcile_user_meta(messages, [])
-    max_rounds = current_app.config['MAX_ROUNDS']
-    skill_catalog = current_app.config['SKILL_CATALOG']
-    manual_skill = data.get('manual_skill')
-    if manual_skill is not None:
-        if not isinstance(manual_skill, str):
-            return jsonify({'error': '字段 "manual_skill" 必须是 Skill name 字符串'}), 400
-        if not messages or messages[-1].get('role') != 'user':
-            return jsonify({'error': 'manual_skill 只能用于本次最新 user 消息'}), 400
-        try:
-            # 请求开始时冻结为本轮临时 system 内容；安装包随后变动也不影响本轮。
-            manual_skill_prompt = skill_catalog.loaded_prompt(manual_skill)
-        except SkillError as exc:
-            return jsonify({'error': str(exc)}), 400
-    else:
-        manual_skill_prompt = None
-
-    # 保留产品强度传给引擎；解析结果用于确定有效思考开关。
-    _, thinking = _resolve_effort_thinking(model, effort, thinking)
-
-    # 关联历史会话时：场景（角色）固定为该会话创建时选择的场景，
-    # 并以当前请求的模型参数刷新会话设置（前端顶栏可随时调整）。
-    store = current_app.config['CONVERSATION_STORE']
-    conversation_id = data.get('conversation_id')
-    if conversation_id is None:
-        _present, _value, service_tier_error = _sampling_value(data, 'service_tier')
-        if service_tier_error:
-            return jsonify({'error': service_tier_error}), 400
-    submitted_interruptions = {}
-    conversation_cwd = ''  # 会话工作目录（未关联会话 / 未设置时引擎回退 os.getcwd()）
-    if conversation_id is not None:
-        if not isinstance(conversation_id, str) or not conversation_id:
-            return jsonify({'error': '字段 "conversation_id" 必须是非空字符串'}), 400
-        conv = store.get(conversation_id)
-        if conv is None:
-            return jsonify({'error': f'会话不存在：{conversation_id}'}), 404
-        role = conv['role']  # 会话的场景不可中途更换，只能新建对话时选择
-        if role in RETIRED_ROLES:
-            return jsonify({'error': '该角色已退役，旧会话仅允许查看历史', 'read_only': True}), 403
-        if reg.get(role) is None:
-            return jsonify({'error': f'会话角色已不可用：{role}'}), 400
-        saved_messages = conv.get('messages') or []
-        submitted_interruptions = {
-            (record['id'], call_id): record['resume_id']
-            for _, record, call_id in interrupted_subagent_records(messages)
-        }
-        if submitted_interruptions and _subagent_history_changed(submitted_interruptions, saved_messages):
-            return jsonify({'error': SUBAGENT_HISTORY_CHANGED}), 409
-        reconcile_user_meta(messages, saved_messages)
-        # 已保存的工作目录属于会话，不随角色设置变更而改变。
-        conversation_cwd = conv.get('cwd') or ''
-        image_error = _reconcile_image_inputs(messages, saved_messages)
-        if image_error:
-            return jsonify({'error': image_error}), 400
-        image_output_error = _reconcile_image_outputs(messages, saved_messages)
-        if image_output_error:
-            return jsonify({'error': image_output_error}), 400
-        _reconcile_timing(messages, saved_messages)
-        _reconcile_response_items(messages, saved_messages)
-        settings = {'model': model, 'effort': effort, 'thinking': thinking}
-        for key in SAMPLING_FIELDS:
-            present, value, sampling_error = _sampling_value(data, key)
-            if sampling_error:
-                return jsonify({'error': sampling_error}), 400
-            if present:
-                settings[key] = value
-    elif any(m.get('image_inputs') or m.get('image_outputs') for m in messages):
+    if any(m.get('image_inputs') or m.get('image_outputs') for m in messages):
         return jsonify({'error': '未关联会话时不能提交图片 Artifact 引用'}), 400
-
-    timezone_offset = data.get('timezone_offset')
-    if timezone_offset is not None and (type(timezone_offset) is not int or not -1439 <= timezone_offset <= 1439):
-        return jsonify({'error': 'timezone_offset 必须是 -1439～1439 的整数'}), 400
-    attachment_ids = data.get('attachment_ids', [])
-    if (manual_skill is not None or attachment_ids or timezone_offset is not None) and messages[-1].get('role') != 'user':
+    for message in messages:
+        message.pop('response_items', None)
+        message.pop('response_origin', None)
+    reconcile_user_meta(messages, [])
+    if messages[-1]['role'] == 'user':
+        user, error = _prepare_user_message({**data, 'content': messages[-1].get('content', '')},
+                                            store, None, skill_catalog, model)
+        if error:
+            return jsonify({'error': error}), 400
+        messages[-1]['user_meta'] = user['user_meta']
+    elif any(data.get(key) is not None for key in ('manual_skill', 'timezone_offset')) or data.get('attachment_ids'):
         return jsonify({'error': 'Skill、附件与时间只能用于最新 user 消息'}), 400
-    try:
-        files, images = resolve_attachments(store, conversation_id, attachment_ids)
-    except (AttachmentError, OSError, ValueError) as exc:
-        return jsonify({'error': str(exc)}), 400
-    if images and not current_app.config['MODEL_SOURCE_STORE'].require(model).get('supports_vision', True):
-        return jsonify({'error': '当前模型不支持图片，请切换视觉模型后发送'}), 400
-    if messages[-1].get('role') == 'user' and not messages[-1].get('user_meta'):
-        messages[-1]['user_meta'] = freeze_user_meta(
-            timezone_offset=timezone_offset,
-            skill={'name': manual_skill, 'title': manual_skill, 'content': manual_skill_prompt}
-                  if manual_skill_prompt is not None else None,
-            files=files,
-        )
-        if images:
-            messages[-1]['image_inputs'] = images
-    elif files or manual_skill_prompt is not None:
-        return jsonify({'error': '不能为已持久化的用户消息追加附件或 Skill；请提交新消息'}), 400
 
-    if conversation_id is not None:
-        store.update(conversation_id, **settings)
-
-    def _events(cancel_event=None):
-        return _chat_events(
-            reg=reg,
-            role=role,
-            model=model,
-            effort=effort,
-            thinking=thinking,
-            messages=messages,
-            manual_skill_prompt=manual_skill_prompt,
-            max_rounds=max_rounds,
-            skill_catalog=skill_catalog,
-            store=store,
-            conversation_id=conversation_id,
-            conversation_cwd=conversation_cwd,
-            cancel_event=cancel_event,
+    def events(cancel_event=None):
+        instance = reg.get(data['role'])
+        if instance is None:
+            raise RuntimeError(f'会话角色已不可用：{data["role"]}')
+        yield from _chat_events(
+            instance=instance, role=data['role'], model=model, effort=effort, thinking=thinking,
+            messages=messages, max_rounds=max_rounds, skill_catalog=skill_catalog,
+            store=store, conversation_id=None, conversation_cwd='', cancel_event=cancel_event,
         )
 
-    # Authenticated streams always detach execution, even for legacy clients
-    # without a persisted conversation. Revoking access must not close engines.
-    runtime = current_app.config.get('RUN_MANAGER')
-    authenticated = _authenticated_mode()
-    if authenticated and runtime is None:
-        return jsonify({'error': '认证模式需要后台运行时', 'code': 'runtime_unavailable'}), 503
-    if runtime is not None and (authenticated or (current_app.config.get('RUNTIME_V1_ENABLED') and conversation_id)):
-        runtime_key = conversation_id or ('ephemeral-' + uuid4().hex)
-        client_turn_id = data.get('client_turn_id')
-        if client_turn_id is not None and not isinstance(client_turn_id, str):
-            return jsonify({'error': '字段 "client_turn_id" 必须是字符串'}), 400
-        # 恢复段可能在首次读取历史后结束；在同一把运行时锁内复核并提交，
-        # 避免跟手动恢复入口竞态。忙时沿用 submit 的拒绝和幂等处理。
-        guard = runtime.busy_guard([runtime_key]) if submitted_interruptions else nullcontext()
-        with guard as busy:
-            if submitted_interruptions and not busy:
-                latest = store.get(runtime_key, public=True)
-                if latest and _subagent_history_changed(submitted_interruptions, latest['messages']):
-                    return jsonify({'error': SUBAGENT_HISTORY_CHANGED}), 409
-            run, submit_error = runtime.submit(
-                runtime_key,
-                lambda run: _events(cancel_event=run.cancel),
-                kind='chat',
-                client_turn_id=client_turn_id or None,
-                # 本根回合的真实消息前缀（含本轮最新用户消息），断线重连据此回放。
-                initial_messages=messages,
-            )
+    if _authenticated_mode():
+        runtime = current_app.config.get('RUN_MANAGER')
+        if runtime is None:
+            return jsonify({'error': '认证模式需要后台运行时', 'code': 'runtime_unavailable'}), 503
+        runtime_key = 'ephemeral-' + uuid4().hex
+        run, error = runtime.submit(runtime_key, lambda run: events(run.cancel),
+                                    kind='chat', initial_messages=messages)
         if run is None:
-            return jsonify({'error': submit_error}), 409
-        # follow=True：一条流贯穿整个回合（含挂起恢复），新前端使用
-        return _bridge_stream(
-            runtime, runtime_key, run, follow=bool(data.get('follow')),
-        )
-
-    def _generate_unlocked():
-        gen = None
-        try:
-            gen = _events()
-            try:
-                for item in gen:
-                    yield json.dumps(item, ensure_ascii=False) + '\n'
-            finally:
-                # 客户端断开（GeneratorExit）或迭代终止时，显式关闭引擎链：
-                # gen.close() → stream_completions.close() → 关闭 DeepSeek API 连接，
-                # 服务端随即停止生成，不再消耗 token。
-                gen.close()
-        except GeneratorExit:
-            # 流式连接被断开：引擎链已在上面的 finally 中关闭，重新抛出以结束本生成器
-            raise
-        except Exception as e:
-            yield json.dumps(
-                {'type': 'error', 'content': f'{type(e).__name__}: {e}'},
-                ensure_ascii=False,
-            ) + '\n'
+            return jsonify({'error': error}), 409
+        return _bridge_stream(runtime, runtime_key, run, follow=bool(data.get('follow')))
 
     def generate():
-        # 同一会话的 HTTP 对话与计划任务必须覆盖完整 Agent 循环地串行执行。
-        with conversation_activity.hold(conversation_id):
-            if conversation_id and not store.contains(conversation_id):
-                yield json.dumps(
-                    {'type': 'error', 'content': f'会话不存在：{conversation_id}'},
-                    ensure_ascii=False,
-                ) + '\n'
-                return
-            yield from _generate_unlocked()
+        try:
+            with closing(events()) as gen:
+                for item in gen:
+                    yield json.dumps(item, ensure_ascii=False) + '\n'
+        except Exception as exc:
+            yield json.dumps({'type': 'error', 'content': f'{type(exc).__name__}: {exc}'},
+                             ensure_ascii=False) + '\n'
 
-    return Response(
-        stream_with_context(generate()),
-        mimetype='application/x-ndjson',
-        headers={
-            'Cache-Control': 'no-cache',
-            'X-Accel-Buffering': 'no',
-        },
-    )
+    return Response(stream_with_context(generate()), mimetype='application/x-ndjson',
+                    headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
 
 
 @bp.post('/answer')
@@ -2084,9 +2060,9 @@ def answer():
     # Authenticated answers also run detached for legacy/no-cid clients.
     runtime = current_app.config.get('RUN_MANAGER')
     authenticated = _authenticated_mode()
-    if authenticated and runtime is None:
-        return jsonify({'error': '认证模式需要后台运行时', 'code': 'runtime_unavailable'}), 503
-    if runtime is not None and (authenticated or (current_app.config.get('RUNTIME_V1_ENABLED') and pending_conversation_id)):
+    if (authenticated or pending_conversation_id) and runtime is None:
+        return jsonify({'error': '恢复该回合需要后台运行时', 'code': 'runtime_unavailable'}), 503
+    if runtime is not None and (authenticated or pending_conversation_id):
         runtime_key = (pending_conversation_id or runtime.conversation_for_pending(qid)
                        or ('ephemeral-answer-' + qid))
         # 同一孤立 qid 使用稳定键：两个请求都在 submit 前完成 get 时也只能
@@ -2148,102 +2124,6 @@ def answer():
         },
     )
 
-
-
-def _subagent_history_changed(
-    submitted_interruptions: dict[tuple[str, str], str], saved_messages: list[dict],
-) -> bool:
-    """只拒绝旧中断卡及配对结果，不限制有意截断历史（编辑/重试）。"""
-    for _, record, call_id in subagent_result_pairs(saved_messages):
-        old = submitted_interruptions.get((record['id'], call_id))
-        if old is not None and old != record.get('resume_id'):
-            return True
-    return False
-
-
-def _reconcile_image_inputs(messages: list[dict], saved_messages: list[dict]) -> str | None:
-    """只接受数据库中已存在的 Artifact 引用，并为旧前端补回被省略的字段。"""
-    saved_by_call = {
-        m.get('tool_call_id'): m.get('image_inputs') or []
-        for m in saved_messages
-        if m.get('role') == 'tool' and m.get('tool_call_id')
-    }
-    for i, message in enumerate(messages):
-        refs = message.get('image_inputs')
-        call_id = message.get('tool_call_id') if message.get('role') == 'tool' else None
-        known = saved_by_call.get(call_id, []) if call_id else []
-        if message.get('role') == 'user':
-            saved = saved_messages[i] if i < len(saved_messages) else {}
-            if (saved.get('role') == 'user' and message.get('user_meta') is not None
-                    and (saved.get('content') or '') == (message.get('content') or '')):
-                known = saved.get('image_inputs') or []
-        if refs is None:
-            if known:
-                message['image_inputs'] = [dict(ref) for ref in known]
-            continue
-        if refs != known:
-            return f'messages[{i}].image_inputs 包含未经会话授权的 Artifact 引用'
-    return None
-
-
-def _reconcile_timing(messages: list[dict], saved_messages: list[dict]) -> None:
-    """为未回传 ``timing`` 的 assistant 消息补回库里的耗时统计（仅前端展示用）。
-
-    前端回传的历史不带该字段，而引擎会全量重写消息；这里按下标 + 角色 + 正文完全一致
-    才补回，被编辑 / 重新生成过的消息不会张冠李戴。``timing`` 只用于持久化与回放，
-    不会进入模型请求。
-    """
-    for i, message in enumerate(messages):
-        if message.get('role') != 'assistant' or message.get('timing') is not None:
-            continue
-        saved = saved_messages[i] if i < len(saved_messages) else None
-        if (
-            saved
-            and saved.get('role') == 'assistant'
-            and saved.get('timing')
-            and (saved.get('content') or '') == (message.get('content') or '')
-        ):
-            message['timing'] = dict(saved['timing'])
-
-
-def _reconcile_response_items(messages: list[dict], saved_messages: list[dict]) -> None:
-    """以库内历史为准回填 assistant 消息的 ``response_items``。
-
-    该字段是 Responses 内部推理状态（可能含 encrypted_content），只在服务端流转：
-    GET 会话不下发，回传的历史也不信任客户端自带的值。按下标 + 角色 + 正文 +
-    tool_calls 完全一致才回填，被编辑 / 重新生成过的消息不会张冠李戴；对不上的
-    消息走「content + tool_calls 重建」分支，与旧会话缺失该字段时一致。
-    """
-    for i, message in enumerate(messages):
-        message.pop('response_items', None)
-        message.pop('response_origin', None)
-        saved = saved_messages[i] if i < len(saved_messages) else None
-        if (
-            message.get('role') == 'assistant'
-            and saved
-            and saved.get('role') == 'assistant'
-            and (saved.get('content') or '') == (message.get('content') or '')
-            and (saved.get('tool_calls') or None) == (message.get('tool_calls') or None)
-        ):
-            if saved.get('response_items'):
-                message['response_items'] = saved['response_items']
-            if saved.get('response_origin'):
-                message['response_origin'] = saved['response_origin']
-
-
-def _reconcile_image_outputs(messages: list[dict], saved_messages: list[dict]) -> str | None:
-    """生成图片引用只允许沿用同一会话数据库中的对应消息字段。"""
-    for i, message in enumerate(messages):
-        saved = saved_messages[i] if i < len(saved_messages) else {}
-        known = saved.get('image_outputs') or []
-        refs = message.get('image_outputs')
-        if refs is None:
-            if known:
-                message['image_outputs'] = [dict(ref) for ref in known]
-            continue
-        if message.get('role') not in ('assistant', 'tool') or refs != known:
-            return f'messages[{i}].image_outputs 包含未经会话授权的生成图片引用'
-    return None
 
 
 def _workbench_conversation(cid, *, write=False):
@@ -2481,19 +2361,7 @@ def _with_run_status(conv):
     return conv
 
 
-def _validate_request(data: dict, reg: PromptRegistry, model_allowlist: list[str] | None) -> str | None:
-    """校验请求体；合法返回 None，非法返回错误描述。"""
-    role = data.get('role')
-    if not isinstance(role, str) or not role:
-        return '字段 "role" 必须是非空字符串'
-    if role in RETIRED_ROLES:
-        return '该角色已退役，旧会话仅允许查看历史，不能继续聊天'
-    if data.get('conversation_id') is not None:
-        if reg.get(role) is None:
-            return f'未知角色 "{role}"，可用角色：{reg.keys()}'
-    elif not reg.contains(role):
-        return f'未知角色 "{role}"，可用角色：{reg.keys()}'
-
+def _validate_chat_settings(data: dict, model_allowlist: list[str] | None) -> str | None:
     model = data.get('model')
     model_error = _model_error(model, model_allowlist)
     if model_error:
@@ -2506,7 +2374,17 @@ def _validate_request(data: dict, reg: PromptRegistry, model_allowlist: list[str
     thinking = data.get('thinking', True)
     if not isinstance(thinking, bool):
         return '字段 "thinking" 必须是布尔值'
+    return None
 
+
+def _validate_ephemeral_chat(data: dict, reg: PromptRegistry) -> str | None:
+    role = data.get('role')
+    if not isinstance(role, str) or not role:
+        return '字段 "role" 必须是非空字符串'
+    if role in RETIRED_ROLES:
+        return '该角色已退役，旧会话仅允许查看历史，不能继续聊天'
+    if not reg.contains(role):
+        return f'未知角色 "{role}"，可用角色：{reg.keys()}'
     messages = data.get('messages')
     if not isinstance(messages, list) or not messages:
         return '字段 "messages" 必须是非空数组'

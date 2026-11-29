@@ -426,9 +426,8 @@ user 消息之后的回合（思考保留）。`stale=true` 表示库里有折�
 
 ## 后台运行时（Runtime v1）
 
-`create_app(runtime_v1_enabled=True)` 时，Agent 执行由进程内 `RunManager`
-（`server/runtime/manager.py`）在后台线程承担，HTTP 请求只负责**提交命令**与
-**订阅事件**：
+已保存会话的 Agent 执行由进程内 `RunManager`（`server/runtime/manager.py`）
+在后台线程承担，HTTP 请求只负责**提交命令**与**订阅事件**：
 
 ```text
 POST /chat  ──提交──▶ RunManager worker ──▶ run_agent()
@@ -481,36 +480,36 @@ POST /chat  ──提交──▶ RunManager worker ──▶ run_agent()
 
 ### `POST /api/chat`
 
-#### 请求体（application/json）
-
-| 字段       | 类型    | 必填 | 说明 |
-| ---------- | ------- | ---- | ---- |
-| `model`    | string  | ✅   | 模型源本地 ID，取值见 `GET /api/models`；模型不存在或已删除时拒绝请求。 |
-| `role`     | string  | ✅   | 场景 key（见 `GET /api/roles`；提供 `conversation_id` 时忽略，以会话固定场景为准） |
-| `effort`   | string  |      | 思考强度，默认 `high`。可选 `none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `ultra`。旧值 `fast`→`none`、`turbo`→`low` 仍被接受并自动改写。 |
-| `thinking` | boolean |      | 是否启用思考模式，默认 `true`；`none` 强制 `false`（Responses API 实际发送 `reasoning.effort=none`）、`ultra` 强制 `true`，其余档位沿用该值。 |
-| `conversation_id` | string |    | 会话 id（可选）：提供时自动把完整历史写回该会话，并用本次请求的模型参数刷新会话设置。Runtime v1 下**必填**才能后台执行，否则回落为请求绑定式执行 |
-| `messages` | array   | ✅   | 消息历史，兼容 `MessageSeq.to_list()` 格式 |
-| `follow`   | boolean |      | Runtime v1：`true` 时一条流贯穿整个回合（含挂起恢复），并产出 `run_start` / `run_wait` / `run_end` 控制段。默认 `false`，即在挂起处结束流（与改造前逐段一致） |
-| `client_turn_id` | string |  | 幂等键：提交响应丢失后重试不会产生第二个回合 |
-
-**Ultra（`ultra`）** 鼓励模型把更多思考用在会改变结论的约束、假设和证据上，可能增加响应时间和费用。Responses 请求发送原生 `max`（需上游支持），DeepSeek 风格 Chat Completions 沿用 `xhigh`，两者都附加推理指引；通用 Chat Completions 只附加指引。指引仅用于当前请求，不写入历史，不改变输出上限。普通 `stop` 不会自动续跑，常规工具循环不变。已保存的 `ultra` 设置自动采用新语义。
-
-`messages` 元素支持字段：`role`（`user` / `assistant` / `tool`）、`content`、
-`reasoning_content`（assistant 思考内容）、`tool_calls`（assistant 工具调用）、
-`tool_call_id`（tool 消息对应 id）。system 消息由 `role` 字段自动生成，无需也不应传入。
+#### 已保存会话：提交操作，不提交历史
 
 ```json
 {
+  "conversation_id": "…",
+  "operation": "append",
+  "expected_history_revision": 12,
+  "client_turn_id": "客户端为本次操作生成的唯一 ID",
   "model": "deepseek-v4-flash",
-  "role": "nyaliv3_code",
-  "effort": "high",
-  "messages": [
-    {"role": "user", "content": "今天有点累"},
-    {"role": "assistant", "content": "抱抱你 (´▽｀)ノ"}
-  ]
+  "content": "继续上次的讨论",
+  "follow": true
 }
 ```
+
+- `append`：提交 `content`，追加一条用户消息。`edit`：另外指定用户消息的 `message_index`，以新内容替换该消息并重新生成，不保留之后的消息。
+- `regenerate`：仅指定回复起点的 `message_index`（assistant 或 subagent）。保留该位置之前的消息，从该位置重新生成；不传 `content`、附件、Skill 或时区。
+- `message_index` 是会话历史的绝对零基位置。`append` 与 `edit` 可传 `attachment_ids`、`manual_skill`、`timezone_offset`；没有正文时至少需要一个附件。
+- `expected_history_revision` 取自创建或读取会话时的 `conversation.history_revision`，须与用于显示和定位消息的快照匹配。落库消息改变才增加版本；修改标题、用量和设置不会增加它。已保存会话拒绝请求体中的 `messages`，场景和工作目录由服务端读取。
+- `client_turn_id` 必填，1～128 字符。同一会话当前根回合仍在内存时，用同一个 ID 重试会接回已有 Run；它不是跨回合或跨重启的永久幂等记录。
+- `409 history_conflict` 表示请求的历史版本过期（响应附当前 `history_revision`），应刷新历史并保留草稿，不应自动重发。`409 run_busy` 表示该会话已有活跃 Run。
+
+#### 共用选项与无会话调用
+
+`model` 必填，取值见 `GET /api/models`。`effort` 默认 `high`，可选 `none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `ultra`（兼容旧值 `fast`、`turbo`）；`thinking` 默认 `true`，`none` 强制关闭、`ultra` 强制开启。已保存会话也可传 `temperature`、`top_p`、`service_tier`，随已接受回合更新会话设置。
+
+**Ultra（`ultra`）** 鼓励模型把更多思考用在会改变结论的约束、假设和证据上，可能增加响应时间和费用。Responses 请求发送原生 `max`（需上游支持），DeepSeek 风格 Chat Completions 沿用 `xhigh`，两者都附加推理指引；通用 Chat Completions 只附加指引。指引仅用于当前请求，不写入历史，不改变输出上限。普通 `stop` 不会自动续跑，常规工具循环不变。已保存的 `ultra` 设置自动采用新语义。
+
+`follow: true` 令后台 Run 的同一条流跨挂起与恢复，并提供 `run_start` / `run_wait` / `run_end`。默认 `false`，流在挂起时结束，`POST /api/answer` 可另开一条流。
+
+不关联会话的调用仍传 `role`、`model` 和非空 `messages`，不持久化历史。`messages` 采用 `MessageSeq.to_list()` 兼容格式；system 消息由 `role` 生成，不应传入。
 
 #### 响应（application/x-ndjson 流式）
 
@@ -562,13 +561,9 @@ app.run(port=5002)
 `create_app(max_rounds=None)`（默认）与 `cli_test.py` 行为完全一致，不限工具调用轮数；
 如需防止模型反复请求工具导致死循环，可设为有限值（如 `16`）。
 
-**客户端断开连接时**（`runtime_v1_enabled=False` 的旧路径）：服务端检测到流式连接
-断开（GeneratorExit）后会立即关闭引擎链与上游 DeepSeek API 连接，服务端随即停止
-生成、不再消耗 token。
-
-**Runtime v1 下语义相反**：断开只取消订阅，后台 Run 继续执行到底；要停止生成必须
-调用 `POST /api/conversations/<id>/cancel`。取消走的是同一条收尾路径
-（`GeneratorExit` → 关闭模型流 → 已产出内容写回会话库）。
+**无会话且本地访问的独立请求**仍随 HTTP 连接执行：连接断开会关闭引擎和上游模型流。
+**已保存会话及认证访问的请求**由后台 Run 执行，断开只取消订阅。已保存会话要停止生成，
+须调用 `POST /api/conversations/<id>/cancel`；已产出的内容会在取消收尾时写回会话库。
 
 ### 交互式工具说明
 

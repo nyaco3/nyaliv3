@@ -9,6 +9,7 @@ import json
 import threading
 import time
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 import requests
@@ -239,6 +240,15 @@ def env(tmp_path, monkeypatch):
     settings._engine.dispose()
 
 
+def chat_payload(env, *, history_revision=None, operation='append', **kwargs):
+    if history_revision is None:
+        history_revision = env.store.get(env.cid)['history_revision']
+    return {
+        'conversation_id': env.cid, 'model': 'old', 'operation': operation,
+        'expected_history_revision': history_revision, 'client_turn_id': str(uuid4()),
+        **kwargs,
+    }
+
 def test_early_append_is_not_injected_before_first_tool_result(env, monkeypatch):
     gate = env.gate()
     save = env.store.save_messages
@@ -275,13 +285,13 @@ def test_run_message_after_text_stop_is_sent_in_the_next_model_request(env, monk
     script = Script(root=[first, *([done('continued response')] if round_limit is None else [])])
     monkeypatch.setattr(engine, 'stream_completions', script)
     env.app.config.update(RUNTIME_V1_ENABLED=True, MAX_ROUNDS=round_limit)
-    response = env.http.post('/api/chat', json={
-        'conversation_id': env.cid, 'role': 'runtime-test', 'model': 'old',
-        'messages': [{'role': 'user', 'content': 'ROOT_TASK'}], 'follow': True,
-    }, buffered=False)
+    response = env.http.post('/api/chat', json=chat_payload(env, content='ROOT_TASK', follow=True), buffered=False)
+    assert response.status_code == 200
     run_id = response.headers['X-Run-Id']
     response.close()
     assert gate.entered.wait(5)
+    busy = env.http.post('/api/chat', json=chat_payload(env, content='must not start a competing turn'))
+    assert busy.status_code == 409 and busy.json['code'] == 'run_busy'
 
     url = f'/api/conversations/{env.cid}/run/messages'
     payload = {'root_run_id': run_id, 'client_message_id': 'append-1',
@@ -1375,6 +1385,7 @@ def test_resume_cancelled_child_preserves_history_and_requires_fresh_approval(en
     # History can have newer turns, and a fork copies only the display record, not permission to resume.
     newer = [{'role': 'user', 'content': 'later turn'}, {'role': 'assistant', 'content': 'later result'}]
     env.store.save_messages(env.cid, original + newer)
+    before_resume = env.store.get(env.cid)
     fork_id = env.http.post(url + '/branch', json={'message_index': index + 1}).json['conversation']['id']
     assert env.http.get(f'/api/conversations/{fork_id}').json['conversation']['subagent_resumes'] == {}
     payload = {'action': 'resume', 'resume_id': token}
@@ -1429,22 +1440,38 @@ def test_resume_cancelled_child_preserves_history_and_requires_fresh_approval(en
         assert final['subagent_resumes'] == {}
         assert env.control(sid, 'resume', resume_id=token).status_code == 409
 
-        # A different tab still holds the old card and result, but neither can replace the new pair.
-        chat = {'conversation_id': env.cid, 'role': 'runtime-test', 'model': 'old'}
-        stale = env.http.post('/api/chat', json={**chat, 'messages': [
-            *original, *newer, {'role': 'user', 'content': 'from another tab'},
-        ]}, buffered=True)
-        assert stale.status_code == 409 and '刷新' in stale.json['error']
+        # A different tab still holds the old card and result, but cannot overwrite the new pair.
+        stale = env.http.post('/api/chat', json=chat_payload(
+            env, history_revision=before_resume['history_revision'], content='from another tab',
+        ))
+        assert stale.status_code == 409 and stale.json['code'] == 'history_conflict'
         assert env.http.get(url).json['conversation']['messages'] == final['messages']
         assert script.counts == {'root': 1, 'child:restore': 4}
 
-        # Retrying a later answer or editing an earlier user message can still truncate history.
-        for messages, result in ((final['messages'][:-1], 'RETRIED'),
-                                 ([{'role': 'user', 'content': 'edited ROOT_TASK'}], 'EDITED')):
-            script.scripts['root'].append(done(result))
-            expected = env.http.post('/api/chat', json={**chat, 'messages': messages}, buffered=True)
-            assert expected.status_code == 200
-            assert env.store.get(env.cid)['messages'][-1]['content'] == result
+        # Regeneration keeps the preceding history, but not the selected answer.
+        index = len(final['messages']) - 1
+        script.scripts['root'].append(done('RETRIED'))
+        response = env.http.post('/api/chat', json=chat_payload(
+            env, operation='regenerate', message_index=index,
+        ), buffered=True)
+        assert response.status_code == 200
+        regenerated = env.store.get(env.cid)['messages']
+        expected = engine._restore_messages(final['messages'][:index])
+        expected.repair_unanswered_tool_calls()
+        # The engine fills metadata on the legacy user row before generating.
+        assert regenerated[:-2] == expected.to_list(include_tool_results=True)[:-1]
+        assert regenerated[-2]['content'] == 'later turn' and regenerated[-2]['user_meta']['version'] == 1
+        assert regenerated[-1]['content'] == 'RETRIED'
+
+        # Editing an earlier user message replaces it and discards all following messages.
+        script.scripts['root'].append(done('EDITED'))
+        response = env.http.post('/api/chat', json=chat_payload(
+            env, operation='edit', message_index=0, content='edited ROOT_TASK',
+        ), buffered=True)
+        assert response.status_code == 200
+        assert [(m['role'], m['content']) for m in env.store.get(env.cid)['messages']] == [
+            ('user', 'edited ROOT_TASK'), ('assistant', 'EDITED'),
+        ]
     finally:
         if runtime.is_busy(env.cid):
             runtime.cancel(env.cid)
@@ -1512,20 +1539,12 @@ def test_cancel_resumed_child_waiting_for_approval_replaces_checkpoint(env, monk
     second = conv['subagent_resumes'][sid]
     assert second != first and sum(m['role'] == 'subagent' for m in conv['messages']) == 1
 
-    # Model the second stop landing after /chat's initial history read, before runtime submission.
-    get = env.store.get
-    snapshots = iter([before])
-
-    def read_history(cid, **kwargs):
-        return next(snapshots, None) or get(cid, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(env.store, 'get', read_history)
-        stale = env.http.post('/api/chat', json={
-            'conversation_id': env.cid, 'role': 'runtime-test', 'model': 'old',
-            'messages': before['messages'] + [{'role': 'user', 'content': 'from another tab'}],
-        }, buffered=True)
-    assert stale.status_code == 409 and '刷新' in stale.json['error']
+    assert conv['history_revision'] > before['history_revision']
+    # 客户端在上一次中断后读取的历史，不能覆盖这次保存的新检查点。
+    stale = env.http.post('/api/chat', json=chat_payload(
+        env, history_revision=before['history_revision'], content='from another tab',
+    ), buffered=True)
+    assert stale.status_code == 409 and stale.json['code'] == 'history_conflict'
     assert env.http.get(url).json['conversation']['subagent_resumes'] == {sid: second}
     assert env.control(sid, 'resume', resume_id=second).status_code == 202
     eventually(lambda: not env.runtime.is_busy(env.cid))

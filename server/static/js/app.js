@@ -1792,6 +1792,7 @@
     conv: null,         // 当前会话元信息（含 role/model/effort/thinking）
     role: null,         // 当前会话的场景 key
     messages: [],       // 当前会话消息历史（含 tool 消息，与数据库一致）
+    historyRevision: null, // 与最后一次可信历史快照绑定，不能从设置响应更新
     busy: false,
     readOnly: false,    // 当前会话只读（服务端 read_only：已退役角色的历史会话）
     usage: {            // 右栏「模型与上下文」统计：tokens 为最新一轮 total_tokens
@@ -1952,13 +1953,14 @@
   }
 
   async function retryResponse(conversationId, responseStart) {
-    if (state.busy || state.readOnly || state.convId !== conversationId) return;
+    if (state.busy || state.readOnly || state.convId !== conversationId || !hasHistoryRevision()) return;
     cancelInlineEdit("replace");
+    const snapshot = state.messages.slice();
     state.messages = state.messages.slice(0, responseStart);
     replayHistory(state.messages);
-    setFollowBottom(true); // 重新生成同样跟随新回复
-    announce("已清除该回复及后续消息，正在重新生成");
-    await runTurn();
+    setFollowBottom(true);
+    announce("正在请求重新生成");
+    await runTurn(null, { operation: "regenerate", messageIndex: responseStart, snapshot });
   }
 
   async function branchResponse(conversationId, responseEnd) {
@@ -2071,6 +2073,7 @@
     if (state.busy || state.readOnly || state.convId !== conversationId || state.epoch !== epoch) {
       throw new Error("会话状态已变化（运行中或已切换），未提交；历史保持原样");
     }
+    if (!hasHistoryRevision()) throw new Error("历史版本不可用，请重新打开会话后再试");
     const original = state.messages[messageIndex];
     if (!original || original.role !== "user") throw new Error("原消息已不存在，未提交");
     if (!state.models.some((model) => model.id === els.modelSel.value)) {
@@ -2090,7 +2093,7 @@
     els.emptyState.classList.add("hidden");
     announce("已提交修改后的消息，正在重新生成");
     void runTurn(manualSkill, {
-      attachments,
+      operation: "edit", messageIndex, attachments,
       editRestore: { snapshot, index: messageIndex, text, conversationId },
     });
     return true;
@@ -2306,6 +2309,7 @@
     state.navigationSeq += 1;
     state.convId = null;
     state.conv = null;
+    state.historyRevision = null;
     state.role = null;
     state.readOnly = false;
     state.messages = [];
@@ -6612,7 +6616,7 @@
     if (conv.thinking === false && els.effortSel.value !== "none") {
       els.effortSel.value = "none";
     }
-    state.messages = (conv.messages || []).map(normalizeMsg);
+    adoptHistorySnapshot(conv);
     selectConv(conv.id);
     setBusyUI(true);
     replayHistory(state.messages, true); // 先抑制最后回答 actions，直到运行状态查证完成
@@ -6625,6 +6629,20 @@
     if (fresh) setBusyUI(false);
     else void attachRun(conv.id, loadedRun ? { loadedRun } : {});
     refreshProgress(conv.id); // 在订阅 epoch 确立后发起状态恢复
+  }
+
+  // 只允许消息数组及其同一次读取的版本一起采用。
+  function adoptHistorySnapshot(conv) {
+    const messages = Array.isArray(conv.messages) ? conv.messages.map(normalizeMsg) : [];
+    const revision = conv.history_revision;
+    state.messages = messages;
+    state.historyRevision = Array.isArray(conv.messages) && Number.isSafeInteger(revision) && revision >= 0 ? revision : null;
+  }
+
+  function hasHistoryRevision() {
+    if (Number.isSafeInteger(state.historyRevision) && state.historyRevision >= 0) return true;
+    announce("历史版本不可用，请重新打开会话后再试");
+    return false;
   }
 
   /* 服务端消息（MessageSeq.to_list 格式）→ 前端内部格式 */
@@ -6905,9 +6923,11 @@
       const resp = await fetch("/api/conversations/" + encodeURIComponent(cid));
       if (!resp.ok) return false;
       const data = await resp.json();
-      if (cid !== state.convId || epoch !== state.epoch || !data.conversation) return false;
+      if (cid !== state.convId || epoch !== state.epoch || !data.conversation
+          || !Array.isArray(data.conversation.messages)
+          || !Number.isSafeInteger(data.conversation.history_revision) || data.conversation.history_revision < 0) return false;
+      adoptHistorySnapshot(data.conversation);
       state.conv = { ...(state.conv || {}), ...data.conversation };
-      state.messages = (data.conversation.messages || []).map(normalizeMsg);
       renderConversationInfo();
       restoreUsage(data.conversation);
       hydrateVisibleToolRaw(state.messages);
@@ -9670,6 +9690,7 @@
       note("当前会话的模型源不可用，请先在发送按钮旁的模型选择中换一个模型");
       return;
     }
+    if (!hasHistoryRevision()) return;
     const text = String(rawText || "").trim();
     // GenUI 交互不消费草稿附件 / Skill；普通发送带上当前会话的草稿附件。
     const attachments = fromGenUI ? [] : attachTray.items();
@@ -9679,7 +9700,7 @@
       return;
     }
     // Keep a memory-only copy until submission/run is settled. Never auto-resubmit it.
-    pendingAuthDraft = { convId: state.convId, text, manualSkill: fromGenUI ? null : selectedManualSkill };
+    pendingAuthDraft = { convId: state.convId, text, attachments, manualSkill: fromGenUI ? null : selectedManualSkill };
     const manualSkill = fromGenUI ? null : selectedManualSkill;
     if (!fromGenUI) {
       selectedManualSkill = null;
@@ -9741,35 +9762,31 @@
     turn.extras = extras || {};
     state.activeConversations.add(turn.convId);
     setBusyUI(true);
+    const operation = turn.extras.operation || "append";
     const attachmentIds = (turn.extras.attachments || []).map((item) => item.id).filter(Boolean);
     const last = state.messages[state.messages.length - 1];
+    if (operation === "edit") {
+      pendingAuthDraft = { convId: turn.convId, text: turn.extras.editRestore.text };
+    }
     const payload = {
       conversation_id: turn.convId,
+      operation,
+      expected_history_revision: state.historyRevision,
       model: els.modelSel.value,
-      role: state.role,
       effort: els.effortSel.value,
       thinking: effortThinking(),
-      temperature: els.tempSel.value, // null = 默认（不下发）；与会话设置同步，避免防抖未落库
+      temperature: els.tempSel.value,
       top_p: els.topPSel.value,
       service_tier: els.fastSel.value,
       follow: true,
       client_turn_id: newTurnId(),
-      ...(manualSkill ? { manual_skill: manualSkill.name } : {}),
-      ...(attachmentIds.length ? { attachment_ids: attachmentIds } : {}),
-      // 只作用于最新 user：服务端据此冻结本轮时间（UTC 减本地的分钟数），已落库的消息不受影响。
-      ...(last && last.role === "user" ? { timezone_offset: new Date().getTimezoneOffset() } : {}),
-      messages: state.messages.map((m) => ({
-        role: m.role, content: m.content,
-        ...(m.reasoning ? { reasoning_content: m.reasoning } : {}),
-        ...(m.reasoning_summary ? { reasoning_summary: m.reasoning_summary } : {}),
-        ...(m.tool_calls ? { tool_calls: m.tool_calls } : {}),
-        ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
-        ...(m.tool_results ? { tool_results: m.tool_results } : {}),
-        ...(m.image_inputs ? { image_inputs: m.image_inputs } : {}),
-        ...(m.image_outputs ? { image_outputs: m.image_outputs } : {}),
-        // 历史 user_meta 原样带回；服务端只采信库内同位置、同原文的版本，客户端无法伪造。
-        ...(m.role === "user" && m.user_meta ? { user_meta: m.user_meta } : {}),
-      })),
+      ...(operation !== "append" ? { message_index: turn.extras.messageIndex } : {}),
+      ...(operation !== "regenerate" ? {
+        content: last.content,
+        ...(manualSkill ? { manual_skill: manualSkill.name } : {}),
+        ...(attachmentIds.length ? { attachment_ids: attachmentIds } : {}),
+        timezone_offset: new Date().getTimezoneOffset(),
+      } : {}),
     };
     try {
       const resp = await postChat(payload, turn.controller.signal);
@@ -9790,14 +9807,29 @@
       if (error.status && error.status < 500) {
         const message = "HTTP " + error.status + "：" + error.message;
         const editedText = turn.extras && turn.extras.editRestore ? turn.extras.editRestore.text : "";
-        restoreRejectedDraft(turn, manualSkill, message, error.status);
-        // 409 会接入已有运行（随即锁定编辑）：把修改后的文字留在错误卡里，避免无声丢失。
-        renderError("发送未被接受", error.status === 409 && editedText
-          ? message + "。历史已恢复原样；你修改后的内容：" + editedText
-          : message);
-        if (error.status === 409) {
-          announce("发送冲突：" + error.message + "；正在接入已有运行，原消息已保留为草稿");
-          await attachRun(turn.convId, { notice: "发送冲突：" + message + "；原消息已保留为草稿" });
+        restoreRejectedDraft(turn, manualSkill, message, error.code);
+        if (error.status === 409 && (error.code === "history_conflict" || error.code === "run_busy") && editedText) {
+          restoreComposerDraft(editedText);
+          autosize();
+        }
+        if (error.status === 409 && error.code === "history_conflict") {
+          // 快照已过期；失败时禁止基于旧版本再次提交，不自动重发。
+          state.historyRevision = null;
+          setBusyUI(true);
+          const synced = await syncMessages(turn.convId, turn.epoch);
+          if (!ownsTurn(turn)) return;
+          setBusyUI(false);
+          if (synced) {
+            replayHistory(state.messages);
+            if (!state.messages.length) renderEmpty();
+          }
+          renderError("历史已发生变化", synced ? "已同步最新历史，草稿已保留，请核对后手动操作。" : "同步失败，请重新打开会话；草稿已保留。");
+        } else {
+          renderError("发送未被接受", message);
+          if (error.status === 409 && error.code === "run_busy") {
+            announce("会话正在运行；正在接入已有运行，草稿已保留");
+            await attachRun(turn.convId, { notice: "会话正在运行；草稿已保留" });
+          }
         }
       } else if (turn.transport === "legacy") {
         stopLegacyTurn(turn, "连接中断：" + error.message + "；不会自动重发已执行的操作");
@@ -9807,7 +9839,7 @@
         else {
           const last = state.messages[turn.responseSearchStart - 1];
           await attachRun(turn.convId, {
-            expectedRun: true, draft: last && last.role === "user" ? last.content : "",
+            expectedRun: true, draft: operation !== "regenerate" && last && last.role === "user" ? last.content : "",
             notice: error.status ? "提交状态待确认（HTTP " + error.status + "）：" + error.message : "",
           });
         }
@@ -9818,7 +9850,7 @@
   /* 服务端明确拒绝（4xx）：本轮没有被接受，数据库未改动 → 恢复提交前的历史与草稿。
      原地编辑：恢复编辑前的完整历史，并在原气泡里重新打开编辑器（保留修改后的文字）；
      普通发送：文字、Skill 与附件都放回输入框，不丢任何东西。 */
-  function restoreRejectedDraft(turn, manualSkill, reason = "", status = 0) {
+  function restoreRejectedDraft(turn, manualSkill, reason = "", code = "") {
     if (!ownsTurn(turn)) return;
     if (pendingAuthDraft && pendingAuthDraft.convId === turn.convId) pendingAuthDraft = null;
     const extras = turn.extras || {};
@@ -9827,6 +9859,8 @@
     const last = state.messages[index];
     if (edit) {
       state.messages = edit.snapshot.slice();
+    } else if (extras.operation === "regenerate") {
+      state.messages = extras.snapshot.slice();
     } else if (last && last.role === "user") {
       if (last.content) restoreComposerDraft(last.content);
       state.messages = state.messages.slice(0, index);
@@ -9844,7 +9878,7 @@
     replayHistory(state.messages);
     if (!state.messages.length) renderEmpty();
     autosize();
-    if (edit && status !== 409) {
+    if (edit && code !== "history_conflict" && code !== "run_busy") {
       openInlineEdit(turn.convId, edit.index, { text: edit.text, error: "未被接受：" + (reason || "请求被拒绝") + "；历史已恢复原样" });
     } else {
       els.input.focus();
@@ -9948,8 +9982,11 @@
       signal,
     });
     if (!resp.ok) {
-      const error = new Error(await streamErrorMessage(resp));
+      let data = null;
+      try { data = await resp.json(); } catch (_) { /* 保留 HTTP 状态 */ }
+      const error = new Error(data?.error || ("HTTP " + resp.status));
       error.status = resp.status;
+      error.code = data?.code;
       throw error;
     }
     return resp;
@@ -10205,6 +10242,7 @@
     }
     // 数据库可能已经包含本轮中间落库内容，绝不与 events 叠加。
     state.messages = recovery.messages.map(normalizeMsg);
+    state.historyRevision = null; // recovery 不带与消息绑定的版本，结束时再 GET 同步
     replayHistory(state.messages);
     state.run.runId = snapshot.run.run_id;
     state.run.rootRunId = snapshot.run.root_run_id || recovery.root_run_id || null;
@@ -10746,9 +10784,12 @@
   });
   window.NyaliAuth.onPreserveDraft(() => {
     // Memory only: keep user input and an uncertain submitted message, never auto-send.
-    if (!els.input.value && pendingAuthDraft && pendingAuthDraft.convId === state.convId) {
-      els.input.value = pendingAuthDraft.text;
+    const inlineText = inlineEdit && els.thread.querySelector('.user-edit-input')?.value;
+    if (inlineText) restoreComposerDraft(inlineText);
+    if (pendingAuthDraft && pendingAuthDraft.convId === state.convId) {
+      if (pendingAuthDraft.text) restoreComposerDraft(pendingAuthDraft.text);
       if (pendingAuthDraft.manualSkill) { selectedManualSkill = pendingAuthDraft.manualSkill; renderSelectedManualSkill(); }
+      if (pendingAuthDraft.attachments) attachTray.restore(state.convId, pendingAuthDraft.attachments);
       autosize();
     }
   });

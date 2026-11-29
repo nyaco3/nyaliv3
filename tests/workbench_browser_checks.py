@@ -427,7 +427,10 @@ def slash_prefix_and_requirement_kept(c: Ctx):
     body = json.loads(info.value.post_data)
     assert body.get('manual_skill') == 'wb-writer', body.get('manual_skill')
     assert isinstance(body.get('timezone_offset'), int)
-    assert body['messages'][-1]['content'] == '把需求整理成要点'
+    assert body['operation'] == 'append'
+    assert isinstance(body['expected_history_revision'], int) and body['expected_history_revision'] >= 0
+    assert body['client_turn_id'] and 'messages' not in body
+    assert body['content'] == '把需求整理成要点'
     c.wait_idle()
     expect(page.locator('.msg-assistant').last).to_contain_text('skill=wb-writer')
     expect(page.locator('.msg-assistant').last).to_contain_text('正文：把需求整理成要点')
@@ -438,7 +441,10 @@ def slash_prefix_and_requirement_kept(c: Ctx):
         box.press('Enter')
     body = json.loads(info.value.post_data)
     assert body.get('manual_skill') == 'wb-reviewer'
-    assert body['messages'][-1]['content'] == '请审阅这段需求 保留空格', body['messages'][-1]
+    assert body['operation'] == 'append'
+    assert isinstance(body['expected_history_revision'], int) and body['expected_history_revision'] >= 0
+    assert body['client_turn_id'] and 'messages' not in body
+    assert body['content'] == '请审阅这段需求 保留空格', body['content']
     c.wait_idle()
     expect(page.locator('.msg-assistant').last).to_contain_text('skill=wb-reviewer')
 
@@ -753,13 +759,27 @@ def edit_cancel_then_confirm(c: Ctx):
     expect(confirm).to_be_hidden()
     assert snapshot() == original
     editor.get_by_role('button', name='确定').click()
-    with page.expect_request(lambda r: r.url.endswith('/api/chat') and r.method == 'POST'):
+    with page.expect_request(lambda r: r.url.endswith('/api/chat') and r.method == 'POST') as info:
         editor.get_by_role('button', name='确认发送').click()
+    body = json.loads(info.value.post_data)
+    assert body['operation'] == 'edit' and body['message_index'] == 0
+    assert body['content'] == '改后的第一条问题' and 'messages' not in body
+    assert isinstance(body['expected_history_revision'], int) and body['expected_history_revision'] >= 0
+    assert body['client_turn_id']
     c.wait_idle()
     expect(page.locator('.msg-assistant').last).to_contain_text('正文：改后的第一条问题')
     after = snapshot()
     assert len(after) == 2 and after[0][1] == '改后的第一条问题', after
 
+    edited_revision = c.conv(cid)['history_revision']
+    with page.expect_request(lambda r: r.url.endswith('/api/chat') and r.method == 'POST') as info:
+        page.locator('.response-action-retry').last.click()
+    retry = json.loads(info.value.post_data)
+    assert retry['operation'] == 'regenerate' and retry['message_index'] == 1
+    assert retry['expected_history_revision'] == edited_revision
+    assert not {'messages', 'content', 'timezone_offset'} & retry.keys()
+    c.wait_idle()
+    assert snapshot() == after
 
 # --------------------------------------------------------------------------- runner
 

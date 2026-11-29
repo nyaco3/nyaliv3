@@ -35,7 +35,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import create_engine, delete, func, or_, select, text
+from sqlalchemy import create_engine, delete, func, null, or_, select, text
 from sqlalchemy.event import listens_for
 from sqlalchemy.orm import defer, sessionmaker
 
@@ -304,6 +304,17 @@ def _ensure_sampling_columns(engine) -> None:
             conn.execute(text("ALTER TABLE conversations ADD COLUMN title_state VARCHAR(16) NOT NULL DEFAULT 'manual'"))
 
 
+def _ensure_history_revision_column(engine) -> None:
+    """轻量迁移：旧会话从版本 0 起算，不改写已有消息。"""
+    with engine.connect() as conn:
+        cols = {row[1] for row in conn.execute(text('PRAGMA table_info(conversations)'))}
+    if 'history_revision' not in cols:
+        with engine.begin() as conn:
+            conn.execute(text(
+                'ALTER TABLE conversations ADD COLUMN history_revision INTEGER NOT NULL DEFAULT 0'
+            ))
+
+
 def _normalize_legacy_efforts(engine) -> None:
     """轻量迁移（幂等）：旧五档键 fast / turbo 改写为新档位键 none / low。
 
@@ -361,7 +372,7 @@ class ConversationStore:
     对外接口以 dict 形式返回会话记录（与旧版 JSON 存储一致）：
         {
             'id': str, 'title': str, 'role': str,
-            'model': str, 'effort': str, 'thinking': bool,
+            'model': str, 'effort': str, 'thinking': bool, 'history_revision': int,
             'created_at': float, 'updated_at': float,
             'messages': [ {role, content, reasoning_content, tool_calls, tool_call_id, tool_results}, ... ]
         }
@@ -410,6 +421,7 @@ class ConversationStore:
         _ensure_message_columns(self._engine)
         _ensure_message_indexes(self._engine)
         _ensure_sampling_columns(self._engine)
+        _ensure_history_revision_column(self._engine)
         _normalize_legacy_efforts(self._engine)
         _mark_legacy_usage_incomplete(self._engine)
         self._Session = sessionmaker(bind=self._engine, expire_on_commit=False)
@@ -495,6 +507,7 @@ class ConversationStore:
             'temperature': conv.temperature,
             'top_p': conv.top_p,
             'service_tier': conv.service_tier,
+            'history_revision': conv.history_revision,
             'created_at': conv.created_at,
             'updated_at': conv.updated_at,
             'usage': usage,
@@ -550,6 +563,7 @@ class ConversationStore:
             'model': conv.model,
             'effort': conv.effort,
             'thinking': bool(conv.thinking),
+            'history_revision': conv.history_revision,
             'created_at': conv.created_at,
             'updated_at': conv.updated_at,
             'message_count': count,
@@ -691,6 +705,8 @@ class ConversationStore:
         （Responses 内部推理状态，可能含密文，长会话可达数 MB）。
         """
         with self._Session() as s:
+            # pysqlite 默认不会为 SELECT 隐式 BEGIN；两个查询必须共用 WAL 快照。
+            s.execute(text('BEGIN'))
             conv = s.get(Conversation, cid)
             if conv is None:
                 return None
@@ -701,6 +717,32 @@ class ConversationStore:
             data = self._conv_to_dict(conv)
             data['messages'] = [self._msg_to_dict(m, public) for m in msgs]
             return data
+
+    def get_history_head(self, cid: str, message_index: int | None = None) -> dict[str, Any] | None:
+        """单次查询读取运行设置、历史版本及可选的零基位置角色，不读取消息正文。"""
+        target_role = null()
+        if message_index is not None and 0 <= message_index < 2**63:
+            # 与 get() 的消息顺序一致；按位置读取，兼容旧数据中可能存在的 seq 断档。
+            target_role = (
+                select(Message.role)
+                .where(Message.conversation_id == Conversation.id)
+                .order_by(Message.seq)
+                .limit(1)
+                .offset(message_index)
+                .correlate(Conversation)
+                .scalar_subquery()
+            )
+        stmt = select(
+            Conversation.id, Conversation.role, Conversation.model, Conversation.effort,
+            Conversation.thinking, Conversation.cwd, Conversation.temperature,
+            Conversation.top_p, Conversation.service_tier, Conversation.history_revision,
+            target_role.label('target_role'),
+        ).where(Conversation.id == cid)
+        with self._Session() as s:
+            row = s.execute(stmt).mappings().one_or_none()
+            if row is None:
+                return None
+            return {**row, 'cwd': row['cwd'] or ''}
 
     def contains(self, cid: str) -> bool:
         with self._Session() as s:
@@ -945,15 +987,22 @@ class ConversationStore:
             s.commit()
             return self._conv_to_dict(conv)
 
-    def update(self, cid: str, **fields: Any) -> dict[str, Any] | None:
-        """更新会话的设置字段（title / model / effort / thinking / cwd）。
+    def update(
+        self, cid: str, *, expected_history_revision: int | None = None, **fields: Any,
+    ) -> dict[str, Any] | None:
+        """更新会话的设置字段；会话不存在或指定的历史版本不匹配时不写库。
 
         未知字段忽略；无实际变化不写会话记录。携带非空 ``cwd`` 时即使值未变化，
         也会刷新其最近使用时间。
         """
         with self._Session() as s:
+            if expected_history_revision is not None:
+                # 在校验前取得写锁，防止消息写入穿过校验与设置提交之间的窗口。
+                s.execute(text('BEGIN IMMEDIATE'))
             conv = s.get(Conversation, cid)
-            if conv is None:
+            if conv is None or (
+                expected_history_revision is not None and conv.history_revision != expected_history_revision
+            ):
                 return None
             changed = False
             # 即使重命名为同一个标题，也必须阻断已在后台飞行中的标题请求。
@@ -1110,6 +1159,8 @@ class ConversationStore:
                 s.execute(stale)
             for i in range(keep, len(rows)):
                 s.add(Message(conversation_id=cid, seq=i, **dict(zip(_MESSAGE_FIELDS, rows[i]))))
+            if keep < len(stored) or keep < len(rows):
+                conv.history_revision += 1
             if not conv.title:
                 conv.title = self._auto_title(msgs)
             conv.updated_at = time.time()
