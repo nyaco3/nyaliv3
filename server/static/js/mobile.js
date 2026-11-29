@@ -292,6 +292,8 @@
     if (vv && !focused) restScale = vv.scale || 1;
     const editing = focused && Math.abs((vv.scale || 1) - restScale) <= 0.02;
     root.classList.toggle("m-kb", editing);
+    /* 软键盘可见：可视视口明显矮于窗口（外接键盘时两者相等） */
+    root.classList.toggle("m-kb-open", editing && window.innerHeight - vv.height > 100);
     if (editing) {
       rootStyle.setProperty("--m-vvh", Math.round(vv.height) + "px");
       rootStyle.setProperty("--m-vvtop", Math.max(0, Math.round(vv.offsetTop)) + "px");

@@ -64,6 +64,12 @@ html {
     height: var(--m-vvh, 100%);
   }
 
+  /* 软键盘确实可见（html.m-kb-open）时 Home 指示条被键盘盖住，不再给它留底部安全区；
+     外接键盘时只有 m-kb、没有 m-kb-open，仍保留安全区 */
+  html.m-kb-open .composer {
+    margin-bottom: 0.5rem;
+  }
+
 
 
   .shell {
