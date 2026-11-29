@@ -16,6 +16,13 @@
   display: none;
 }
 
+/* 关闭 iOS 的文字自动放大（text autosizing）：它会把整行铺开的小字号文本
+   （如 Token 明细的型号行）擅自放大到正文大小，打乱字号层级 */
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
 @media (max-width: 760px), (max-height: 500px) and (pointer: coarse) {
   /* ---------- 1. 外壳 ---------- */
   html,
@@ -24,15 +31,12 @@
     overscroll-behavior: none;
   }
 
-  /* --m-gap（mobile.js 测量）：iOS 主屏幕 Web App + black-translucent 状态栏时，
-     系统报告的视口比实际屏幕短约一个状态栏高度，fixed 的 bottom:0 / 100dvh 会在屏幕底部留下空白。
-     所有贴底的全屏元素都向下多延伸这一截；其它环境下 --m-gap 不设置，按 0 处理。 */
   .app {
     position: fixed;
     left: 0;
     right: 0;
     top: 0;
-    bottom: calc(0px - var(--m-gap, 0px));
+    bottom: 0;
     height: auto;
   }
 
@@ -41,20 +45,6 @@
     top: var(--m-vvtop, 0px);
     bottom: auto;
     height: var(--m-vvh, 100%);
-  }
-
-  .m-scrim,
-  .rail,
-  .agent-rail,
-  .controls,
-  .source-dialog,
-  .model-dialog,
-  .sheet-overlay,
-  .token-dialog,
-  .tool-detail-dialog,
-  .cwd-picker-overlay,
-  #auth-root {
-    bottom: calc(0px - var(--m-gap, 0px));
   }
 
 
@@ -674,6 +664,25 @@
   .token-ledger-columns,
   .token-ledger-row {
     padding-inline: 0.6rem;
+  }
+
+  /* 摘要行与数字行用同一套小字号层级：标题 13px / 型号行 10px / 数字 12px / 占比 9px */
+  .token-ledger-row {
+    min-height: 0;
+    padding-block: 0.55rem;
+  }
+
+  .token-ledger-copy {
+    gap: 0.1rem;
+  }
+
+  .token-ledger-copy strong {
+    font-size: 0.8rem;
+    line-height: 1.35;
+  }
+
+  .token-ledger-copy small {
+    font-size: 0.62rem;
   }
 
   .token-ledger-metric strong {
