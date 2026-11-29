@@ -152,17 +152,17 @@ class MessageSeq (object):
 		"""发给模型 API 的视图：按折叠线折叠旧工具输出与旧思考。
 
 		落库 / 前端回放仍用 to_list()（完整原文）；本方法不修改 _msgs。
-		用户消息始终序列化为 XML；折叠只影响模型视图，完整 user_meta 保持不变。
+		用户正文不转义；折叠只影响模型视图，完整 user_meta 保持不变。
 		"""
 		from message_format import model_user_messages
 		state = self._compaction
 		if state is None or not state.active:
-			return model_user_messages(self.to_list())
+			return model_user_messages(self.to_list(), raw_text=True)
 		import compaction
 		# 先折叠再序列化；Skill 正文沿用同一条折叠线，库内原文不变。
 		return model_user_messages(compaction.fold_view(
 			self.to_list(include_tool_results=True), state.prune_upto,
-		), prune_upto=state.prune_upto)
+		), prune_upto=state.prune_upto, raw_text=True)
 
 	def repair_unanswered_tool_calls(self, interrupted_note=None):
 		"""闭合历史中未收到 tool 响应的 tool_calls（幂等）。

@@ -766,7 +766,7 @@ def _model_messages(message_seq, *, ultra=False):
     if callable(view):
         messages = view()
     else:
-        messages = model_user_messages(message_seq.to_list())
+        messages = model_user_messages(message_seq.to_list(), raw_text=True)
     messages = model_tool_messages(messages)
     if ultra:
         for message in messages:

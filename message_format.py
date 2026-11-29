@@ -1,4 +1,4 @@
-"""Workbench 消息视图：持久化保留原文，模型侧使用确定性 XML。
+"""Workbench 消息视图：持久化保留原文，模型侧直出正文，内部可生成 XML。
 
 user_meta 只由服务端创建；HTTP 历史必须先与数据库匹配，不相信客户端快照。
 本模块没有网络/数据库副作用。
@@ -23,8 +23,26 @@ def valid_meta(meta):
     return isinstance(meta, dict) and meta.get('version') == 1
 
 
-def user_xml(content: str, meta=None, *, folded=False) -> str:
-    parts = ['<user>', '<text>' + escape(content or '', quote=False) + '</text>']
+_USER_TEXT_START = '<user>\n<text>'
+_USER_TEXT_END = '</text>'
+
+
+def user_metadata_offset(content: str) -> int:
+    """模型视图中，服务端元数据从最后一个 </text> 后开始。"""
+    if content.startswith(_USER_TEXT_START):
+        # 后面的元数据都已转义，只有用户正文里可能出现同名结束标记。
+        end = content.rfind(_USER_TEXT_END, len(_USER_TEXT_START))
+        if end != -1:
+            return end + len(_USER_TEXT_END)
+    return 0
+
+
+def user_xml(content: str, meta=None, *, folded=False, raw_text=False) -> str:
+    text = content or ''
+    if not raw_text:
+        # 将 CDATA 结束符拆到相邻区段，供内部 XML 解析。
+        text = '<![CDATA[' + text.replace(']]>', ']]]]><![CDATA[>') + ']]>'
+    parts = [_USER_TEXT_START + text + _USER_TEXT_END]
     if valid_meta(meta):
         if meta.get('time'):
             parts.append('<time>' + escape(str(meta['time'])) + '</time>')
@@ -45,14 +63,15 @@ def user_xml(content: str, meta=None, *, folded=False) -> str:
     return '\n'.join([*parts, '</user>'])
 
 
-def model_user_messages(messages, *, prune_upto=0):
+def model_user_messages(messages, *, prune_upto=0, raw_text=False):
+    """默认生成可解析的 XML；模型 API 使用不转义的正文视图。"""
     result, index = [], 0
     for raw in messages:
         message = dict(raw)
         meta = message.pop('user_meta', None)
         if message.get('role') == 'user':
             message['content'] = user_xml(message.get('content') or '', meta,
-                                          folded=index < prune_upto)
+                                          folded=index < prune_upto, raw_text=raw_text)
         if message.get('role') != 'system':
             index += 1
         result.append(message)

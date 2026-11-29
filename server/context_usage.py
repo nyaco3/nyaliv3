@@ -8,6 +8,8 @@ import json
 import re
 import time
 
+from message_format import user_metadata_offset
+
 NAMESPACE = 'context_usage'
 KEY = 'latest'
 LABELS = {'system': '系统指令', 'project_files': '项目文件', 'skills': 'Skill 正文',
@@ -39,9 +41,10 @@ def snapshot(messages, tools=None):
             add(key, text)
             return
         start = 0
-        for match in _SPLIT.finditer(text):
-            add(key, text[start:match.start()])
+        scan_start = user_metadata_offset(text) if key == 'user' else 0
+        for match in _SPLIT.finditer(text, scan_start):
             tag = match.group(1)
+            add(key, text[start:match.start()])
             category = ('project_files' if key == 'system' and tag in ('file', 'project_file')
                         else 'skills' if key == 'user' and tag == 'skill' else key)
             add(category, match.group())

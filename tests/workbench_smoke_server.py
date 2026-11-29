@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -119,15 +120,6 @@ def deny_outbound(*args, **kwargs):
     raise RuntimeError('Workbench 冒烟禁止出站连接')
 
 
-def _between(text: str, start: str, end: str) -> str:
-    a = text.find(start)
-    if a < 0:
-        return ''
-    a += len(start)
-    b = text.find(end, a)
-    return text[a:b] if b >= 0 else text[a:]
-
-
 def offline_stream(seq, *, model, cancel_event=None, **kwargs):
     """确定性模型桩：按最新用户消息的内容选择回复，并报告带缓存命中的用量。
 
@@ -139,14 +131,14 @@ def offline_stream(seq, *, model, cancel_event=None, **kwargs):
         raise RuntimeError('冒烟只允许两种离线模型')
     view = model_user_messages(seq.to_list(include_tool_results=True))
     users = [m for m in view if m.get('role') == 'user' and isinstance(m.get('content'), str)]
-    last = users[-1]['content'] if users else ''
-    text = (_between(last, '<text>', '</text>') or last).strip()
+    last = ET.fromstring(users[-1]['content']) if users else ET.Element('user')
+    text = last.findtext('text', '').strip()
     yield {'type': '_response_origin', 'origin': origin_for(engine.model_config(model))}
     if getattr(seq, '_subagent_id', None):
         # 切模型后的真实引擎会在末尾临时附加 CONTINUATION_PROMPT；
         # 子任务身份来自首条原始 user，而不是续写脚手架。保持完整 MessageSeq 不改写。
-        original = users[0]['content'] if users else ''
-        text = (_between(original, '<text>', '</text>') or original).strip()
+        original = ET.fromstring(users[0]['content']) if users else last
+        text = original.findtext('text', '').strip()
         if text not in CHILD_TASKS:
             raise RuntimeError('未知离线子任务')
         switched = text == 'WB_CHILD_SWITCH_WORK' and model == GPT
@@ -193,8 +185,9 @@ def offline_stream(seq, *, model, cancel_event=None, **kwargs):
     elif '公式' in text:
         yield {'type': 'content', 'content': FORMULA_REPLY}
     else:
-        skill = _between(last, '<skill title="', '"')
-        files = [part.split('"', 1)[0] for part in last.split(' name="')[1:]]
+        skill_node = last.find('skill')
+        skill = skill_node.get('title') if skill_node is not None else None
+        files = [file.get('name', '') for file in last.findall('file')]
         yield {'type': 'content', 'content': (
             f'离线回声｜模型={model}｜skill={skill or "无"}｜附件={len(files)}'
             + (f'（{"、".join(files)}）' if files else '') + f'｜正文：{text}')}
