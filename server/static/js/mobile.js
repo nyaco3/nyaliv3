@@ -283,10 +283,14 @@
   }
 
   /* 编辑态（焦点在输入控件上）就直接跟随 visualViewport：不再用「视口差 > 120px」判断键盘——
-     iOS 26 主屏幕模式下这个差值不可靠。没有软键盘时 vv.height 等于整屏，跟随也无害。 */
+     iOS 26 主屏幕模式下这个差值不可靠。没有软键盘时 vv.height 等于整屏，跟随也无害。
+     缩放：用户可能设了页面缩放（实测 90% 时静止 vv.scale = 0.9），所以和「非编辑态时的缩放」比较，
+     只在用户双指放大、偏离静止缩放时才暂停跟随。 */
+  let restScale = vv ? (vv.scale || 1) : 1;
   function syncViewport() {
-    const editing = !!(mq.matches && vv && isEditable(document.activeElement)
-      && Math.abs((vv.scale || 1) - 1) <= 0.01);
+    const focused = !!(mq.matches && vv && isEditable(document.activeElement));
+    if (vv && !focused) restScale = vv.scale || 1;
+    const editing = focused && Math.abs((vv.scale || 1) - restScale) <= 0.02;
     root.classList.toggle("m-kb", editing);
     if (editing) {
       rootStyle.setProperty("--m-vvh", Math.round(vv.height) + "px");
@@ -295,7 +299,7 @@
       rootStyle.removeProperty("--m-vvh");
       rootStyle.removeProperty("--m-vvtop");
       /* 键盘收起后 iOS 偶尔把文档停在偏移处：复位 */
-      if (mq.matches && (window.scrollY || window.pageYOffset)) window.scrollTo(0, 0);
+      if (mq.matches && !focused && (window.scrollY || window.pageYOffset)) window.scrollTo(0, 0);
     }
     if (diag) diag.render();
   }
@@ -338,7 +342,23 @@
     probe.appendChild(safe);
     const bottomProbe = document.createElement("div");
     bottomProbe.style.cssText = "position:fixed;left:0;bottom:0;width:1px;height:1px;visibility:hidden;pointer-events:none;";
-    document.body.append(probe, bottomProbe, panel);
+    /* 绘制实验：三条色带分别用不同方式贴底，看哪种能画进底部空白区
+         红：文档内 absolute，底边 = 100lvh（非 fixed）
+         蓝：fixed，底边 = 100lvh
+         绿：fixed bottom:0（对照：当前布局的底边） */
+    const bar = (css, color, label) => {
+      const b = document.createElement("div");
+      b.textContent = label;
+      b.style.cssText = css + "width:33.3%;height:40px;z-index:99998;pointer-events:none;background:" + color
+        + ";color:#fff;font:bold 11px/40px ui-monospace,Menlo,monospace;text-align:center;";
+      return b;
+    };
+    const bars = [
+      bar("position:absolute;left:0;top:calc(100lvh - 40px);", "rgba(230,40,40,.9)", "ABS lvh"),
+      bar("position:fixed;left:33.3%;top:calc(100lvh - 40px);", "rgba(40,90,230,.9)", "FIX lvh"),
+      bar("position:fixed;right:0;bottom:0;", "rgba(30,170,80,.9)", "FIX b:0"),
+    ];
+    document.body.append(probe, bottomProbe, panel, ...bars);
     const r = (n) => Math.round(n * 10) / 10;
     const rect = (sel) => {
       const node = typeof sel === "string" ? document.querySelector(sel) : sel;
@@ -366,7 +386,7 @@
     };
     const timer = setInterval(render, 500);
     render();
-    return { render, destroy() { clearInterval(timer); panel.remove(); probe.remove(); bottomProbe.remove(); } };
+    return { render, destroy() { clearInterval(timer); panel.remove(); probe.remove(); bottomProbe.remove(); bars.forEach((b) => b.remove()); } };
   }
   const mTitleEl = byId("mTitle");
   if (mTitleEl) {
