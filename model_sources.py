@@ -1,7 +1,7 @@
 """用户可管理的连接源与模型存储。
 
-运行时配置使用 SQLite v6 两级结构：``model_connections`` 保存上游连接与凭据，
-``models`` 保存该连接下的模型及视觉、图片生成能力。公开序列化保持旧版扁平模型契约，API Key 永不回显。
+运行时配置使用 SQLite v7 两级结构：``model_connections`` 保存上游连接与凭据，
+``models`` 保存模型及多模态能力。公开序列化保持旧版扁平模型契约，API Key 永不回显。
 每次查询使用独立连接，适配 Flask 多线程与 CLI；WAL + busy_timeout 降低读写争用。
 """
 
@@ -29,7 +29,8 @@ VALID_REASONING_PROFILES = frozenset({'none', 'deepseek', 'openai'})
 MODEL_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$')
 PRICE_KEYS = ('hit', 'miss', 'out', 'write')
 ZERO_PRICE = {key: 0.0 for key in PRICE_KEYS}
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
+INPUT_CAPABILITIES = ('supports_file_api', 'supports_audio', 'supports_video')
 MAX_BATCH_MODELS = 50
 MAX_OUTPUT_TOKENS_LIMIT = 1_000_000
 
@@ -158,7 +159,8 @@ class ModelSourceStore:
                    c.api_type, c.api_key, m.context, m.supports_vision,
                    m.supports_image_generation, m.reasoning_profile,
                    m.price_hit, m.price_miss, m.price_out, m.price_write,
-                   m.created_at, m.updated_at
+                   m.created_at, m.updated_at,
+                   m.supports_file_api, m.supports_audio, m.supports_video
             FROM models AS m
             JOIN model_connections AS c ON c.id = m.connection_id
         ''')
@@ -166,6 +168,13 @@ class ModelSourceStore:
             CREATE TRIGGER model_sources_compat_insert
             INSTEAD OF INSERT ON model_sources
             BEGIN
+                SELECT CASE
+                    WHEN NEW.api_type != 'responses' AND
+                         (NEW.supports_file_api OR NEW.supports_audio OR NEW.supports_video)
+                    THEN RAISE(ABORT, 'File API、音频输入和视频输入仅支持 responses')
+                    WHEN NEW.supports_video AND NOT COALESCE(NEW.supports_file_api, 0)
+                    THEN RAISE(ABORT, '视频输入需要启用 File API')
+                END;
                 INSERT OR IGNORE INTO model_connections (
                     name, endpoint, api_type, api_key, provider, created_at, updated_at
                 ) VALUES (
@@ -182,13 +191,16 @@ class ModelSourceStore:
                   AND provider = COALESCE(NULLIF(NEW.provider, ''), 'custom');
                 INSERT INTO models (
                     id, api_model, display_name, context, supports_vision,
-                    supports_image_generation, reasoning_profile,
+                    supports_image_generation, supports_file_api, supports_audio,
+                    supports_video, reasoning_profile,
                     price_hit, price_miss, price_out, price_write,
                     created_at, updated_at, connection_id
                 ) VALUES (
                     NEW.id, NEW.api_model, NEW.display_name, NEW.context,
                     COALESCE(NEW.supports_vision, 1),
                     COALESCE(NEW.supports_image_generation, 0),
+                    COALESCE(NEW.supports_file_api, 0), COALESCE(NEW.supports_audio, 0),
+                    COALESCE(NEW.supports_video, 0),
                     NEW.reasoning_profile, NEW.price_hit, NEW.price_miss,
                     NEW.price_out, NEW.price_write, NEW.created_at, NEW.updated_at,
                     (SELECT id FROM model_connections
@@ -390,6 +402,17 @@ class ModelSourceStore:
         ''')
 
     @staticmethod
+    def _migrate_v6_to_v7(conn: sqlite3.Connection) -> None:
+        """新库和旧库共用；逐列补齐，保留已有配置。"""
+        columns = {row['name'] for row in conn.execute('PRAGMA table_info(models)')}
+        for field in INPUT_CAPABILITIES:
+            if field not in columns:
+                conn.execute(f'''
+                    ALTER TABLE models ADD COLUMN {field} INTEGER NOT NULL DEFAULT 0
+                        CHECK({field} IN (0, 1))
+                ''')
+
+    @staticmethod
     def _normalize_endpoints(conn: sqlite3.Connection) -> int:
         """幂等：把全部连接的 endpoint 去掉协议后缀，返回改写条数。
 
@@ -445,6 +468,7 @@ class ModelSourceStore:
                     self._migrate_v3_to_v4(conn)
                     self._migrate_v4_to_v5(conn)
                 self._migrate_v5_to_v6(conn)
+                self._migrate_v6_to_v7(conn)
                 # 每次启动都规整 endpoint（去协议后缀），幂等。
                 # 仅规范存储形式，不是上游有效变更，不轮换 reasoning_revision。
                 self._normalize_endpoints(conn)
@@ -529,6 +553,14 @@ class ModelSourceStore:
         if supports_image_generation and api_type != 'responses':
             raise ModelSourceError('图片生成仅支持 responses 类型模型')
 
+        inputs = {key: source.get(key, False) for key in INPUT_CAPABILITIES}
+        for key, enabled in inputs.items():
+            if not isinstance(enabled, bool):
+                raise ModelSourceError(f'字段 "{key}" 必须是布尔值')
+            if enabled and api_type != 'responses':
+                raise ModelSourceError(f'字段 "{key}" 仅支持 responses 类型模型')
+        if inputs['supports_video'] and not inputs['supports_file_api']:
+            raise ModelSourceError('视频输入需要启用 File API（supports_file_api）')
         max_output_tokens = source.get('max_output_tokens')
         if max_output_tokens is not None and (
             isinstance(max_output_tokens, bool)
@@ -582,6 +614,7 @@ class ModelSourceStore:
             'context': context,
             'supports_vision': supports_vision,
             'supports_image_generation': supports_image_generation,
+            **inputs,
             'reasoning_profile': reasoning_profile,
             'reasoning_compatibility_group': group,
             'max_output_tokens': max_output_tokens,
@@ -639,6 +672,7 @@ class ModelSourceStore:
             'context': int(row['context']),
             'supports_vision': bool(row['supports_vision']),
             'supports_image_generation': bool(row['supports_image_generation']),
+            **{key: bool(row[key]) for key in INPUT_CAPABILITIES},
             'reasoning_profile': row['reasoning_profile'],
             'reasoning_compatibility_group': row['reasoning_compatibility_group'],
             'reasoning_revision': row['reasoning_revision'],
@@ -666,6 +700,7 @@ class ModelSourceStore:
             'context': source['context'],
             'supports_vision': bool(source.get('supports_vision', True)),
             'supports_image_generation': bool(source.get('supports_image_generation', False)),
+            **{key: bool(source.get(key, False)) for key in INPUT_CAPABILITIES},
             'max_output_tokens': source.get('max_output_tokens'),
             'reasoning_compatibility_group': source.get('reasoning_compatibility_group', ''),
             'price': dict(price) if price is not None else None,
@@ -742,8 +777,8 @@ class ModelSourceStore:
                 supports_image_generation, reasoning_profile,
                 price_hit, price_miss, price_out, price_write,
                 created_at, updated_at, connection_id, max_output_tokens,
-                reasoning_compatibility_group
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                reasoning_compatibility_group, supports_file_api, supports_audio, supports_video
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             item['id'], item['api_model'], item['display_name'], item['context'],
             int(item['supports_vision']), int(item['supports_image_generation']),
@@ -753,6 +788,7 @@ class ModelSourceStore:
             None if price is None else price['out'],
             None if price is None else price['write'], now, now, connection_id,
             item['max_output_tokens'], item['reasoning_compatibility_group'],
+            int(item['supports_file_api']), int(item['supports_audio']), int(item['supports_video']),
         ))
 
     @staticmethod
@@ -955,12 +991,14 @@ class ModelSourceStore:
                 if connection['api_type'] != 'responses':
                     blocked = int(conn.execute('''
                         SELECT COUNT(*) FROM models
-                        WHERE connection_id = ? AND supports_image_generation = 1
+                        WHERE connection_id = ? AND (
+                            supports_image_generation OR supports_file_api OR supports_audio OR supports_video
+                        )
                     ''', (source_id,)).fetchone()[0])
                     if blocked:
                         raise ModelSourceError(
-                            f'该连接源仍有 {blocked} 个支持图片生成的模型；'
-                            '切换到 completion 前请先关闭其图片生成能力'
+                            f'该连接源仍有 {blocked} 个模型启用了 responses 专属能力；'
+                            '切换到 completion 前请先关闭图片生成、File API、音频输入和视频输入'
                         )
                 old_default = 'openai' if current['api_type'] == 'responses' else 'none'
                 new_default = 'openai' if connection['api_type'] == 'responses' else 'none'
@@ -1018,13 +1056,14 @@ class ModelSourceStore:
                 'context': current['context'],
                 'supports_vision': current['supports_vision'],
                 'supports_image_generation': current['supports_image_generation'],
+                **{key: current[key] for key in INPUT_CAPABILITIES},
                 'max_output_tokens': current['max_output_tokens'],
                 'reasoning_compatibility_group': current['reasoning_compatibility_group'],
                 'price': current['price'],
             }
             for key in (
                 'api_model', 'display_name', 'context',
-                'supports_vision', 'supports_image_generation',
+                'supports_vision', 'supports_image_generation', *INPUT_CAPABILITIES,
                 'max_output_tokens', 'price', 'reasoning_compatibility_group',
             ):
                 if key in patch:
@@ -1037,7 +1076,8 @@ class ModelSourceStore:
                     api_model = ?, display_name = ?, context = ?, supports_vision = ?,
                     supports_image_generation = ?, price_hit = ?, price_miss = ?,
                     price_out = ?, price_write = ?, max_output_tokens = ?, updated_at = ?,
-                    reasoning_compatibility_group = ?
+                    reasoning_compatibility_group = ?, supports_file_api = ?,
+                    supports_audio = ?, supports_video = ?
                 WHERE id = ?
             ''', (
                 item['api_model'], item['display_name'], item['context'],
@@ -1046,7 +1086,9 @@ class ModelSourceStore:
                 None if price is None else price['miss'],
                 None if price is None else price['out'],
                 None if price is None else price['write'],
-                item['max_output_tokens'], now, item['reasoning_compatibility_group'], model_id,
+                item['max_output_tokens'], now, item['reasoning_compatibility_group'],
+                int(item['supports_file_api']), int(item['supports_audio']),
+                int(item['supports_video']), model_id,
             ))
             conn.execute(
                 'UPDATE model_connections SET updated_at = ? WHERE id = ?',

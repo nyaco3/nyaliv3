@@ -107,9 +107,10 @@ from client import (
     stream_completions,
 )
 import compaction
-import image_policy
-from message import MessageSeq
+from media_files import video_enabled
+from message import MessageSeq, has_response_reasoning
 from prompt.base_prompt import ScenarioPrompt
+from reasoning_state import compatible as reasoning_compatible
 from tools import (
     CONTEXT_FOLD_SYSTEM_GUIDE,
     FOLD_CONTEXT_TOOL,
@@ -211,49 +212,6 @@ def _cache_state_key(scope: str, scope_id: str | None) -> str:
 
 
 _log = logging.getLogger(__name__)
-
-
-def _image_state_key(scope: str, scope_id: str | None) -> str:
-    """图片回放状态在 ``conversation_state`` 中的存储键（子代理与主对话隔离，理由同
-    ``_cache_state_key``：两者是不同的消息前缀）。"""
-    if scope == SCOPE_SUBAGENT and scope_id:
-        return f'{image_policy.STATE_KEY}:sub:{scope_id}'
-    return image_policy.STATE_KEY
-
-
-def _supports_vision(model: str) -> bool:
-    try:
-        return bool(model_config(model).get('supports_vision', True))
-    except Exception:
-        return False
-
-
-def _plan_image_replay(
-    seq: MessageSeq, state: image_policy.ReplayState, model: str,
-    store: ConversationStore | None, conversation_id: str | None, key: str,
-) -> None:
-    """模型请求前按需降级旧图（见 image_policy 的缓存冷热策略）。
-
-    图片回放优化永远不能让对话失败：任何异常只记日志，请求照常发出
-    （此时回放仍是「历史 + 已持久化状态」的纯函数）。
-    """
-    try:
-        if _supports_vision(model) and image_policy.plan(seq, state, model=model):
-            image_policy.save_state(store, conversation_id, state, key)
-    except Exception:
-        _log.warning('图片回放预算规划失败，按现有状态继续', exc_info=True)
-
-
-def _touch_image_replay(
-    seq: MessageSeq, state: image_policy.ReplayState, model: str,
-    store: ConversationStore | None, conversation_id: str | None, key: str,
-) -> None:
-    """一次模型请求**成功完整结束**后登记时间与模型，作为下一轮判断缓存冷热的依据。"""
-    try:
-        if _supports_vision(model) and image_policy.touch(seq, state, model):
-            image_policy.save_state(store, conversation_id, state, key)
-    except Exception:
-        _log.warning('登记图片回放时间戳失败', exc_info=True)
 
 
 def _resolve_prompt_cache_key(
@@ -567,21 +525,24 @@ class _RoundOutcome:
 MODEL_RETRY_TOOL = '__model_retry__'
 MODEL_RETRY_ACTIONS = (
     {'value': 'retry', 'label': '继续重试'},
-    {'value': 'retry_without_reasoning', 'label': '不回放历史推理状态后重试'},
+    {'value': 'retry_without_reasoning', 'label': '跳过断点前的推理状态后重试'},
     {'value': 'stop', 'label': '停止本轮任务'},
 )
 
 
 def _has_reasoning_state(seq: MessageSeq, outcome: _RoundOutcome) -> bool:
-    if getattr(seq, '_reasoning_replay_disabled', False):
+    if outcome.reasoning_items or has_response_reasoning(outcome.response_items):
+        return True
+    # 已被断点或折叠屏蔽、或对当前目标不兼容的历史，不会再次触发此选项。
+    if getattr(seq, '_context_model_config', {}).get('api_type') != 'responses':
         return False
-    def internal(items) -> bool:
-        return any(isinstance(item, dict) and (
-            item.get('type') == 'reasoning' or item.get('encrypted_content')
-        ) for item in (items or []))
-    return bool(outcome.reasoning_items or internal(outcome.response_items) or any(
-        internal(m.get('response_items')) for m in seq.to_list(include_tool_results=True)
-    ))
+    target = getattr(seq, '_context_target_origin', None)
+    return any(
+        m['role'] == 'assistant'
+        and has_response_reasoning(m.get('response_items'))
+        and reasoning_compatible(m.get('response_origin'), target)
+        for m in seq.to_model_list()
+    )
 
 
 def _model_retry_question(seq: MessageSeq, outcome: _RoundOutcome,
@@ -612,10 +573,10 @@ def _resume_outcome(seq: MessageSeq, checkpoint: dict, answer: str) -> _RoundOut
     outcome = checkpoint['outcome']
     outcome.committed = False
     if answer == 'retry_without_reasoning':
-        seq._reasoning_replay_disabled = True
+        # 仅屏蔽现有历史及失败请求的内部状态；后续新推理仍可回放。
+        seq.cut_reasoning_replay()
         outcome.reasoning_items.clear()
         outcome.response_items = None
-        # 不改历史消息、可见推理或缓存亲和；策略仅作用于本 seq。
     return outcome
 
 
@@ -1224,6 +1185,7 @@ def prepare_prompt(
         prompt.subagent_guide = ''
     if model is not None:
         cfg = model_config(model)
+        prompt.enable_read_video = video_enabled(cfg)
         if not cfg.get('supports_vision', True):
             prompt.enable_read_image = False
         if not cfg.get('supports_image_generation', False):
@@ -1251,7 +1213,6 @@ def run_agent(
     usage_scope_id: str | None = None,
     billing: dict | None = None,
     cancel_root: bool = True,
-    image_state: image_policy.ReplayState | None = None,
     resume_outcome: _RoundOutcome | None = None,
     child_control=None,
 ) -> Generator[dict, None, dict | None]:
@@ -1287,8 +1248,6 @@ def run_agent(
         cancel_root: 本次调用是否是取消的收敛点。主循环为 True（取消时保存进展
             并干净收尾）；子循环必须为 False，让 ``RunCancelled`` 继续向上抛，
             否则父代理会把「用户取消」当成一次普通子失败接着往下跑。
-        image_state: 预置的图片回放状态。fork 子代理传入主代理档位的副本，保证
-            继承来的前缀按同样的降级档位渲染；None 时按作用域从会话库读取。
 
     子代理作用域（``usage_scope='subagent'``）下，工具拿到的会话状态存储是隔离
     视图（``SubagentStateStore``）：todo 等会话级状态工具读写的是子代理自己的
@@ -1315,12 +1274,8 @@ def run_agent(
         conversation_store, conversation_id, model,
         scope=usage_scope, scope_id=usage_scope_id, billing=billing,
     )
-    # 历史图片回放状态：读取已持久化的降级决策并挂到 seq 上，client 组装请求时据此
-    # 渲染。没有存储（CLI / 无会话）时退化为仅本次运行有效的内存状态。
-    image_state_key = _image_state_key(usage_scope, usage_scope_id)
-    if image_state is None:
-        image_state = image_policy.load_state(conversation_store, conversation_id, image_state_key)
-    image_policy.attach(seq, image_state)
+    # 仅运行时绑定，音频回放必须重新核对本会话附件索引；不把 store 写入历史。
+    seq._media_scope = (conversation_store, conversation_id)
     # 工具侧的会话状态存储：子代理拿隔离视图（独立 todo 等），主对话直接用会话库
     tool_store = (
         scoped_state_store(conversation_store, usage_scope_id)
@@ -1359,9 +1314,6 @@ def run_agent(
             ended = False
             tools = prompt.build_tools()
             _freeze_round_time(seq)
-            _plan_image_replay(
-                seq, image_state, model, conversation_store, conversation_id, image_state_key,
-            )
             outcome = resume_outcome if resume_outcome is not None else _RoundOutcome()
             if resume_outcome is None:
                 yield {'type': 'round_start', 'round': rounds}
@@ -1436,9 +1388,6 @@ def run_agent(
                 _commit_partial_assistant(seq, outcome)
                 raise
             # 流已确认完整结束（尾部 usage 也已消费），现在才提交本轮
-            _touch_image_replay(
-                seq, image_state, model, conversation_store, conversation_id, image_state_key,
-            )
             if outcome.finish == 'stop':
                 seq.assistant(
                     outcome.content, outcome.reasoning,
@@ -1684,6 +1633,13 @@ def _validate_resume_data(data: dict, *, child: bool = False) -> None:
     if data.get('subagent') is not None:
         _validate_resume_data(data['subagent'], child=True)
 
+def _restore_reasoning_replay_cutoff(seq: MessageSeq, checkpoint: dict) -> None:
+    if 'reasoning_replay_cutoff' in checkpoint:
+        seq.reasoning_replay_cutoff = checkpoint['reasoning_replay_cutoff']
+    elif checkpoint.get('reasoning_replay_disabled'):
+        # 旧的中断子任务只保存了布尔值，原断点无法还原；屏蔽已有历史即可。
+        seq.cut_reasoning_replay()
+
 
 def _prepare_child_resume(data: dict, meta: dict, parent_prompt, store):
     """仅准备子上下文；不调用模型、不执行工具、不改写检查点。"""
@@ -1714,7 +1670,7 @@ def _prepare_child_resume(data: dict, meta: dict, parent_prompt, store):
             seq, store, data.get('conversation_id'),
             compaction.non_system(seq.to_list(include_tool_results=True)),
         )
-    seq._reasoning_replay_disabled = bool(meta.get('reasoning_replay_disabled', False))
+    _restore_reasoning_replay_cutoff(seq, meta)
     seq._prompt_cache_key = meta.get('prompt_cache_key') or meta['id']
     state_namespaces(prompt)
     prompt.build_tools()
@@ -1734,7 +1690,7 @@ def _prepare_pending_resume(data, reg, store, skill_catalog):
     # 恢复沿用服务端检查点中的完整 system，不因 cwd 文件/skills/设置变化而漂移。
     seq = _restore_messages(data['messages'])
     seq._prompt_snapshot = prompt
-    seq._reasoning_replay_disabled = bool(data.get('reasoning_replay_disabled', False))
+    _restore_reasoning_replay_cutoff(seq, data)
     key = data.get('prompt_cache_key')
     if isinstance(key, str) and key.strip():
         seq._prompt_cache_key = key.strip()
@@ -2123,7 +2079,7 @@ def _resume_subagent_pending(
             'events': sub_events,
             'billing': billing,
             'prompt_cache_key': getattr(sub_seq, '_prompt_cache_key', child_cache_key),
-            'reasoning_replay_disabled': bool(getattr(sub_seq, '_reasoning_replay_disabled', False)),
+            'reasoning_replay_cutoff': sub_seq.reasoning_replay_cutoff,
             'model_retry': pending.get('model_retry'),
             'namespaces': sorted(finish_kwargs['namespaces']),
         }
@@ -2355,7 +2311,7 @@ def _save_pending(
         'rounds': rounds,
         'cwd': cwd,
         'prompt_cache_key': getattr(seq, '_prompt_cache_key', None),
-        'reasoning_replay_disabled': bool(getattr(seq, '_reasoning_replay_disabled', False)),
+        'reasoning_replay_cutoff': seq.reasoning_replay_cutoff,
         'subagent': subagent,
         'subagent_resume': subagent_resume,
         'model_retry': model_retry_checkpoint,
@@ -3290,19 +3246,8 @@ def _inherit_fork_views(
     store: ConversationStore | None,
     conversation_id: str | None,
     sub_id: str,
-) -> image_policy.ReplayState:
-    """fork 继承主代理的两份「视图状态」，保证渲染出的前缀与主代理逐字节一致。
-
-    1. 上下文折叠线：主 seq 已挂载就复制一份（fork 无权改折叠线，fold_context 在
-       fork 中会被拒绝）；挂起恢复等路径下主 seq 尚未挂载时，从会话库读取并按
-       fork 自己的消息校验指纹（两者共享被折叠的前缀，校验结果一致）。
-    2. 图片回放档位：子作用域默认是空状态，会被判成「缓存已冷」而降级旧图，前缀
-       随之改变。复制主代理的档位与最近请求时间（主代理刚完成一次请求，缓存是
-       热的），并写入 fork 的隔离状态键，供挂起恢复后继续沿用。
-
-    Returns:
-        fork 的图片回放状态（作为 run_agent 的 ``image_state`` 传入）。
-    """
+) -> None:
+    """fork 继承折叠线和附件元数据；图片质量由同一折叠视图决定，无独立状态。"""
     from copy import deepcopy
     # fork 构造器兼容旧 MessageSeq；core 显式补齐新用户快照，保持原前缀。
     for parent_message, child_message in zip(parent_seq._msgs, fork_seq._msgs):
@@ -3319,16 +3264,6 @@ def _inherit_fork_views(
             fork_seq, store, conversation_id,
             compaction.non_system(fork_seq.to_list(include_tool_results=True)),
         )
-    parent_images = getattr(parent_seq, '_image_replay_state', None)
-    if parent_images is None:
-        parent_images = image_policy.load_state(
-            store, conversation_id, _image_state_key(SCOPE_MAIN, None),
-        )
-    fork_images = image_policy.ReplayState.from_json(parent_images.to_json())
-    image_policy.save_state(
-        store, conversation_id, fork_images, _image_state_key(SCOPE_SUBAGENT, sub_id),
-    )
-    return fork_images
 
 
 def _execute_subagent_stream(
@@ -3395,7 +3330,6 @@ def _execute_subagent_stream(
     sub_cwd = spec['cwd'] or cwd
     sub_model = spec['model']
     sub_effort, sub_thinking = _subagent_effort(spec['effort'], sub_model, effort, thinking)
-    fork_images = None
     if agent_type == SUBAGENT_TYPE_FORK:
         # 并行执行时 seq 只存本次调用的新结果，历史必须取自本组进入时的父序列。
         source_seq = fork_parent_seq if fork_parent_seq is not None else seq
@@ -3410,7 +3344,7 @@ def _execute_subagent_stream(
         except RuntimeError as exc:
             yield _reject_subagent_call(seq, call, str(exc))
             return None
-        fork_images = _inherit_fork_views(
+        _inherit_fork_views(
             source_seq, sub_seq, conversation_store, conversation_id, sub_id,
         )
         # 与主代理共用 Prompt Cache 路由键：前缀相同，路由到同一缓存分片才能命中
@@ -3484,7 +3418,6 @@ def _execute_subagent_stream(
                 billing=billing,
                 cancel_event=child_cancel,
                 cancel_root=False,
-                image_state=fork_images,
                 child_control=child_control,
             ),
             sub_id,
@@ -3550,7 +3483,7 @@ def _execute_subagent_stream(
                 'events': sub_events,
                 'billing': billing,
                 'prompt_cache_key': getattr(sub_seq, '_prompt_cache_key', cache_key),
-                'reasoning_replay_disabled': bool(getattr(sub_seq, '_reasoning_replay_disabled', False)),
+                'reasoning_replay_cutoff': sub_seq.reasoning_replay_cutoff,
                 'model_retry': pending.get('model_retry'),
                 'namespaces': list(state_namespaces(sub_prompt)),
             },
@@ -3709,7 +3642,7 @@ def _finish_subagent(
                             if event['type'] == 'round_start'), 0),
             'notes': list(notes), 'namespaces': sorted(namespaces),
             'prompt_cache_key': getattr(sub_seq, '_prompt_cache_key', None) or config.get('prompt_cache_key'),
-            'reasoning_replay_disabled': bool(getattr(sub_seq, '_reasoning_replay_disabled', False)),
+            'reasoning_replay_cutoff': sub_seq.reasoning_replay_cutoff,
         })
     record = {
         'id': sub_id,

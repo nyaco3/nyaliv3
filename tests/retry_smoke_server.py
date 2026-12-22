@@ -76,7 +76,7 @@ def offline_stream(seq, *, model, **kwargs):
     again = bool(real_users and '再次' in real_users[-1])
     origin = origin_for(engine.model_config(model))
     yield {'type': '_response_origin', 'origin': origin}
-    if not again and (scaffold or getattr(seq, '_reasoning_replay_disabled', False)):
+    if not again and scaffold:
         yield {'type': 'content', 'content': '离线续写成功，原有部分正文已保留。'}
         yield {'type': 'finish', 'content': 'stop'}
         yield {'type': 'usage', 'usage': {'prompt_tokens': 10, 'completion_tokens': 8,
@@ -95,7 +95,8 @@ READ = frozenset({
     'api.get_permission_settings', 'api.get_highlight_settings', 'api.get_subagent_settings',
     'api.list_groups', 'api.list_conversations', 'api.search_conversations',
     'api.get_conversation', 'api.get_conversation_state', 'api.get_run_status',
-    'api.stream_run_events', 'api.cwd_options',
+    'api.stream_run_events', 'api.cwd_options', 'api.get_personalization_settings',
+    'api.get_conversation_history', 'api.active_runs',
 })
 WRITE = {
     'api.create_conversation': {'POST'}, 'api.update_conversation': {'PATCH'},

@@ -357,26 +357,31 @@ def artifact_data_url(artifact: dict[str, Any]) -> str:
     return _to_data_url(data, mime)
 
 
+def original_image(artifact: dict[str, Any]) -> tuple[bytes, str, str]:
+    """校验后返回原图字节、MIME 和上传文件名，不使用回放副本。"""
+    path, data, mime = _load_artifact(artifact)
+    return data, mime, path.name
+
 # ── 回放用缩放版本 ──────────────────────────────────────────────────
 #
 # 无状态请求每轮都会把会话内全部历史图片重新编码进请求体。原图最大 20 MB
 # （Base64 后约 27 MB），读取图片多的会话请求体会膨胀到上游网关无法承受而 HTTP 500。
-# 回放时改发缩放副本，原图仍完整保留在 pics/ 下。副本分两档：
-#
-#   full  长边 <= REPLAY_MAX_EDGE   默认档，模型「正常看图」用
-#   thumb 长边 <= REPLAY_THUMB_EDGE 缩略档，由 image_policy 对旧图降档时使用
+# Files API 可用时未折叠图片上传原图；内联回放按以下规则使用缩放副本：
+#   full  长边 <= REPLAY_MAX_EDGE   无 Files API、未折叠
+#   thumb 长边 <= REPLAY_THUMB_EDGE 折叠区内的图片
 #
 # 与 Prompt Cache 的关系（要求历史前缀逐字节稳定）：
 #   - 小图（体积与尺寸均未超限）原样发送，字节与改造前完全一致；
 #   - 缩放副本落盘到 pics/.replay/，只生成一次、之后只读，因此对同一张图
 #     每轮、跨重启输出完全相同，不会逐轮破坏前缀；
-#   - 「某张图用哪一档」由 image_policy 持久化决策，本模块只负责按档产出字节。
+#   - 档位由当前折叠线决定，本模块只负责按档产出字节。
 # 参数改动必须同步递增 REPLAY_VERSION，使旧副本失效。
 #
 # v2：_has_real_alpha 改为按 alpha 通道**内容**判定。v1 只看图片模式，全不透明的
 # RGBA（截图 / 设计导出 / AI 生图很常见）被当成透明图保留为无损 PNG，体积是 JPEG 的
 # 约 10 倍；真透明图也没有体积上限。JPEG 输出参数未变，旧图字节不变。
-REPLAY_VERSION = 2
+# v3：长边超限时即使原图字节更小也必须缩放，不复用旧 .orig 标记。
+REPLAY_VERSION = 3
 REPLAY_MAX_EDGE = 1568
 REPLAY_THUMB_EDGE = 768
 REPLAY_PASSTHROUGH_BYTES = 300 * 1024
@@ -470,7 +475,7 @@ def _build_replay_bytes(data: bytes, tier: str = REPLAY_TIER_FULL) -> tuple[byte
         result, mime = _encode_image(
             img, spec['edge'], spec['quality'], _has_real_alpha(img), spec['alpha_cap'],
         )
-    if len(result) >= len(data):
+    if len(result) >= len(data) and max(img.size) <= spec['edge']:
         return None
     return result, mime
 

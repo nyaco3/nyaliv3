@@ -1,3 +1,9 @@
+def has_response_reasoning(items):
+	return any(isinstance(item, dict) and (
+		item.get('type') == 'reasoning' or item.get('encrypted_content')
+	) for item in (items or ()))
+
+
 class Message (object):
 	def __init__(self, role, content, reasoning=None, tool_calls=None, tool_call_id=None, tool_results=None, response_items=None, reasoning_summary=None, image_inputs=None, image_outputs=None, timing=None, response_origin=None, user_meta=None):
 		self.role = role
@@ -77,6 +83,8 @@ class MessageSeq (object):
 		# 上下文折叠线（compaction.CompactionState）。None = 未挂载（子代理 / CLI /
 		# 无会话）；挂载后即便未折叠也是非 None，同时充当「主对话」能力标记。
 		self._compaction = None
+		# 已存在的 assistant 条数；后补工具结果不会移动这条回放断点。
+		self.reasoning_replay_cutoff = 0
 
 	@property
 	def compaction(self):
@@ -148,21 +156,34 @@ class MessageSeq (object):
 	def to_list(self, include_tool_results=False):
 		return [m.to_dict(include_tool_results=include_tool_results) for m in self._msgs]
 
-	def to_model_list(self):
-		"""发给模型 API 的视图：按折叠线折叠旧工具输出与旧思考。
+	def cut_reasoning_replay(self):
+		self.reasoning_replay_cutoff = sum(m.role == 'assistant' for m in self._msgs)
 
-		落库 / 前端回放仍用 to_list()（完整原文）；本方法不修改 _msgs。
-		用户正文不转义；折叠只影响模型视图，完整 user_meta 保持不变。
-		"""
+	def to_model_list(self):
+		"""应用折叠线与推理回放断点；不修改落库 / 前端回放使用的原文。"""
 		from message_format import model_user_messages
 		state = self._compaction
-		if state is None or not state.active:
-			return model_user_messages(self.to_list(), raw_text=True)
-		import compaction
-		# 先折叠再序列化；Skill 正文沿用同一条折叠线，库内原文不变。
-		return model_user_messages(compaction.fold_view(
-			self.to_list(include_tool_results=True), state.prune_upto,
-		), prune_upto=state.prune_upto, raw_text=True)
+		folded = state is not None and state.active
+		messages = self.to_list(include_tool_results=folded)
+		remaining = self.reasoning_replay_cutoff
+		if remaining:
+			for message in messages:
+				if message['role'] != 'assistant':
+					continue
+				if has_response_reasoning(message.get('response_items')):
+					# 不能留下引用旧推理状态的同批 raw items；从正文和工具调用重建。
+					message.pop('response_items', None)
+				remaining -= 1
+				if not remaining:
+					break
+		prune_upto = 0
+		if folded:
+			import compaction
+			prune_upto = state.prune_upto
+			from image_policy import mark_folded_images
+			messages = compaction.fold_view(messages, prune_upto)
+			mark_folded_images(messages, prune_upto)
+		return model_user_messages(messages, prune_upto=prune_upto, raw_text=True)
 
 	def repair_unanswered_tool_calls(self, interrupted_note=None):
 		"""闭合历史中未收到 tool 响应的 tool_calls（幂等）。
@@ -230,3 +251,4 @@ class MessageSeq (object):
 		self._image_inputs.clear()
 		self._image_outputs.clear()
 		self._compaction = None
+		self.reasoning_replay_cutoff = 0

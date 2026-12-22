@@ -101,7 +101,7 @@ class Script:
         with self.lock:
             self.counts[key] += 1
             self.requests.append((key, deepcopy(seq.to_list()),
-                                  bool(getattr(seq, '_reasoning_replay_disabled', False))))
+                                  seq.reasoning_replay_cutoff))
             assert self.scripts.get(key), f'unexpected request: {key}'
             events = self.scripts[key].popleft()
         if callable(events):
@@ -152,8 +152,6 @@ def env(monkeypatch):
     monkeypatch.setattr(engine, 'prepare_prompt', lambda prompt, *a, **kw: prompt)
     monkeypatch.setattr(engine, 'model_config', lambda model: {'id': model})
     monkeypatch.setattr(engine.compaction, 'attach_validated', lambda *a, **kw: None)
-    monkeypatch.setattr(engine, '_plan_image_replay', lambda *a, **kw: None)
-    monkeypatch.setattr(engine, '_touch_image_replay', lambda *a, **kw: None)
     monkeypatch.setattr(engine, 'compute_cost_known', lambda *a, **kw: 0.0)
     monkeypatch.setattr(engine, 'clear_subagent_state', lambda *a, **kw: None)
     monkeypatch.setattr(engine, 'make_subagent_prompt',
@@ -266,16 +264,64 @@ def test_downgrade_does_not_erase_visible_reasoning_or_affinity(env):
     key = env.pending.get(first['id'])['prompt_cache_key']
     second = question(env.resume(first['id'], 'retry_without_reasoning'))
     saved = env.pending.get(second['id'])
-    assert saved['reasoning_replay_disabled'] is True
+    assert saved['reasoning_replay_cutoff'] == 0  # 只有中断草稿，没有历史 assistant
     assert saved['prompt_cache_key'] == key
     assert saved['model_retry']['outcome'].reasoning_items == []
     assert [a['value'] for a in second['retry_actions']] == ['retry', 'stop']
     env.resume(second['id'])
-    assert all(req[2] for req in script.requests[1:])
+    assert all(not m.get('response_items') for _, messages, _ in script.requests[1:]
+               for m in messages)
     last = env.store.messages[-1]
     assert last['reasoning_content'] == 'visible'
     assert last['content'] == 'partialtail'
 
+
+
+def test_retry_without_reasoning_preserves_post_cutoff_responses_replay(env):
+    from client import _responses_input
+    from reasoning_state import origin_for
+
+    config = {'id': 'offline', 'api_model': 'offline-upstream', 'api_type': 'responses',
+              'source_id': 7, 'reasoning_revision': 'r1'}
+    env.monkeypatch.setattr(engine, 'model_config', lambda model: config)
+    origin = origin_for(config)
+    counter = CountingTool()
+
+    def thinking_tool_round(call_id):
+        raw = [
+            {'type': 'reasoning', 'encrypted_content': call_id},
+            {'type': 'function_call', 'call_id': call_id, 'name': counter.name, 'arguments': '{}'},
+        ]
+        return [{'type': '_response_origin', 'origin': origin},
+                {'type': '_response_items', 'items': raw}, *tools((call_id, counter.name, {}))]
+
+    script = Script(root=[thinking_tool_round('old'), [rejected()],
+                          thinking_tool_round('new'), [rejected()], [rejected()], done()])
+    requests = []
+
+    def stream(seq, **kwargs):
+        requests.append(_responses_input(seq, target_origin=origin))
+        yield from script(seq, **kwargs)
+
+    events, _ = env.start(stream, Prompt(tools=[counter]))
+    first = question(events)
+    second = question(env.resume(first['id'], 'retry_without_reasoning'))
+    assert env.pending.get(second['id'])['reasoning_replay_cutoff'] == 1
+    assert 'retry_without_reasoning' in {a['value'] for a in second['retry_actions']}
+    third = question(env.resume(second['id']))
+    assert env.pending.get(third['id'])['reasoning_replay_cutoff'] == 1
+    env.resume(third['id'], 'retry_without_reasoning')
+
+    assert [[m['encrypted_content'] for m in items if m.get('type') == 'reasoning']
+            for items in requests] == [[], ['old'], [], ['new'], ['new'], []]
+    for items in requests[3:]:
+        assert [m['call_id'] for m in items if m.get('type') == 'function_call'] == ['old', 'new']
+        assert [m['call_id'] for m in items if m.get('type') == 'function_call_output'] == ['old', 'new']
+    assert counter.count == 2
+    # 独立回合从原始落库历史重建，不继承本次执行的断点。
+    restored = engine._restore_messages(env.store.messages)
+    assert [m['encrypted_content'] for m in _responses_input(restored, target_origin=origin)
+            if m.get('type') == 'reasoning'] == ['old', 'new']
 
 def test_stop_does_not_request_again_and_keeps_partial(env):
     script = Script(root=[[text('progress'), rejected()]])
@@ -523,15 +569,17 @@ def test_parallel_downgrade_scoped_to_selected_child(env):
     script = Script(**{
         'root': [tools(sub('a', 'A', 'read'), sub('b', 'B', 'read')), done('parent')],
         'child:A': [_barrier_events(barrier, [
+            *tools(('inner', 'count_once', {})),
+        ]), [
             {'type': '_reasoning_item', 'item': {'type': 'reasoning', 'encrypted_content': 'opaque'}},
             text('partial'), rejected(),
-        ]), done('tail')],
+        ], done('tail')],
         'child:B': [_barrier_events(barrier, done('B'))],
     })
-    events, _ = env.start(script)
+    events, _ = env.start(script, Prompt(tools=[SubagentTool(), CountingTool()]))
     env.resume(question(events)['id'], 'retry_without_reasoning')
-    assert [flag for key, _, flag in script.requests if key == 'child:A'] == [False, True]
-    assert not any(flag for key, _, flag in script.requests if key in ('root', 'child:B'))
+    assert [cutoff for key, _, cutoff in script.requests if key == 'child:A'] == [0, 0, 1]
+    assert not any(cutoff for key, _, cutoff in script.requests if key in ('root', 'child:B'))
 
 
 def test_close_at_subagent_question_saves_partial(env):

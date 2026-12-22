@@ -64,12 +64,13 @@ from client import (
 from message import MessageSeq
 from message_format import freeze_user_meta, reconcile_user_meta
 from .attachments import (AttachmentError, MAX_BATCH, local_path, register_attachments,
-                          resolve_attachments, preview_path)
+                          resolve_attachments, preview_path, read_media)
 from . import context_usage, tool_policy
 from tools import FOLD_CONTEXT_TOOL, VISUALIZE_TOOL
 import re
 import requests
 
+from media_files import audio_prefix, video_enabled
 from model_sources import (
     MODEL_ID_RE,
     ModelSourceError,
@@ -1886,8 +1887,23 @@ def _prepare_user_message(data, store, cid, skill_catalog, model):
         files, images = resolve_attachments(store, cid, data.get('attachment_ids', []))
     except (SkillError, AttachmentError, OSError, ValueError) as exc:
         return None, str(exc)
-    if images and not current_app.config['MODEL_SOURCE_STORE'].require(model).get('supports_vision', True):
-        return None, '当前模型不支持图片，请切换视觉模型后发送'
+    kinds = {file.get('media_kind') for file in files}
+    if images or kinds.intersection({'audio', 'video'}):
+        cfg = current_app.config['MODEL_SOURCE_STORE'].require(model)
+        if images and not cfg.get('supports_vision', True):
+            return None, '当前模型不支持图片，请切换视觉模型后发送'
+        if 'audio' in kinds and (cfg.get('api_type') != 'responses' or not cfg.get('supports_audio', False)):
+            return None, '当前模型不支持原生音频输入，请切换支持音频的 Responses 模型'
+        if 'video' in kinds and not video_enabled(cfg):
+            return None, '当前模型不支持视频和文件 API，请切换支持视频的 Responses 模型'
+        try:
+            for file in files:
+                if file.get('media_kind') in ('audio', 'video'):
+                    read_media(store, cid, file['id'], file['media_kind'])
+                    if file['media_kind'] == 'audio' and not cfg.get('supports_file_api'):
+                        audio_prefix(file['mime'], file['size'])
+        except ValueError as exc:
+            return None, str(exc)
     message = {
         'role': 'user', 'content': data.get('content', ''),
         'user_meta': freeze_user_meta(

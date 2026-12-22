@@ -172,6 +172,46 @@ def test_protocol_switch_failure_rolls_back_revision(store):
     assert store.require('claude')['reasoning_revision'] == cleared
 
 
+MEDIA = {'supports_file_api': True, 'supports_audio': True, 'supports_video': True}
+
+
+@pytest.mark.parametrize('field', MEDIA)
+def test_media_validate_type_and_protocol(store, field):
+    for invalid in (None, 0, 1, 'true'):
+        with pytest.raises(ModelSourceError, match=field):
+            store.create_source(source(models=[model(**{field: invalid})]))
+    with pytest.raises(ModelSourceError, match='responses'):
+        store.create_source(source(api_type='completion', models=[model(**{field: True})]))
+    assert store.list_sources() == []
+    conn = store.create_source(source())
+    patch = {field: True}
+    if field == 'supports_video':
+        patch['supports_file_api'] = True
+    before = store.update_model('claude', patch)
+    with pytest.raises(ModelSourceError, match='completion'):
+        store.update_source(conn['id'], {'api_type': 'completion'})
+    assert store.require('claude') == before
+    store.update_model('claude', dict.fromkeys(MEDIA, False))
+    store.update_source(conn['id'], {'api_type': 'completion'})
+    with pytest.raises(ModelSourceError, match='responses'):
+        store.update_model('claude', patch)
+
+
+def test_media_batch_and_video_dependency(store):
+    conn = store.create_source(source(models=[model(), model('media', **MEDIA)]))
+    assert all(store.require('claude')[key] is False for key in MEDIA)
+    with pytest.raises(ModelSourceError, match='File API'):
+        store.add_models(conn['id'], [model('audio', supports_audio=True), model('bad', supports_video=True)])
+    assert not store.contains('audio')
+    before = store.require('media')
+    with pytest.raises(ModelSourceError, match='File API'):
+        store.update_model('media', {'supports_file_api': False})
+    assert store.require('media') == before
+    changed = store.update_model('media', {'supports_video': False, 'supports_file_api': False})
+    assert changed['supports_audio'] is True
+    assert changed['supports_video'] is changed['supports_file_api'] is False
+
+
 def _old_database(path, legacy):
     with sqlite3.connect(path) as conn:
         if legacy:
@@ -229,6 +269,7 @@ def test_migration_and_restart_are_idempotent(tmp_path, legacy):
     _old_database(path, legacy)
     store = ModelSourceStore(path)
     first = store.require('old')
+    assert all(first[key] is False for key in MEDIA)
     assert first['reasoning_compatibility_group'] == ''
     assert_uuid(first['reasoning_revision'])
     assert first['endpoint'] == 'https://old.example/v1'
@@ -236,13 +277,13 @@ def test_migration_and_restart_are_idempotent(tmp_path, legacy):
     assert first['reasoning_profile'] == 'openai'
     assert first['max_output_tokens'] == (None if legacy else 512)
     # 显式用户配置在下一次初始化中也不能被覆盖。
-    store.update_model('old', {'reasoning_compatibility_group': '用户组'})
+    store.update_model('old', {'reasoning_compatibility_group': '用户组', **MEDIA})
     expected = store.require('old')
     for _ in range(2):
         reopened = ModelSourceStore(path)
         assert reopened.require('old') == expected
     with sqlite3.connect(path) as conn:
-        assert conn.execute('PRAGMA user_version').fetchone()[0] == 6
+        assert conn.execute('PRAGMA user_version').fetchone()[0] == 7
         assert conn.execute('SELECT COUNT(*) FROM model_connections').fetchone()[0] == 1
         assert conn.execute('SELECT COUNT(*) FROM models').fetchone()[0] == 1
 
@@ -268,7 +309,37 @@ def test_legacy_compat_view_creation_and_reuse(tmp_path, legacy):
     assert_uuid(new['reasoning_revision'])
     assert new['reasoning_revision'] != old_revision
     assert new['reasoning_compatibility_group'] == ''
+    assert all(new[key] is False for key in MEDIA)
     assert ModelSourceStore(path).require('new')['reasoning_revision'] == new['reasoning_revision']
+
+
+def test_v6_migration_and_compat_media(tmp_path):
+    path = tmp_path / 'v6.db'
+    _old_database(path, False)
+    with sqlite3.connect(path) as conn:
+        conn.executescript('''
+            ALTER TABLE models ADD COLUMN reasoning_compatibility_group TEXT NOT NULL DEFAULT '';
+            ALTER TABLE model_connections ADD COLUMN reasoning_revision TEXT NOT NULL DEFAULT '';
+            UPDATE model_connections SET reasoning_revision = 'keep';
+            PRAGMA user_version=6;
+        ''')
+    store = ModelSourceStore(path)
+    old = store.require('old')
+    assert old['reasoning_revision'] == 'keep'
+    assert all(old[key] is False for key in MEDIA)
+    with sqlite3.connect(path) as conn:
+        insert = '''INSERT INTO model_sources (
+            id, api_model, display_name, endpoint, api_type, context, reasoning_profile,
+            created_at, updated_at, supports_file_api, supports_audio, supports_video
+        ) VALUES ('media', 'media', 'media', 'https://view.example', ?, 8192, 'openai', 1, 2, ?, 1, 1)'''
+        for values in [('completion', 1), ('responses', 0)]:
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(insert, values)
+        conn.execute(insert, ('responses', 1))
+        assert conn.execute('''SELECT supports_file_api, supports_audio, supports_video
+                               FROM model_sources WHERE id = 'media' ''').fetchone() == (1, 1, 1)
+    saved = ModelSourceStore(path).require('media')
+    assert all(saved[key] is True for key in MEDIA)
 
 
 def snapshot(**patch):
@@ -369,21 +440,23 @@ def test_api_create_update_list_and_public_secrecy(store):
     app.register_blueprint(bp, url_prefix='/api')
     client = app.test_client()
     response = client.post('/api/model-sources', json=source(models=[model(
-        reasoning_compatibility_group='  初始组  ',
+        reasoning_compatibility_group='  初始组  ', **MEDIA,
     )]))
     assert response.status_code == 201
     created = response.get_json()['source']
     source_id = created['id']
     assert created['models'][0]['reasoning_compatibility_group'] == '初始组'
+    assert all(created['models'][0][key] is True for key in MEDIA)
+    assert client.patch('/api/models/claude', json={'supports_file_api': False}).status_code == 400
     revision = store.require('claude')['reasoning_revision']
     assert client.patch('/api/models/claude', json={
         'reasoning_compatibility_group': '公开组',
     }).get_json()['model']['reasoning_compatibility_group'] == '公开组'
     assert client.post(f'/api/model-sources/{source_id}/models', json={
-        'models': [model('added', reasoning_compatibility_group='公开组')],
+        'models': [model('added', reasoning_compatibility_group='公开组', supports_audio=True)],
     }).status_code == 201
     assert client.post('/api/models', json={
-        **model('flat-api', reasoning_compatibility_group='公开组'),
+        **model('flat-api', reasoning_compatibility_group='公开组', supports_file_api=True),
         'endpoint': 'https://proxy.example/v1', 'api_type': 'responses',
         'api_key': 'test-secret-not-for-snapshot',
     }).status_code == 201
@@ -397,6 +470,12 @@ def test_api_create_update_list_and_public_secrecy(store):
         payload = response.get_json()
         models = payload['models'] if 'models' in payload else payload['sources'][0]['models']
         assert {m['reasoning_compatibility_group'] for m in models} == {'公开组'}
+        by_id = {m['id']: m for m in models}
+        assert all(by_id['claude'][key] is True for key in MEDIA)
+        assert by_id['added']['supports_audio'] is True
+        assert by_id['added']['supports_file_api'] is False
+        assert by_id['flat-api']['supports_file_api'] is True
+        assert by_id['flat-api']['supports_video'] is False
     assert client.patch('/api/models/claude', json={
         'reasoning_compatibility_group': None,
     }).status_code == 400

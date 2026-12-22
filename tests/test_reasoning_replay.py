@@ -80,15 +80,41 @@ def test_replay_compatibility_on_real_responses_input(source, target, expected):
     assert seq.to_list(include_tool_results=True) == before
 
 
-def test_explicit_replay_disabled_rebuilds_without_changing_history():
+def test_cutoff_rebuilds_old_reasoning_without_changing_history():
     origin = origin_for(config())
     seq = history(origin)
+    plain = {'type': 'message', 'role': 'assistant', 'id': 'msg_plain', 'content': '无推理'}
+    seq.assistant('无推理', response_items=[plain], response_origin=origin)
+    seq.cut_reasoning_replay()
     before = deepcopy(seq.to_list(include_tool_results=True))
-    seq._reasoning_replay_disabled = True
-    assert_rebuilt(client._responses_input(seq, target_origin=origin))
+    replayed = client._responses_input(seq, target_origin=origin)
+    assert_rebuilt(replayed)
+    assert plain in replayed
     assert seq.to_list(include_tool_results=True) == before
-    seq._reasoning_replay_disabled = False
-    assert client._responses_input(seq, target_origin=origin)[1:4] == RAW
+    seq.assistant('新轮', response_items=[{'type': 'reasoning', 'encrypted_content': 'new'}],
+                  response_origin=origin)
+    replayed = client._responses_input(seq, target_origin=origin)
+    assert [item['encrypted_content'] for item in replayed if item.get('type') == 'reasoning'] == ['new']
+
+
+def test_fork_inherits_only_the_parent_cutoff():
+    from server.subagent import create_fork_seq
+
+    origin = origin_for(config())
+    parent = MessageSeq()
+    parent.assistant('旧轮', response_items=deepcopy(RAW), response_origin=origin)
+    parent.cut_reasoning_replay()
+    parent.assistant('正文', tool_calls=deepcopy(CALLS), response_items=deepcopy(RAW),
+                     response_origin=origin)
+    child, _ = create_fork_seq(parent, CALLS[0], task='offline')
+
+    def replay_count(seq):
+        return client._responses_input(seq, target_origin=origin).count(RAW[0])
+
+    assert replay_count(parent) == replay_count(child) == 1
+    child.cut_reasoning_replay()
+    assert replay_count(child) == 0
+    assert replay_count(parent) == 1
 
 
 def test_chat_api_messages_never_leak_internal_response_state():

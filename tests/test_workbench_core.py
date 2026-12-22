@@ -450,6 +450,163 @@ def test_image_upload_real_multimodal_no_client_path_auth(env, monkeypatch, text
     assert env.store.get(env.cid)['messages'][0]['image_inputs'] == saved[0]['image_inputs']
 
 
+@pytest.fixture
+def media(env, monkeypatch):
+    from contextlib import nullcontext
+    env.models.create({'id': 'media', 'api_model': 'media', 'display_name': '媒体',
+                       'endpoint': 'https://offline.invalid/prefix/v1/responses?test=1',
+                       'api_type': 'responses', 'api_key': 'offline', 'context': 4096,
+                       'supports_file_api': True, 'supports_video': True, 'supports_audio': True})
+    calls = []
+
+    def post(url, **kw):
+        calls.append((url, kw))
+        if '/files?' in url:
+            assert kw['data'] == {'purpose': 'user_data'}
+            assert 'Content-Type' not in kw['headers']
+            body = {'id': 'file-' + str(len(calls))}
+        else:
+            assert '/responses?' in url
+            body = {'output': [{'type': 'video_read_call', 'execution': 'server'},
+                               {'type': 'message', 'content': [{'type': 'output_text', 'text': '00:03 转场'}]}]}
+        return nullcontext(SimpleNamespace(status_code=200, json=lambda: body))
+    monkeypatch.setattr(requests, 'post', post)
+    return env.models.require('media'), calls
+
+
+def test_image_fold_boundary_and_file_reuse(env, media):
+    import base64
+    import artifacts
+    cfg, calls = media
+    path = env.root / 'full.png'
+    Image.new('RGB', (2500, 1000), 'navy').save(path)
+    img = artifacts.store_image_artifact(str(path), cwd=str(env.root))
+    seq = MessageSeq()
+    seq.append('system', 'sys')
+    seq.user('old', image_inputs=[img])
+    seq.append('tool', 'read', tool_call_id='t', image_inputs=[img])
+    seq._image_demotions = {img['id'] + '#0': 'text', img['id'] + '#1': 'thumb'}
+    before = deepcopy(seq.to_list())
+
+    def images(cfg):
+        return [p for m in client._responses_input(seq, cfg=cfg) if isinstance(m.get('content'), list)
+                for p in m['content'] if p['type'] == 'input_image']
+
+    def width(part):
+        data = base64.b64decode(part['image_url'].split(',', 1)[1])
+        with Image.open(io.BytesIO(data)) as im:
+            return im.width
+
+    assert width(images({})[0]) == 1568
+    assert not calls
+    assert images(cfg) == [{'type': 'input_image', 'file_id': 'file-1', 'detail': 'high'}]
+    assert calls[0][0] == 'https://offline.invalid/prefix/v1/files?test=1'
+    assert calls[0][1]['files']['file'][1] == path.read_bytes()
+    seq.set_compaction(compaction.CompactionState(1, 'test'))
+    old, current = images(cfg)
+    assert width(old) == 768 and current['file_id'] == 'file-1'
+    assert [width(part) for part in images({})] == [768, 1568]
+    seq.set_compaction(None)
+    assert images(cfg)[0]['file_id'] == 'file-1' and len(calls) == 1
+    assert images(dict(cfg, api_key='rotated'))[0]['file_id'] == 'file-2'
+    assert seq.to_list() == before
+
+
+def test_audio_chat_inline_files_and_authorization(env, media, monkeypatch):
+    import base64
+    import wave
+    import media_files
+    cfg, calls = media
+    path = env.root / 'sound.wav'
+    with wave.open(str(path), 'wb') as sound:
+        sound.setparams((1, 2, 24000, 0, 'NONE', ''))
+        sound.writeframes(bytes(2400))
+    item, = attachments.register_attachments(env.store, env.conv, paths=[str(path)])
+    args = {'attachment_ids': [item['id']]}
+    assert env.http.post('/api/chat', json=payload(env, **args)).status_code == 400
+    views = []
+
+    def model(seq, **kwargs):
+        for profile in (dict(cfg, supports_file_api=False), cfg):
+            views.append(client._responses_input(seq, cfg=profile)[-1]['content'][-1])
+        assert '_audio_ids' not in client.api_messages(seq)[-1]
+        seq.set_compaction(compaction.CompactionState(1, 'test'))
+        assert isinstance(client._responses_input(seq, cfg=cfg)[-1]['content'], str)
+        yield from done(seq, **kwargs)
+    monkeypatch.setattr(engine, 'stream_completions', model)
+    response = env.http.post('/api/chat', json=payload(env, model='media', **args))
+    assert response.status_code == 200
+    assert not any(e.get('type') == 'error' for e in events(response))
+    assert views == [{'type': 'input_audio', 'audio_url': 'data:audio/wav;base64,' +
+                      base64.b64encode(path.read_bytes()).decode('ascii')},
+                     {'type': 'input_audio', 'file_id': 'file-1'}]
+    assert len(calls) == 1
+    assert 'base64,' not in json.dumps(env.store.get(env.cid)['messages'])
+    with pytest.raises(ValueError):
+        media_files.audio_prefix('audio/wav', 38 * 1024 * 1024)
+    path.write_bytes(bytes(path.stat().st_size))
+    with pytest.raises(attachments.AttachmentError):
+        attachments.read_media(env.store, env.cid, item['id'], 'audio')
+
+
+def test_hosted_video_isolated_from_agent(env, media):
+    cfg, calls = media
+    path = env.root / 'clip.mp4'
+    path.write_bytes(b'\x00\x00\x00\x18ftypmp42' + bytes(12))
+    item, = attachments.register_attachments(env.store, env.conv, paths=[str(path)])
+    data = {'attachment_ids': [item['id']], 'content': '分析视频'}
+    user, error = api._prepare_user_message(data, env.store, env.cid, None, 'media')
+    assert not error
+    seq = engine._restore_messages([user])
+    assert item['id'] in client._responses_input(seq, cfg=cfg)[0]['content']
+    assert engine.prepare_prompt(Prompt(), 'offline').get_tool_by_name('read_video') is None
+    tool = engine.prepare_prompt(Prompt(), 'media').get_tool_by_name('read_video')
+    assert tool and tool.main_scope_only
+    kwargs = {'__model__': 'media', '__state_store__': env.store}
+    with pytest.raises(attachments.AttachmentError):
+        tool.execute(item['id'], '分析', __conversation_id__='other', **kwargs)
+    with pytest.raises(attachments.AttachmentError):
+        tool.execute(str(path), '分析', __conversation_id__=env.cid, **kwargs)
+    assert not calls
+    result = tool.execute(item['id'], '分析', __conversation_id__=env.cid, **kwargs)
+    assert result['analysis'] == '00:03 转场'
+    assert len(calls) == 2 and calls[0][1]['files']['file'][1] == path.read_bytes()
+    request = calls[1][1]['json']
+    assert request['tools'] == [{'type': 'video_read', 'execution': 'server'}]
+    assert request['input'][0]['content'][0] == {
+        'type': 'input_video_reference', 'execution': 'server', 'file_id': 'file-1'}
+    assert len(request['input']) == 1 and 'base64' not in json.dumps(request)
+
+
+def test_concurrent_media_upload_cache_and_failures(media, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import media_files
+    cfg, _ = media
+    counter = []
+    gate = threading.Barrier(4)
+
+    def upload(*args):
+        counter.append(1)
+        time.sleep(0.02)
+        return 'file-test', 120
+    monkeypatch.setattr(media_files, '_upload', upload)
+
+    def send():
+        gate.wait(timeout=3)
+        return media_files.file_id(cfg, b'test', 'video/mp4', 'clip.mp4')
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = [pool.submit(send) for _ in range(4)]
+        assert [f.result(timeout=5) for f in results] == ['file-test'] * 4
+    assert len(counter) == 1
+    media_files.file_id(dict(cfg, source_id=999), b'test', 'video/mp4', 'clip.mp4')
+    assert len(counter) == 2
+    with pytest.raises(RuntimeError):
+        with monkeypatch.context() as patch:
+            patch.setattr(media_files, '_upload', lambda *args: (_ for _ in ()).throw(RuntimeError('413')))
+            media_files.file_id(cfg, b'failed', 'video/mp4', 'clip.mp4')
+    assert media_files.file_id(cfg, b'failed', 'video/mp4', 'clip.mp4') == 'file-test'
+
+
 def test_context_snapshot_bytes_and_no_hidden_reasoning(env, monkeypatch, text_adapter):
     env.store.save_messages(env.cid, [{'role': 'user', 'content': 'previous'},
                                      {'role': 'assistant', 'content': 'answer', 'reasoning_content': 'HIDDEN THINKING'}])

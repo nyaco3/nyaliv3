@@ -58,7 +58,14 @@ def user_xml(content: str, meta=None, *, folded=False, raw_text=False) -> str:
                 continue
             attrs = ' path="' + escape(str(file.get('path') or ''), quote=True) + '"'
             attrs += ' name="' + escape(str(file.get('name') or ''), quote=True) + '"'
-            text = file.get('content') if file.get('inline') else '（附件引用；需要时读取该路径）'
+            if file.get('media_kind') in ('audio', 'video'):
+                attrs += ' attachment_id="' + escape(str(file.get('id') or ''), quote=True) + '"'
+                if file['media_kind'] == 'video':
+                    text = '（视频附件；使用 read_video 并传入 attachment_id 读取）'
+                else:
+                    text = '（音频附件；作为原生音频输入提供）' if not folded else '（音频输入已按上下文折叠）'
+            else:
+                text = file.get('content') if file.get('inline') else '（附件引用；需要时读取该路径）'
             parts.append('<file' + attrs + '>' + escape(str(text or ''), quote=False) + '</file>')
     return '\n'.join([*parts, '</user>'])
 
@@ -69,9 +76,17 @@ def model_user_messages(messages, *, prune_upto=0, raw_text=False):
     for raw in messages:
         message = dict(raw)
         meta = message.pop('user_meta', None)
+        message.pop('_audio_ids', None)
         if message.get('role') == 'user':
+            folded = index < prune_upto
             message['content'] = user_xml(message.get('content') or '', meta,
-                                          folded=index < prune_upto, raw_text=raw_text)
+                                          folded=folded, raw_text=raw_text)
+            if not folded and valid_meta(meta):
+                audio_ids = [file['id'] for file in meta.get('files') or []
+                             if isinstance(file, dict) and file.get('media_kind') == 'audio'
+                             and isinstance(file.get('id'), str) and file['id']]
+                if audio_ids:
+                    message['_audio_ids'] = audio_ids
         if message.get('role') != 'system':
             index += 1
         result.append(message)

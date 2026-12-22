@@ -4224,6 +4224,26 @@
     else sourceUI.submit.textContent = `添加 ${cards.length} 个模型`;
   }
 
+  const responsesCapabilities = {
+    supports_image_generation: "支持图片生成",
+    supports_file_api: "支持 File API",
+    supports_audio: "音频输入",
+    supports_video: "视频输入",
+  };
+
+  function syncSourceCapabilities(card) {
+    const responses = sourceUI.form.elements.namedItem("api_type").value === "responses";
+    const fileApi = card.querySelector('[data-field="supports_file_api"]');
+    for (const key of Object.keys(responsesCapabilities)) {
+      const input = card.querySelector(`[data-field="${key}"]`);
+      input.disabled = !responses || (key === "supports_video" && !fileApi.checked);
+      if (input.disabled) input.checked = false;
+    }
+    card.querySelector(".source-capability-hint").textContent = responses
+      ? "视频输入需要 File API。启用后，未折叠的原图和音频会上传至当前供应商，视频在分析时上传。"
+      : "图片生成、File API、音频和视频输入仅支持 Responses。";
+  }
+
   function addSourceModelCard(values = {}, focus = false) {
     const count = sourceUI.cards.querySelectorAll(".source-model-card").length;
     if (count >= MAX_SOURCE_MODELS) {
@@ -4302,13 +4322,18 @@
     visionLabel.append(vision, el("span", null, "支持图片视觉"));
     card.appendChild(visionLabel);
 
-    const imageGenerationLabel = el("label", "source-vision-toggle");
-    const imageGeneration = el("input");
-    imageGeneration.type = "checkbox";
-    imageGeneration.dataset.field = "supports_image_generation";
-    imageGeneration.checked = values.supports_image_generation === true || values.supports_image_generation === "true";
-    imageGenerationLabel.append(imageGeneration, el("span", null, "支持图片生成"));
-    card.appendChild(imageGenerationLabel);
+    for (const [key, text] of Object.entries(responsesCapabilities)) {
+      const label = el("label", "source-vision-toggle");
+      const input = el("input");
+      input.type = "checkbox";
+      input.dataset.field = key;
+      if (key === "supports_file_api") {
+        input.addEventListener("change", () => syncSourceCapabilities(card));
+      }
+      label.append(input, el("span", null, text));
+      card.appendChild(label);
+    }
+    card.appendChild(el("div", "source-field source-capability-hint"));
 
     const price = el("details", "source-price");
     const summary = el("summary", null, "定价（可选 · 元 / 百万 tokens）");
@@ -4333,6 +4358,7 @@
         else input.value = String(value);
       }
     });
+    syncSourceCapabilities(card);
     localId.input.addEventListener("input", clearDuplicateIdValidity);
     sourceUI.cards.appendChild(card);
     updateSourceModelCards();
@@ -4413,6 +4439,7 @@
   }
 
   function setSharedFieldsDisabled(disabled) {
+    sourceUI.form.elements.namedItem("api_type").querySelector('option[value="completion"]').disabled = false;
     sourceUI.createFields.querySelectorAll("input, select").forEach((control) => {
       control.disabled = disabled;
     });
@@ -4420,6 +4447,8 @@
 
   /* 渲染「当前归属连接源」摘要（追加模型 / 编辑模型时展示） */
   function renderSourceSummary(source) {
+    // 追加和编辑模型时共享字段已隐藏，依赖判断仍须使用所属连接的真实协议。
+    sourceUI.form.elements.namedItem("api_type").value = source.api_type;
     sourceUI.appendSummary.hidden = false;
     sourceUI.appendSummary.textContent = "";
     const title = el("strong", null, source.name || String(source.id));
@@ -4501,6 +4530,11 @@
     sourceUI.newMode.hidden = false;
     sourceUI.formTitle.textContent = "编辑连接源";
     sourceUI.formHint.textContent = `#${source.id} · ${(source.models || []).length} 个模型共用此连接`;
+    if (source.api_type === "responses" && (source.models || []).some((model) =>
+      Object.keys(responsesCapabilities).some((key) => model[key] === true))) {
+      fields.namedItem("api_type").querySelector('option[value="completion"]').disabled = true;
+      sourceUI.formHint.textContent += " · 切换协议前请先关闭模型的图片生成、File API、音频和视频输入。";
+    }
     // 清空模型卡片：隐藏的必填项仍参与约束校验，留着会让 reportValidity 静默失败
     sourceUI.cards.textContent = "";
     clearDuplicateIdValidity();
@@ -4535,6 +4569,9 @@
       reasoning_compatibility_group: model.reasoning_compatibility_group || "",
       supports_vision: model.supports_vision === true,
       supports_image_generation: model.supports_image_generation === true,
+      supports_file_api: model.supports_file_api === true,
+      supports_audio: model.supports_audio === true,
+      supports_video: model.supports_video === true,
       price_hit: model.price ? price.hit : "",
       price_miss: model.price ? price.miss : "",
       price_out: model.price ? price.out : "",
@@ -4594,6 +4631,9 @@
         reasoning_compatibility_group: String(values.reasoning_compatibility_group || "").trim(),
         supports_vision: values.supports_vision === true,
         supports_image_generation: values.supports_image_generation === true,
+        supports_file_api: values.supports_file_api === true,
+        supports_audio: values.supports_audio === true,
+        supports_video: values.supports_video === true,
         price: hasPrice ? price : null,
       };
     });
@@ -4787,6 +4827,9 @@
   }
 
   resetSourceModelCards();
+  sourceUI.form.elements.namedItem("api_type").addEventListener("change", () => {
+    sourceUI.cards.querySelectorAll(".source-model-card").forEach(syncSourceCapabilities);
+  });
   sourceUI.form.addEventListener("submit", submitModelSource);
   skillUI.form.addEventListener("submit", installSkill);
   sourceUI.tabs.forEach((tab, index) => {

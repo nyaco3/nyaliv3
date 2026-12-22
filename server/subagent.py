@@ -258,6 +258,7 @@ def make_subagent_prompt(
     parent_view.enable_document_conversion = CONVERT_TO_MARKDOWN_TOOL.name in names
     # 浏览器仅主代理可用，避免构建 system 时再次注入已过滤工具及使用指引。
     parent_view.enable_browser = False
+    parent_view.enable_read_video = False  # 主会话授权附件工具不得被自动重新注入。
     # fold_context 永远不给子代理；visualize 不在子工具集时（read）其说明也要移除。
     dropped_guides = {CONTEXT_FOLD_SYSTEM_GUIDE}
     if VISUALIZE_TOOL.name not in names:
@@ -643,7 +644,7 @@ def create_fork_seq(
     )
 
     seq = MessageSeq()
-    seq._reasoning_replay_disabled = bool(getattr(parent_seq, '_reasoning_replay_disabled', False))
+    seq.reasoning_replay_cutoff = parent_seq.reasoning_replay_cutoff
     for m in messages:
         seq.append(
             m['role'],

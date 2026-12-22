@@ -150,17 +150,18 @@ app = create_app()
 ### 模型源 API
 
 运行时配置来自 `server/model_sources.db`，由根目录 `model_sources.py` 读写。数据库
-schema v4 使用两级结构：`model_connections` 保存连接名称、endpoint、协议、provider
+schema v7 使用两级结构：`model_connections` 保存连接名称、endpoint、协议、provider
 与 API Key，`models` 保存模型参数并通过 `connection_id` 外键关联连接源（删除连接源时
 数据库执行 `ON DELETE CASCADE`）。`models.supports_vision` 标记模型是否支持图片视觉，
 `models.supports_image_generation` 标记 Responses 模型是否支持原生图片生成。
-所有连接均启用 `PRAGMA foreign_keys=ON`，`PRAGMA user_version=4`。
+v7 新增三个模型级布尔字段：`supports_file_api`、`supports_audio`、`supports_video`，旧模型和新模型均默认关闭。仅 Responses 可开启，视频必须同时启用 File API；音频允许独立开启。
+所有连接均启用 `PRAGMA foreign_keys=ON`，`PRAGMA user_version=7`。
 
 首次打开旧版 `model_sources` 单表数据库时，会在单事务内按
 `endpoint + api_type + api_key + provider` 自动分组迁移；v2 两级数据库则原地增加
 `supports_vision` 列，v3 数据库再原地增加 `supports_image_generation`。迁移时 DeepSeek V4 Flash
 （含 Zen 免费版）与 Pro 设为不支持视觉，其他已有模型设为支持；图片生成默认关闭，仅为已验证的
-`gpt-5.6-luna` 回填开启。任一步失败均回滚。空库直接建立 v4 schema。
+`gpt-5.6-luna` 回填开启。任一步失败均回滚。空库经同一初始化事务建立 v7 schema。
 
 所有公开响应都不会返回 `api_key`，仅提供 `has_api_key`。
 
@@ -234,8 +235,7 @@ schema v4 使用两级结构：`model_connections` 保存连接名称、endpoint
 - `api_key` 省略或传空串 = **保持已保存的 Key 不变**（Key 永不回显，前端也无法回填）；
   只有 `clear_api_key: true` 才会清空凭据。
 - 改后的 `endpoint + api_type + api_key + provider` 与其他连接源重复 → 409。
-- 协议从 `responses` 改为 `completion` 时，若源下仍有 `supports_image_generation`
-  为真的模型 → 400；协议切换会把模型的默认 `reasoning_profile` 同步为新协议默认值
+- 协议从 `responses` 改为 `completion` 时，若源下仍有模型开启图片生成、File API、音频或视频输入，返回 400；协议切换会把模型的默认 `reasoning_profile` 同步为新协议默认值
   （内置 `deepseek` 档保持不动）。
 - 连接源不存在 → 404。
 
@@ -251,7 +251,7 @@ schema v4 使用两级结构：`model_connections` 保存连接名称、endpoint
 - `POST /api/models`：保留旧扁平创建契约，并精确复用
   `endpoint + api_type + api_key + provider` 相同的连接；缺少连接名称时按 endpoint host 推导。
 - `PATCH /api/models/<id>`：部分更新单个模型，可改 `display_name` / `api_model` /
-  `context` / `supports_vision` / `supports_image_generation` / `max_output_tokens` / `price`
+  `context` / `supports_vision` / `supports_image_generation` / `supports_file_api` / `supports_audio` / `supports_video` / `max_output_tokens` / `price`
   （`price` 传 `null` 清空定价；`max_output_tokens` 为 1~1000000 的整数，传 `null` 表示不显式下发，
   沿用上游/代理默认值；responses 协议下发 `max_output_tokens`，completion 协议下发 `max_tokens`。
   该上限包含思考 token，Claude max 档建议显式调高）。
@@ -372,7 +372,7 @@ Web 分支使用 `POST /api/conversations/<id>/branch?window=1`，提交 `messag
 - **旧检查点兼容**：v1（按回合）检查点的 `prune_upto` 语义不变，直接可用，下次写入升级为 v2。
 - **缓存**：折叠改写旧前缀，Prompt Cache 在折叠线之后失效一次；下一条 user 消息到来时，原当前
   回合里已折叠的轮会开始移除思考，前缀会再变一次。因此只在用户 / 模型显式触发时折叠。
-- 图片（`image_inputs`）不参与折叠，仍由 `image_policy` 管理；子代理（独立 seq，不落库）不挂载折叠线。
+- 折叠线之前的图片内联缩略版（长边≤768）；音频只保留附件描述。未折叠区不再按缓存冷热、数量或请求体积降档，旧 `image_replay` 状态不再读取。撤销折叠时从原件重新构造。fork 继承主对话折叠视图。
 - 折叠后旧工具输出无法回看，只能重新执行对应工具；模型工具的 System 说明要求先把结论写进正文。
 
 #### `GET /api/conversations/<id>/compact`
@@ -626,6 +626,15 @@ Artifact：Responses 使用 `input_text` / `input_image`，Chat Completions 使�
 之间切换；切换到不支持视觉的模型时保留 Artifact 引用但不发送图片。图片 token 随主对话
 请求统一统计。网络下载限制 20 MB，并拒绝本机、内网和保留地址。
 
+未折叠图片在无 File API 时沿用长边≤1568 的内联副本；支持 File API 时上传校验过的原图，以 `input_image.file_id` 和 `detail=high` 引用。供应商可能自行缩放。未折叠历史图片也会发给当前视觉模型的供应商；无 File API 时多图仍可能触发网关 413。
+
+### 音视频与 Files API
+
+沿用会话附件入口、授权 ID 和上传限制（单文件 20 MiB，单批 50 MiB）。新音视频在登记时冻结大小和内容哈希，发送时重新核对；旧普通附件不会追溯转换。音频支持 WAV、MP3、M4A、WebM、Ogg 容器，不直接解码裸 PCM。无 File API 时使用 `input_audio.audio_url`（单个 data URL ≤50 MiB）；有则用 `input_audio.file_id`。模型切换到不支持音频时不发送音频字节。
+
+视频仅主代理可用 `read_video(attachment_id, prompt)`：执行时校验会话授权，独立非流式 Responses 请求仅声明 `video_read`，引用和工具一律 `execution=server`。主对话仅收到文字分析，不回放视频帧或音轨。无客户端模式，不依赖 FFmpeg；独立请求由供应商另行计费。视频时长、编码和解码限制由供应商检查。
+
+上传使用同一连接的 `/files`（`purpose=user_data`）。进程内按连接、凭据、MIME 和内容哈希合并并发上传，最多缓存 512 个引用、30 分钟，重启后可重新上传。缓存过期、删除会话或关闭开关不会删除供应商已接收的文件；远端保留期由供应商决定。
 ### 图片生成
 
 场景默认允许图片生成；角色可用 `enable_image_generation = False` 关闭。只有模型配置
@@ -668,7 +677,7 @@ Artifact：Responses 使用 `input_text` / `input_image`，Chat Completions 使�
 
 fork 的首次请求 = 主代理上一次请求的完整输入 + 本轮 assistant + 同轮已执行的工具结果 +
 分叉点。为保证前缀逐字节一致，fork 继承：system 原文、tools、模型、推理强度、Prompt Cache
-路由键、上下文折叠线（`compaction`）、图片回放档位（`image_policy`，复制到 fork 的隔离状态键）。
+路由键、上下文折叠线（`compaction`）和附件快照。图片回放档位由折叠线直接决定，无需单独持久化。
 
 ```
 主代理 seq                                   fork seq

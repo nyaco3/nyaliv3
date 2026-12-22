@@ -96,7 +96,7 @@ class ChildRun:
             'outcome': copy.deepcopy(outcome),
             'model': self.model, 'effort': self.effort, 'thinking': self.thinking,
             'prompt_cache_key': getattr(seq, '_prompt_cache_key', None),
-            'reasoning_replay_disabled': bool(getattr(seq, '_reasoning_replay_disabled', False)),
+            'reasoning_replay_cutoff': seq.reasoning_replay_cutoff,
         }
         with self._lock:
             self.checkpoint = checkpoint

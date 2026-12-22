@@ -13,8 +13,9 @@ from datetime import datetime, timezone
 import requests
 from requests.adapters import BaseAdapter, HTTPAdapter
 
-from artifacts import replay_data_url
-from image_policy import KIND_DUP, TIER_TEXT, TIER_THUMB, ReplayCursor
+import media_files
+from artifacts import original_image, replay_data_url
+from image_policy import KIND_DUP, TIER_THUMB, ReplayCursor
 from model_sources import build_endpoint, get_default_model_source_store
 from reasoning_state import compatible as reasoning_compatible, origin_for
 
@@ -705,56 +706,29 @@ def _image_duplicate_text(image):
     return f'[该图片与上文已读取的图片内容相同，已省略重复发送：{label}。请参照上文对应的图片。]'
 
 
-def _image_demoted_text(image):
-    """旧图被 image_policy 降为文本占位：告知模型原文件位置，可自行重新读取。"""
-    label = str(image.get('label') or image.get('path') or '未知图片')
-    path = str(image.get('path') or '')
-    where = f'原图仍保存在 {path}；' if path else ''
-    return (
-        f'[该历史图片已从上下文回放中移除（控制请求体积）：{label}。{where}'
-        '若后续仍需查看，请重新调用 read_image 读取。]'
-    )
-
-
-def _replay_image_entries(images, cursor):
-    """历史图片 → 回放条目 ``[('image'|'thumb', data_url) | ('text', 占位文本)]``。
-
-    ``cursor`` 是跨消息共享的 ``image_policy.ReplayCursor``，负责：
-
-    - 去重：同一内容只在其**首次 full 出现**处发送图片，之后的重复读取降级为文本。
-      是否降级只取决于「它之前出现过什么」，追加新消息不会改动旧前缀，
-      因此不影响 Prompt Cache 的逐字节前缀命中。
-    - 按档：``image_policy`` 持久化的降级决策（thumb 缩略 / text 占位）。
-    - 大图发送缩放副本（见 ``artifacts.replay_data_url``）。
-    - 整段历史的每张图都会在此重建。若任意一张（文件被删 / 被覆盖 / 工作目录
-      迁移）失败，请求将在组装阶段中断且每轮复现，会话被永久锁死。故一律降级为
-      文本占位，且失效图不计入去重集合，保证对话始终可继续。
-    """
+def _replay_image_entries(images, cursor, cfg=None):
+    """折叠区始终内联缩略图，其他图片优先使用原图的 Files API 引用。"""
     entries = []
     for image in images:
-        _key, kind = cursor.decide(image)
+        kind = cursor.decide(image)
         if kind == KIND_DUP:
             entries.append(('text', _image_duplicate_text(image)))
             continue
-        if kind == TIER_TEXT:
-            entries.append(('text', _image_demoted_text(image)))
-            continue
+        upload = kind != TIER_THUMB and cfg and cfg.get('supports_file_api')
         try:
-            url = replay_data_url(image, 'thumb' if kind == TIER_THUMB else 'full')
+            value = original_image(image) if upload else replay_data_url(image, kind)
         except Exception as exc:
+            # 已失效的本地文件不能锁死整个会话；网络失败则必须显式上报。
             entries.append(('text', _image_unavailable_text(image, exc)))
             continue
+        if upload:
+            value = media_files.file_id(cfg, *value)
         if kind == TIER_THUMB:
-            entries.append(('thumb', url))
+            entries.append(('thumb', value))
         else:
             cursor.mark_full(image)
-            entries.append(('image', url))
+            entries.append(('file' if upload else 'image', value))
     return entries
-
-
-def _replay_cursor(message_seq):
-    """每次组装请求新建游标；降级决策取自引擎挂在 seq 上的 image_policy 状态。"""
-    return ReplayCursor(getattr(message_seq, '_image_demotions', None))
 
 
 def _model_messages(message_seq, *, ultra=False):
@@ -784,7 +758,7 @@ def _model_messages(message_seq, *, ultra=False):
         origin = getattr(message_seq, '_context_target_origin', None)
         for raw in messages:
             item = dict(raw)
-            if cfg.get('api_type') != 'responses' or getattr(message_seq, '_reasoning_replay_disabled', False) or not reasoning_compatible(item.get('response_origin'), origin):
+            if cfg.get('api_type') != 'responses' or not reasoning_compatible(item.get('response_origin'), origin):
                 item.pop('response_items', None)
             if cfg.get('api_type') == 'responses':
                 item.pop('reasoning_content', None)
@@ -800,7 +774,7 @@ def _model_messages(message_seq, *, ultra=False):
 def api_messages(message_seq, include_images=True, *, ultra=False):
     messages = []
     deferred_tool_images = []
-    cursor = _replay_cursor(message_seq)
+    cursor = ReplayCursor()
 
     def append_images(images):
         for kind, value in _replay_image_entries(images, cursor):
@@ -824,10 +798,12 @@ def api_messages(message_seq, include_images=True, *, ultra=False):
         message = dict(raw)
         # 内部回放状态与展示字段不能成为 Chat Completions 消息字段。
         for field in ('response_items', 'response_origin', 'reasoning_summary',
-                      'image_outputs', 'timing', 'tool_results', 'user_meta'):
+                      'image_outputs', 'timing', 'tool_results', 'user_meta', '_audio_ids'):
             message.pop(field, None)
         images = message.pop('image_inputs', None) or []
         role = message.get('role')
+        if raw.get('_audio_ids'):
+            message['content'] += '\n[当前模型不支持原生音频，未发送音频数据。]'
         # 同一 assistant 轮的全部 tool 结果必须连续紧随 tool_calls；若在中间
         # 插入 user(image)，Anthropic 等上游会判定后续 tool_result 未紧邻而拒绝。
         if role != 'tool' and deferred_tool_images:
@@ -1137,24 +1113,56 @@ def _response_tools(tools) -> list[dict] | None:
     return result or None
 
 
-def _responses_input(message_seq, include_images=True, *, target_origin=None, ultra=False) -> list[dict]:
+def _responses_input(message_seq, include_images=True, *, target_origin=None, ultra=False, cfg=None) -> list[dict]:
     """构造请求级回放视图：未知/不兼容来源及用户禁用时从正文和工具调用重建。
 
     原始消息与密文不修改；来源元数据永不发送上游。
     """
     result: list[dict] = []
     deferred_tool_images: list[dict] = []
-    cursor = _replay_cursor(message_seq)
+    cursor = ReplayCursor()
+    cfg = cfg or {}
+    inline_size = 0
+
+    def count_inline(url):
+        nonlocal inline_size
+        if url.startswith('data:'):
+            inline_size += len(url)
+            if inline_size >= media_files.INLINE_LIMIT:
+                raise ValueError('内联媒体总量达到 512 MiB，请先折叠历史或启用 File API')
+
+    def user_content(message):
+        text = message.get('content') or ''
+        ids = message.get('_audio_ids')
+        if not ids:
+            return text
+        if not cfg.get('supports_audio'):
+            return text + '\n[当前模型不支持原生音频，未发送音频数据。]'
+        from server.attachments import AttachmentError, read_media
+        store, cid = getattr(message_seq, '_media_scope', (None, None))
+        content = [{'type': 'input_text', 'text': text}]
+        for aid in ids:
+            try:
+                item, data = read_media(store, cid, aid, 'audio')
+            except AttachmentError as exc:
+                content.append({'type': 'input_text', 'text': f'[历史音频不可用：{exc}]'})
+                continue
+            part = media_files.audio_part(cfg, item, data)
+            count_inline(part.get('audio_url', ''))
+            content.append(part)
+        return content
 
     def append_images(images: list[dict]) -> None:
         # 去重 / 分档 / 缩放 / 失效降级规则与 api_messages 完全一致（共用 _replay_image_entries）。
-        for kind, value in _replay_image_entries(images, cursor):
+        for kind, value in _replay_image_entries(images, cursor, cfg):
             if kind == 'text':
                 result.append({
                     'role': 'user',
                     'content': [{'type': 'input_text', 'text': value}],
                 })
                 continue
+            if kind != 'file':
+                count_inline(value)
             result.append({
                 'role': 'user',
                 'content': [
@@ -1162,7 +1170,8 @@ def _responses_input(message_seq, include_images=True, *, target_origin=None, ul
                         'type': 'input_text',
                         'text': _IMAGE_THUMB_PROMPT if kind == 'thumb' else _IMAGE_REPLAY_PROMPT,
                     },
-                    {'type': 'input_image', 'image_url': value},
+                    {'type': 'input_image', 'file_id': value, 'detail': 'high'}
+                    if kind == 'file' else {'type': 'input_image', 'image_url': value},
                 ],
             })
 
@@ -1176,11 +1185,11 @@ def _responses_input(message_seq, include_images=True, *, target_origin=None, ul
             append_images(deferred_tool_images)
             deferred_tool_images.clear()
         if role in ('system', 'user'):
-            result.append({'role': role, 'content': m.get('content') or ''})
+            content = user_content(m) if role == 'user' else m.get('content') or ''
+            result.append({'role': role, 'content': content})
         elif role == 'assistant':
             raw_items = m.get('response_items')
             if (isinstance(raw_items, list) and raw_items
-                    and not getattr(message_seq, '_reasoning_replay_disabled', False)
                     and reasoning_compatible(m.get('response_origin'), target_origin)):
                 result.extend(raw_items)
             else:
@@ -1332,6 +1341,34 @@ def generate_image(
     raise RuntimeError('图片生成响应中没有 image_generation_call')
 
 
+def analyze_video(cfg, item, data, prompt):
+    """独立托管视频分析：绝不携带主对话工具、上下文或推理回放。"""
+    if not media_files.video_enabled(cfg):
+        raise ValueError('当前模型不支持托管视频')
+    fid = media_files.file_id(cfg, data, item['mime'], item['name'])
+    payload = {
+        'model': cfg['api_model'], 'store': False, 'stream': False,
+        'tools': [{'type': 'video_read', 'execution': 'server'}],
+        'input': [{'role': 'user', 'content': [
+            {'type': 'input_video_reference', 'execution': 'server', 'file_id': fid},
+            {'type': 'input_text', 'text': prompt + '\n请实际查看视频，给出关键证据的时间戳；无法确认的内容请明示。'},
+        ]}],
+    }
+    with requests.post(build_endpoint(cfg['endpoint'], 'responses'), json=payload,
+                       headers=_auth_headers(cfg, 'application/json'), timeout=REQUEST_TIMEOUT,
+                       allow_redirects=False) as resp:
+        if resp.status_code != 200:
+            raise RuntimeError(f'托管视频分析失败（HTTP {resp.status_code}）')
+        response = resp.json()
+    if response.get('status', 'completed') != 'completed':
+        raise RuntimeError('托管视频分析未完成')
+    text = '\n'.join(part['text'] for output in response.get('output') or []
+                     if output.get('type') == 'message' for part in output.get('content') or []
+                     if part.get('type') == 'output_text' and part.get('text'))
+    if not text.strip():
+        raise RuntimeError('托管视频未返回分析文本')
+    return text
+
 def _stream_responses_once(
     message_seq, tools=None, model=None, effort='high', thinking=True,
     prompt_cache_key: str | None = None, cancel_event=None, sampling=None,
@@ -1360,7 +1397,7 @@ def _stream_responses_once(
         'input': _responses_input(
             message_seq,
             include_images=bool(cfg.get('supports_vision', True)),
-            target_origin=response_origin,
+            target_origin=response_origin, cfg=cfg,
             ultra=ultra,
         ),
         'reasoning': {
@@ -1515,17 +1552,11 @@ def _stream_responses_once(
                     phase='partial_output' if emitted_public else 'before_output',
                 )
 
-            # 本地代理可能按实际供应商重写 Prompt Cache 路由键。这里只暂存，
-            # 必须等 response.completed 后再提交给引擎；否则 429/失败响应也会
-            # 覆盖会话亲和状态，把后续请求持续钉在已失效的 Claude 凭据上。
             response = event.get('response')
-            upstream_cache_key = (
-                response.get('prompt_cache_key') if isinstance(response, dict) else None
-            )
-            if isinstance(upstream_cache_key, str):
-                upstream_cache_key = upstream_cache_key.strip()
-            if upstream_cache_key:
-                response_cache_key = upstream_cache_key
+            # 暂时禁用上游返回的 prompt_cache_key 覆盖机制：忽略响应中的路由键，
+            # 沿用本地生成/已保存的会话亲和键；不再设置 response_cache_key，
+            # response.completed 时也就不会 yield _prompt_cache_key。
+            upstream_cache_key = None
 
             if event_type == 'response.reasoning_text.delta':
                 delta = event.get('delta') or ''

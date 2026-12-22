@@ -2,7 +2,7 @@ from abc import ABC
 from typing import Any
 
 from .genui_guide import GENUI_SYSTEM_GUIDE
-
+from tools.video_tools import READ_VIDEO_TOOL
 from tools import (
     Tool,
     SubagentTool,
@@ -143,6 +143,8 @@ class ScenarioPrompt(ABC):
     # ── 维度：是否注入 Responses API 原生图片生成工具 ──
     # True（默认）：支持该能力的模型获得 image_generation；角色可覆写为 False。
     enable_image_generation: bool = True
+    # 仅由主会话根据当前 Responses 模型能力开启。
+    enable_read_video: bool = False
 
     # ── 维度：是否注入 MarkItDown 文档转换工具 ──
     # False（默认）：角色不具备文档解析能力；开发/设计等显式启用的角色可把
@@ -234,6 +236,8 @@ class ScenarioPrompt(ABC):
             tools.append(READ_IMAGE_TOOL)
         if self.enable_image_generation and not any(t.name == GENERATE_IMAGE_TOOL.name for t in tools):
             tools.append(GENERATE_IMAGE_TOOL)
+        if self.enable_read_video and not any(t.name == READ_VIDEO_TOOL.name for t in tools):
+            tools.append(READ_VIDEO_TOOL)
         if self.enable_document_conversion and not any(
             t.name == CONVERT_TO_MARKDOWN_TOOL.name for t in tools
         ):
