@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from filelock import FileLock, Timeout
 
 from .config import dns_name
-from .errors import AuthError, invalid, unavailable
+from .errors import AuthError, auth_event, invalid, unavailable
 from .util import b64, canonical, digest, identifier, name, opaque, strict_json, timestamp, unb64
 
 MAX_FILE = 1024 * 1024
@@ -143,11 +143,17 @@ class KeyStore:
 
     @contextmanager
     def locked(self):
+        operation = 'mkdir'
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            operation = 'acquire'
             with self.lock:
+                operation = 'locked_io'
                 yield
-        except (OSError, Timeout):
+                operation = 'release'
+        except (OSError, Timeout) as exc:
+            auth_event('auth.keys.lock.failed', level='ERROR', operation=operation,
+                       reason='timeout' if isinstance(exc, Timeout) else 'io_error', exc=exc)
             raise unavailable() from None
 
     def _raw(self, allow_missing: bool) -> bytes | None:
@@ -155,13 +161,16 @@ class KeyStore:
             with self.path.open("rb") as stream:
                 data = stream.read(MAX_FILE + 1)
             if len(data) > MAX_FILE:
+                auth_event('auth.keys.read.failed', level='ERROR', reason='oversize')
                 raise unavailable()
             return data
         except FileNotFoundError:
             if allow_missing:
                 return None
+            auth_event('auth.keys.read.failed', level='ERROR', reason='missing')
             raise unavailable() from None
-        except OSError:
+        except OSError as exc:
+            auth_event('auth.keys.read.failed', level='ERROR', reason='io_error', exc=exc)
             raise unavailable() from None
 
     def read_locked(self, *, allow_missing: bool = False) -> Snapshot:
@@ -181,7 +190,8 @@ class KeyStore:
             if len(set(ids)) != len(ids) or len(set(raw_ids)) != len(raw_ids):
                 raise invalid()
             return Snapshot(digest(raw), credentials)
-        except (AuthError, KeyError, TypeError, ValueError, RecursionError):
+        except (AuthError, KeyError, TypeError, ValueError, RecursionError) as exc:
+            auth_event('auth.keys.read.failed', level='ERROR', reason='invalid_file', exc=exc)
             raise unavailable() from None
 
     def read(self, *, allow_missing: bool = False) -> Snapshot:
@@ -224,14 +234,15 @@ class KeyStore:
                     os.fsync(fd)
                 finally:
                     os.close(fd)
-        except OSError:
+        except OSError as exc:
+            auth_event('auth.keys.write.failed', level='ERROR', exc=exc)
             raise unavailable() from None
         finally:
             if tmp_path is not None:
                 try:
                     os.unlink(tmp_path)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    auth_event('auth.keys.cleanup.failed', level='WARNING', exc=exc)
         return Snapshot(digest(encoded), tuple(entries))
 
     def mutate(self, expected_revision: str, change: Callable[[list[dict]], None],

@@ -13,10 +13,85 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import re
+from time import monotonic_ns
+
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import text
 
+from observability import bind, emit
+
 db = SQLAlchemy()
+
+
+def storage_event(event: str, *, cid=None, invocation_id=None, **fields) -> None:
+    """只关联本项目生成的 UUID hex；路由参数、旧 ID 不作为自由文本输出。"""
+    try:
+        ids = {key: value for key, value in (
+            ('conversation_id', cid), ('invocation_id', invocation_id),
+        ) if isinstance(value, str) and re.fullmatch(r'[0-9a-f]{32}', value)}
+        with bind(**ids):
+            emit(event, **fields)
+    except Exception:
+        # 日志故障不能改变已提交的写操作或遮蔽原始异常。
+        pass
+
+
+@contextmanager
+def storage_init(kind: str):
+    started = monotonic_ns()
+    try:
+        yield
+    except Exception as exc:
+        storage_event('storage.init.failed', level='ERROR', kind=kind, exc=exc,
+                      elapsed_ms=(monotonic_ns() - started) // 1_000_000)
+        raise
+    storage_event('storage.initialized', kind=kind, elapsed_ms=(monotonic_ns() - started) // 1_000_000)
+
+
+class StorageTransaction:
+    """只观察原事务边界；退出 Session、释放锁后至多发一条慢/失败事件。"""
+
+    def __init__(self, operation, cid=None, *, invocation_id=None, expected=()):
+        self.operation = operation
+        self.cid = cid
+        self.invocation_id = invocation_id
+        self.expected = expected
+        self.phase = 'transaction'
+        self.wait_ms = 0
+
+    def __enter__(self):
+        self.started = monotonic_ns()
+        return self
+
+    def begin_immediate(self, session):
+        self.phase = 'begin'
+        started = monotonic_ns()
+        try:
+            session.execute(text('BEGIN IMMEDIATE'))
+        finally:
+            self.wait_ms = (monotonic_ns() - started) // 1_000_000
+        self.phase = 'transaction'
+
+    def commit(self, session):
+        self.phase = 'commit'
+        session.commit()
+        self.phase = 'transaction'
+
+    def __exit__(self, exc_type, exc, tb):
+        elapsed_ms = (monotonic_ns() - self.started) // 1_000_000
+        failed = isinstance(exc, Exception) and not isinstance(exc, self.expected)
+        if not failed and self.wait_ms < 250 and elapsed_ms < 1000:
+            return
+        fields = dict(operation=self.operation, cid=self.cid, invocation_id=self.invocation_id,
+                      elapsed_ms=elapsed_ms, wait_ms=self.wait_ms)
+        if failed:
+            storage_event(f'storage.{self.phase}.failed', level='ERROR', exc=exc, **fields)
+        elif elapsed_ms >= 1000:
+            storage_event('storage.transaction.slow', level='WARNING', **fields)
+        else:
+            storage_event('storage.lock.wait', level='WARNING', **fields)
 
 
 class ConversationGroup(db.Model):

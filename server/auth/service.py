@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 from . import crypto
 from .config import AuthConfig
 from .credentials import KeyStore, fingerprint, normalize_credential, normalize_jwk, p256_id, trust_ref
-from .errors import AuthError, denied, invalid, unavailable
+from .errors import AuthError, denied, invalid, log_rejection, unavailable
 from .state import CHALLENGE_TTL, ENROLLMENT_TTL, RECENT_TTL, StateStore
 from .util import b64, digest, identifier, name, opaque, unb64
 
@@ -93,6 +93,7 @@ class AuthService:
                 self.validate_token(token, client)
                 return None
             except AuthError as exc:
+                log_rejection(exc, 'stream')
                 return {"type": "auth_required", "code": exc.code,
                         "status": exc.status, "content": exc.message}
         return check

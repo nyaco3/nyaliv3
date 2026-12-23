@@ -14,7 +14,7 @@ import time
 from typing import Callable
 
 from .credentials import Snapshot, fingerprint, trust_ref
-from .errors import AuthError, denied, unavailable
+from .errors import AuthError, auth_event, denied, unavailable
 from .util import canonical, digest, opaque
 
 ABSOLUTE_TTL = 30 * 86400
@@ -76,9 +76,11 @@ CREATE TABLE IF NOT EXISTS audit (
 class StateStore:
     def __init__(self, path: str | Path, *, clock: Callable[[], float] = time.time,
                  require_existing: bool = False):
+        started = time.monotonic_ns()
         self.path = Path(path)
         self.clock = clock
         if require_existing and not self.path.is_file():
+            auth_event('auth.state.init.failed', level='ERROR', reason='missing')
             raise AuthError("state_not_found", "找不到登记状态库，请指定生成该候选的 --state", 400)
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -90,8 +92,13 @@ class StateStore:
                 version = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
                 if version != "1":
                     raise unavailable()
-        except (OSError, sqlite3.Error):
+        except AuthError as exc:
+            auth_event('auth.state.init.failed', level='ERROR', exc=exc)
+            raise
+        except (OSError, sqlite3.Error) as exc:
+            auth_event('auth.state.init.failed', level='ERROR', exc=exc)
             raise unavailable() from None
+        auth_event('auth.state.initialized', elapsed_ms=(time.monotonic_ns() - started) // 1_000_000)
 
     def now(self) -> int:
         return int(self.clock())
@@ -105,7 +112,8 @@ class StateStore:
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA foreign_keys=ON")
             yield conn
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            auth_event('auth.state.failed', level='ERROR', exc=exc)
             raise unavailable() from None
         finally:
             if conn is not None:
@@ -114,7 +122,9 @@ class StateStore:
     @contextmanager
     def transaction(self):
         with self.connection() as conn:
+            started = time.monotonic_ns()
             conn.execute("BEGIN IMMEDIATE")
+            wait_ms = (time.monotonic_ns() - started) // 1_000_000
             try:
                 yield conn
                 conn.execute("COMMIT")
@@ -124,6 +134,9 @@ class StateStore:
                 if conn.in_transaction:
                     conn.rollback()
                 raise
+        elapsed_ms = (time.monotonic_ns() - started) // 1_000_000
+        if wait_ms >= 250 or elapsed_ms >= 1000:
+            auth_event('auth.transaction.slow', level='WARNING', wait_ms=wait_ms, elapsed_ms=elapsed_ms)
 
     @property
     def instance_id(self) -> str:
@@ -141,11 +154,19 @@ class StateStore:
 
     def audit(self, event: str, *, credential_id: str | None = None,
               session_id: str | None = None, detail: dict | None = None, conn=None) -> None:
-        if conn is None:
-            with self.transaction() as tx:
-                self.audit(event, credential_id=credential_id, session_id=session_id, detail=detail, conn=tx)
-                self.cleanup(tx)
-            return
+        # 同一写入只在这里报一次审计故障；独立事务还覆盖清理和 COMMIT 失败。
+        try:
+            if conn is None:
+                with self.transaction() as tx:
+                    self._write_audit(tx, event, credential_id, session_id, detail)
+                    self.cleanup(tx)
+            else:
+                self._write_audit(conn, event, credential_id, session_id, detail)
+        except Exception as exc:
+            auth_event('auth.audit.failed', level='ERROR', exc=exc)
+            raise
+
+    def _write_audit(self, conn, event, credential_id, session_id, detail):
         value = canonical(detail or {}).decode("utf-8")
         if len(value) > 2048:
             value = '{}'
@@ -239,6 +260,7 @@ class StateStore:
                          observation["epoch"], client, now, now, now + ABSOLUTE_TTL, now))
             self.audit("login", credential_id=credential["id"], session_id=sid, conn=conn)
             row = dict(conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone())
+        auth_event('auth.session.created')
         return row, token
 
     def validate_session(self, token: str, client: str) -> dict:
@@ -261,8 +283,12 @@ class StateStore:
         with self.transaction() as conn:
             cursor = conn.execute("UPDATE sessions SET revoked_at=?,revoke_reason=? WHERE id=? AND revoked_at IS NULL",
                                   (self.now(), reason, session_id))
-            if cursor.rowcount:
+            changed = bool(cursor.rowcount)
+            if changed:
                 self.audit("session_revoked", session_id=session_id, detail={"reason": reason}, conn=conn)
+        if changed:
+            category = reason if reason in ('manual', 'expired', 'logout', 'credential_changed') else 'other'
+            auth_event('auth.session.revoked', reason=category)
 
     def activity(self, session_id: str) -> None:
         now = self.now()
@@ -280,6 +306,7 @@ class StateStore:
             if cursor.rowcount != 1:
                 raise denied()
             self.audit("reauth", credential_id=credential_id, session_id=session_id, conn=conn)
+        auth_event('auth.session.reauthenticated')
 
     def sessions(self) -> list[dict]:
         now = self.now()

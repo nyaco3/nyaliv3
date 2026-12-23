@@ -28,7 +28,6 @@ effort / thinking）与完整消息历史。前端左侧的会话列表、续聊
 from __future__ import annotations
 
 import json
-import logging
 import math
 import os
 import re
@@ -44,7 +43,10 @@ from sqlalchemy.orm import defer, sessionmaker
 
 from client import LEGACY_EFFORT_ALIASES
 
-from .db import Conversation, ConversationGroup, ConversationState, HistoryChange, Message, RecentCwd, db
+from .db import (
+    Conversation, ConversationGroup, ConversationState, HistoryChange, Message, RecentCwd, db,
+    StorageTransaction, storage_event, storage_init,
+)
 from .subagent import SUBAGENT_RESUME_NAMESPACE
 from .pricing import compute_cost_known
 from .registry import RETIRED_ROLES
@@ -463,6 +465,23 @@ def _mark_legacy_usage_incomplete(engine) -> None:
                 )
 
 
+@contextmanager
+def _usage_result(cid, invocation_id, scope):
+    """包住事务（含提前 return）；提交失败只报事务故障，不误报成功。"""
+    result = {'status': 'missing'}
+    yield result
+    status = result['status']
+    fields = dict(cid=cid, invocation_id=invocation_id, kind=scope, status=status)
+    if status == 'duplicate':
+        storage_event('storage.usage.deduplicated', **fields)
+    elif status == 'serialization_failed':
+        storage_event('storage.usage.serialization_failed', level='ERROR', **fields)
+    elif status == 'missing':
+        storage_event('storage.usage.skipped', level='WARNING', **fields)
+    else:
+        storage_event('storage.usage.written', **fields)
+
+
 class ConversationStore:
     """历史会话存储（SQLite 持久化，线程安全）。
 
@@ -478,6 +497,7 @@ class ConversationStore:
     _SETTING_FIELDS = frozenset({'title', 'model', 'effort', 'thinking', 'cwd'})
     _SAMPLING_FIELDS = frozenset({'temperature', 'top_p', 'service_tier'})
 
+    @storage_init('conversations')
     def __init__(self, path: str | os.PathLike | None = None) -> None:
         """创建存储。
 
@@ -721,7 +741,7 @@ class ConversationStore:
         group_cond = self._group_filter(group)
         if group_cond is not None:
             stmt = stmt.where(group_cond)
-        with self._Session() as s:
+        with StorageTransaction('list'), self._Session() as s:
             rows = s.execute(
                 stmt
                 .order_by(Conversation.updated_at.desc(), Conversation.id.desc())
@@ -788,7 +808,7 @@ class ConversationStore:
         group_cond = self._group_filter(group)
         if group_cond is not None:
             stmt = stmt.where(group_cond)
-        with self._Session() as s:
+        with StorageTransaction('search'), self._Session() as s:
             rows = s.execute(
                 stmt
                 .order_by(Conversation.updated_at.desc())
@@ -802,7 +822,7 @@ class ConversationStore:
         ``public=True`` 返回下发前端的视图：不读取、不返回 ``response_items``
         （Responses 内部推理状态，可能含密文，长会话可达数 MB）。
         """
-        with self._Session() as s:
+        with StorageTransaction('get', cid), self._Session() as s:
             # pysqlite 默认不会为 SELECT 隐式 BEGIN；两个查询必须共用 WAL 快照。
             s.execute(text('BEGIN'))
             conv = s.get(Conversation, cid)
@@ -884,7 +904,7 @@ class ConversationStore:
         include_resumes: bool = False,
     ) -> dict[str, Any] | None:
         """同一 WAL 快照返回分页、可原子替换的尾部增量或最近页重置。"""
-        with self._Session() as s:
+        with StorageTransaction('history_page', cid, expected=(HistoryConflict, IndexError)), self._Session() as s:
             s.execute(text('BEGIN'))
             conv = s.get(Conversation, cid)
             if conv is None:
@@ -958,7 +978,7 @@ class ConversationStore:
 
     def get_history_message(self, cid: str, index: int, revision: int) -> dict[str, Any] | None:
         """按绝对位置读取单条公开详情，先在同一快照校验版本；越界抛 IndexError。"""
-        with self._Session() as s:
+        with StorageTransaction('history_message', cid, expected=(HistoryConflict, IndexError)), self._Session() as s:
             s.execute(text('BEGIN'))
             conv = s.get(Conversation, cid)
             if conv is None:
@@ -993,19 +1013,19 @@ class ConversationStore:
             Conversation.top_p, Conversation.service_tier, Conversation.history_revision,
             target_role.label('target_role'),
         ).where(Conversation.id == cid)
-        with self._Session() as s:
+        with StorageTransaction('history_head', cid), self._Session() as s:
             row = s.execute(stmt).mappings().one_or_none()
             if row is None:
                 return None
             return {**row, 'cwd': row['cwd'] or ''}
 
     def contains(self, cid: str) -> bool:
-        with self._Session() as s:
+        with StorageTransaction('contains', cid), self._Session() as s:
             return s.get(Conversation, cid) is not None
 
     def get_sampling(self, cid: str) -> dict[str, float | str | None]:
         """读取会话 temperature / top_p / service_tier（NULL = 默认）；会话不存在返回空值。"""
-        with self._Session() as s:
+        with StorageTransaction('get_sampling', cid), self._Session() as s:
             conv = s.get(Conversation, cid)
             if conv is None:
                 return {'temperature': None, 'top_p': None, 'service_tier': None}
@@ -1021,7 +1041,7 @@ class ConversationStore:
         记录长期占用有限的最近目录配额。
         """
         limit = max(1, min(int(limit), RECENT_CWD_LIMIT))
-        with self._Session() as s:
+        with StorageTransaction('recent_cwds') as tx, self._Session() as s:
             rows = s.execute(
                 select(RecentCwd)
                 .order_by(RecentCwd.last_used_at.desc(), RecentCwd.cwd.asc())
@@ -1036,7 +1056,7 @@ class ConversationStore:
             for row in stale:
                 s.delete(row)
             if stale:
-                s.commit()
+                tx.commit(s)
             return valid[:limit]
 
     # ---------- 会话分组 ----------
@@ -1060,7 +1080,7 @@ class ConversationStore:
             .correlate(ConversationGroup)
             .scalar_subquery()
         )
-        with self._Session() as s:
+        with StorageTransaction('list_groups'), self._Session() as s:
             rows = s.execute(
                 select(ConversationGroup, count_sq)
                 .order_by(ConversationGroup.created_at.asc(), ConversationGroup.id.asc())
@@ -1069,18 +1089,18 @@ class ConversationStore:
 
     def ungrouped_count(self) -> int:
         """未分组会话数量（前端「全部 / 未分组」入口的计数）。"""
-        with self._Session() as s:
+        with StorageTransaction('ungrouped_count'), self._Session() as s:
             return int(s.execute(
                 select(func.count(Conversation.id)).where(Conversation.group_id.is_(None))
             ).scalar_one() or 0)
 
     def contains_group(self, gid: str) -> bool:
-        with self._Session() as s:
+        with StorageTransaction('contains_group'), self._Session() as s:
             return s.get(ConversationGroup, gid) is not None
 
     def get_group(self, gid: str) -> dict[str, Any] | None:
         """单个分组（含会话数）；不存在返回 None。"""
-        with self._Session() as s:
+        with StorageTransaction('get_group'), self._Session() as s:
             group = s.get(ConversationGroup, gid)
             if group is None:
                 return None
@@ -1098,22 +1118,22 @@ class ConversationStore:
             created_at=now,
             updated_at=now,
         )
-        with self._Session() as s:
+        with StorageTransaction('create_group') as tx, self._Session() as s:
             s.add(group)
-            s.commit()
+            tx.commit(s)
             return self._group_to_dict(group, 0)
 
     def rename_group(self, gid: str, name: str) -> dict[str, Any] | None:
         """重命名分组；不存在返回 None，名称无变化不写库。"""
         clean = (name or '').strip()[:GROUP_NAME_MAX]
-        with self._Session() as s:
+        with StorageTransaction('rename_group') as tx, self._Session() as s:
             group = s.get(ConversationGroup, gid)
             if group is None:
                 return None
             if clean and group.name != clean:
                 group.name = clean
                 group.updated_at = time.time()
-                s.commit()
+                tx.commit(s)
             count = s.execute(
                 select(func.count(Conversation.id)).where(Conversation.group_id == gid)
             ).scalar_one()
@@ -1132,7 +1152,7 @@ class ConversationStore:
             分组不存在返回 None。调用方需要用 deleted_conversation_ids 清理
             进程内的会话附属资源（如计划任务）。
         """
-        with self._Session() as s:
+        with StorageTransaction('delete_group') as tx, self._Session() as s:
             group = s.get(ConversationGroup, gid)
             if group is None:
                 return None
@@ -1156,7 +1176,7 @@ class ConversationStore:
                 )
                 moved = len(cids)
             s.delete(group)
-            s.commit()
+            tx.commit(s)
             return {
                 'id': gid,
                 'name': group.name or '',
@@ -1173,7 +1193,7 @@ class ConversationStore:
         ids = [c for c in (cids or []) if isinstance(c, str) and c]
         if not ids:
             return 0
-        with self._Session() as s:
+        with StorageTransaction('set_group') as tx, self._Session() as s:
             if group_id is not None and s.get(ConversationGroup, group_id) is None:
                 return 0
             convs = s.execute(
@@ -1190,7 +1210,7 @@ class ConversationStore:
                     group = s.get(ConversationGroup, group_id)
                     if group is not None:
                         group.updated_at = time.time()
-                s.commit()
+                tx.commit(s)
             return changed
 
     # ---------- 写操作 ----------
@@ -1234,12 +1254,12 @@ class ConversationStore:
             created_at=now,
             updated_at=now,
         )
-        with self._Session() as s:
+        with StorageTransaction('create', conv.id) as tx, self._Session() as s:
             if conv.group_id and s.get(ConversationGroup, conv.group_id) is None:
                 conv.group_id = None   # 分组已被删除：安静落入「未分组」
             s.add(conv)
             self._touch_recent_cwd(s, conv.cwd, now)
-            s.commit()
+            tx.commit(s)
             return self._conv_to_dict(conv)
 
     def update(
@@ -1250,10 +1270,10 @@ class ConversationStore:
         未知字段忽略；无实际变化不写会话记录。携带非空 ``cwd`` 时即使值未变化，
         也会刷新其最近使用时间。
         """
-        with self._Session() as s:
+        with StorageTransaction('update', cid) as tx, self._Session() as s:
             if expected_history_revision is not None:
                 # 在校验前取得写锁，防止消息写入穿过校验与设置提交之间的窗口。
-                s.execute(text('BEGIN IMMEDIATE'))
+                tx.begin_immediate(s)
             conv = s.get(Conversation, cid)
             if conv is None or (
                 expected_history_revision is not None and conv.history_revision != expected_history_revision
@@ -1279,7 +1299,7 @@ class ConversationStore:
             if recent_cwd.strip():
                 self._touch_recent_cwd(s, recent_cwd, time.time())
             if changed or recent_cwd.strip():
-                s.commit()
+                tx.commit(s)
             return self._conv_to_dict(conv)
 
     def branch(
@@ -1310,7 +1330,7 @@ class ConversationStore:
             raise IndexError('消息序号越界')
 
         now = time.time()
-        with self._immediate_session() as s:
+        with self._immediate_session('branch', cid, expected=(HistoryConflict, IndexError)) as s:
             source = s.get(Conversation, cid)
             if source is None:
                 return None
@@ -1401,7 +1421,7 @@ class ConversationStore:
         rows = [_message_row(m) for m in msgs]
         # BEGIN IMMEDIATE 内「读已落库行 → 比对 → 只写差异」，
         # 比对基准不会被并发写者改动，最终内容恒等于 msgs。
-        with self._immediate_session() as s:
+        with self._immediate_session('save_messages', cid) as s:
             conv = s.get(Conversation, cid)
             if conv is None:
                 return None
@@ -1442,12 +1462,12 @@ class ConversationStore:
         if callback is not None and any(m.get('role') == 'user' for m in msgs):
             try:
                 callback(cid, msgs)
-            except Exception:
-                logging.getLogger(__name__).warning('后台标题提交失败，保留已持久化的默认标题', exc_info=True)
+            except Exception as exc:
+                storage_event('storage.title.submit.failed', level='WARNING', cid=cid, exc=exc)
         return data
 
     def claim_title(self, cid: str) -> bool:
-        with self._immediate_session() as s:
+        with self._immediate_session('claim_title', cid) as s:
             result = s.execute(Conversation.__table__.update().where(
                 Conversation.id == cid, Conversation.title_state == 'new',
             ).values(title_state='pending'))
@@ -1459,14 +1479,14 @@ class ConversationStore:
         if title:
             values['title'] = title[:120]
             values['updated_at'] = time.time()
-        with self._immediate_session() as s:
+        with self._immediate_session('finish_title', cid) as s:
             result = s.execute(Conversation.__table__.update().where(
                 Conversation.id == cid, Conversation.title_state == 'pending',
             ).values(**values))
             return result.rowcount == 1
 
     @contextmanager
-    def _immediate_session(self):
+    def _immediate_session(self, operation='write', cid=None, *, invocation_id=None, expected=()):
         """以 `BEGIN IMMEDIATE` 开启的写事务（串行化「读 JSON → 改 → 写回」）。
 
         SQLite/WAL 是**单写者**模型：默认的 deferred 事务先拿读锁，两个并发
@@ -1475,12 +1495,13 @@ class ConversationStore:
         就取得写锁，第二个写者阻塞到 busy_timeout（见连接 PRAGMA）后再读，
         因此读到的一定是已提交的最新值。读事务不受影响（WAL 读写不互斥）。
         """
-        with self._Session() as s:
+        observe = StorageTransaction(operation, cid, invocation_id=invocation_id, expected=expected)
+        with observe as tx, self._Session() as s:
             # pysqlite 只在 DML 前隐式 BEGIN；此处显式声明后它不会再重复开启事务。
-            s.execute(text('BEGIN IMMEDIATE'))
+            tx.begin_immediate(s)
             try:
                 yield s
-                s.commit()
+                tx.commit(s)
             except BaseException:
                 s.rollback()
                 raise
@@ -1545,7 +1566,8 @@ class ConversationStore:
         # 子代理上下文与主对话上下文互不相干，绝不允许覆盖主水位
         if scope == SCOPE_SUBAGENT:
             update_context = False
-        with self._immediate_session() as s:
+        with (_usage_result(cid, invocation_id, scope) as result,
+              self._immediate_session('save_usage', cid, invocation_id=invocation_id) as s):
             conv = s.get(Conversation, cid)
             if conv is None:
                 return None
@@ -1556,6 +1578,7 @@ class ConversationStore:
                 isinstance(item, dict) and item.get('invocation_id') == invocation_id
                 for item in merged['history']
             ):
+                result['status'] = 'duplicate'
                 return merged
 
             actual_model = model or conv.model
@@ -1638,6 +1661,9 @@ class ConversationStore:
 
             conv.usage = _dumps(merged)
             conv.updated_at = time.time()
+            result['status'] = 'unknown' if unknown else ('known' if cost_known else 'unpriced')
+            if conv.usage is None:
+                result['status'] = 'serialization_failed'
             return merged
 
     def save_unknown_usage(
@@ -1676,7 +1702,7 @@ class ConversationStore:
 
     def get_state(self, cid: str, namespace: str, key: str = '') -> Any | None:
         """读取一条状态值（反序列化后的 JSON）；不存在返回 None。"""
-        with self._Session() as s:
+        with StorageTransaction('get_state', cid), self._Session() as s:
             row = s.execute(
                 select(ConversationState).where(
                     ConversationState.conversation_id == cid,
@@ -1692,7 +1718,7 @@ class ConversationStore:
         if raw is None:
             return
         # 首次写入也串行化，防止并发开关/快照产生相同唯一键的双 INSERT。
-        with self._immediate_session() as s:
+        with self._immediate_session('set_state', cid) as s:
             row = s.execute(
                 select(ConversationState).where(
                     ConversationState.conversation_id == cid,
@@ -1715,7 +1741,7 @@ class ConversationStore:
 
     def delete_state(self, cid: str, namespace: str, key: str = '') -> bool:
         """原子删除一条状态；只有实际删除的一方返回 True。"""
-        with self._immediate_session() as s:
+        with self._immediate_session('delete_state', cid) as s:
             result = s.execute(delete(ConversationState).where(
                 ConversationState.conversation_id == cid,
                 ConversationState.namespace == namespace,
@@ -1725,14 +1751,14 @@ class ConversationStore:
 
     def clear_namespace(self, cid: str, namespace: str) -> int:
         """清空某会话某 namespace 下的全部状态；返回删除行数。"""
-        with self._Session() as s:
+        with StorageTransaction('clear_namespace', cid) as tx, self._Session() as s:
             result = s.execute(
                 delete(ConversationState).where(
                     ConversationState.conversation_id == cid,
                     ConversationState.namespace == namespace,
                 )
             )
-            s.commit()
+            tx.commit(s)
             return result.rowcount or 0
 
     def get_namespace(self, cid: str, namespace: str) -> list[dict[str, Any]]:
@@ -1742,7 +1768,7 @@ class ConversationStore:
             [{'key': str, 'value': Any, 'updated_at': float}, ...]
             按行插入顺序（自增 id 升序）排列，即创建顺序。
         """
-        with self._Session() as s:
+        with StorageTransaction('get_namespace', cid), self._Session() as s:
             rows = s.execute(
                 select(ConversationState)
                 .where(
@@ -1758,12 +1784,12 @@ class ConversationStore:
 
     def delete(self, cid: str) -> bool:
         """删除会话（级联删除消息与状态）；不存在返回 False。"""
-        with self._Session() as s:
+        with StorageTransaction('delete', cid) as tx, self._Session() as s:
             conv = s.get(Conversation, cid)
             if conv is None:
                 return False
             s.execute(delete(Message).where(Message.conversation_id == cid))
             s.execute(delete(ConversationState).where(ConversationState.conversation_id == cid))
             s.delete(conv)
-            s.commit()
+            tx.commit(s)
             return True

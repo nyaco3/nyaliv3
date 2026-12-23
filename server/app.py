@@ -20,6 +20,7 @@ from model_sources import (
     set_default_model_source_store,
     use_model_source_store,
 )
+from observability import bind, emit
 
 from .api import bp as api_bp
 from .auth import AuthConfig, install_auth
@@ -67,13 +68,16 @@ def _scheduled_events(
     conv = store.get(cid)
     if conv is None:
         # 排队期间会话被删除
+        emit('schedule.preparation_failed', level='WARNING', reason='conversation_missing')
         yield {'type': 'error', 'content': f'会话不存在：{cid}'}
         return
     if conv.get('read_only') or conv.get('role') in RETIRED_ROLES:
+        emit('schedule.preparation_failed', level='WARNING', reason='read_only')
         yield {'type': 'error', 'content': '该角色已退役，历史会话只读，不能执行计划任务'}
         return
     instance = registry.get(conv['role'])
     if instance is None:
+        emit('schedule.preparation_failed', level='WARNING', reason='role_missing')
         yield {'type': 'error', 'content': f'计划任务关联的角色不存在：{conv["role"]!r}'}
         return
     prompt = prepare_prompt(instance, conv['model'], skill_catalog=skill_catalog)
@@ -164,6 +168,7 @@ def _run_scheduled_task(
     )
     if agent_run is None:
         # 会话正忙（HTTP 回合或等待人工输入）：本次触发按失败记录，可手动重触发
+        emit('schedule.run_rejected', level='WARNING', conversation_id=cid, task_id=task_id)
         manager.finish(cid, task_id, error=submit_error)
         return
 
@@ -184,14 +189,17 @@ def _run_scheduled_task(
                 # 删除——周期任务会就此永久失效。
                 pending_question_id = item.get('id')
     except Exception as exc:
+        emit('schedule.subscription_failed', level='ERROR', exc=exc,
+             conversation_id=cid, task_id=task_id, run_id=agent_run.id, root_run_id=agent_run.root_run_id)
         error = f'{type(exc).__name__}: {exc}'
     finally:
-        manager.finish(
-            cid,
-            task_id,
-            error=error,
-            pending_question_id=pending_question_id,
-        )
+        with bind(run_id=agent_run.id, root_run_id=agent_run.root_run_id):
+            manager.finish(
+                cid,
+                task_id,
+                error=error,
+                pending_question_id=pending_question_id,
+            )
 
 
 def create_app(
@@ -294,4 +302,6 @@ def create_app(
     install_auth(app, selected_auth_config)
     if start_runtime:
         selected_schedule_manager.start()
+    from observability.web import install
+    install(app)
     return app

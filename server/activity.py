@@ -7,8 +7,11 @@ HTTP `/chat`、`/answer` 与后台计划任务共用本协调器。锁的持有�
 from __future__ import annotations
 
 import threading
+import time
 from contextlib import contextmanager
 from typing import Iterator
+
+from observability import emit
 
 
 class ConversationActivity:
@@ -33,8 +36,15 @@ class ConversationActivity:
             yield
             return
         lock = self._lock_for(conversation_id)
+        contended = lock.locked()
+        if contended:
+            emit('activity.waiting', conversation_id=conversation_id)
+        started = time.monotonic()
         lock.acquire()
         try:
+            wait_ms = int((time.monotonic() - started) * 1000)
+            if contended or wait_ms:
+                emit('activity.acquired', conversation_id=conversation_id, wait_ms=wait_ms)
             yield
         finally:
             lock.release()

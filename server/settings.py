@@ -43,7 +43,7 @@ from sqlalchemy.orm import sessionmaker
 from client import NATIVE_EFFORTS
 from data_dir import DEFAULT_DATA_DIR, is_valid_data_dir
 
-from .db import AppSetting, db
+from .db import AppSetting, StorageTransaction, db, storage_event, storage_init
 
 # ── 权限授予机制 ────────────────────────────────────────────
 PERMISSION_NAMESPACE = 'permission'
@@ -94,7 +94,13 @@ def _valid_preference(key: str, value: Any) -> bool:
     return isinstance(value, str) and value in PERSONALIZATION_VALUES[key]
 
 
+def _fallback(kind: str, reason: str, *, count: int = 1, exc=None) -> None:
+    storage_event('storage.settings.fallback', level='WARNING', kind=kind,
+                  reason=reason, count=count, exc=exc)
+
+
 def _personalization_from_rows(rows: Any) -> dict[str, Any]:
+    invalid = 0
     result = {**DEFAULT_PERSONALIZATION, 'thinking_labels': list(DEFAULT_PERSONALIZATION['thinking_labels'])}
     for key, raw in rows:
         if key not in DEFAULT_PERSONALIZATION:
@@ -102,9 +108,14 @@ def _personalization_from_rows(rows: Any) -> dict[str, Any]:
         try:
             value = json.loads(raw)
         except (TypeError, ValueError):
+            invalid += 1
             continue
         if _valid_preference(key, value):
             result[key] = value.strip() if key == 'brand_name' else value
+        else:
+            invalid += 1
+    if invalid:
+        _fallback('personalization', 'invalid_value', count=invalid)
     return result
 
 
@@ -238,6 +249,7 @@ def normalize_subagent_models(models: Any) -> list[dict[str, Any]]:
 class SettingsStore:
     """全局设置存储（SQLite，线程安全，WAL 模式 + 行级事务）。"""
 
+    @storage_init('settings')
     def __init__(self, path: str | os.PathLike | None = None) -> None:
         """创建存储。
 
@@ -273,7 +285,7 @@ class SettingsStore:
 
     def get(self, namespace: str, key: str = '', default: Any = None) -> Any:
         """读取一条设置（反序列化后的 JSON）；不存在返回 default。"""
-        with self._Session() as s:
+        with StorageTransaction('settings_get'), self._Session() as s:
             row = s.execute(
                 select(AppSetting).where(
                     AppSetting.namespace == namespace,
@@ -284,16 +296,18 @@ class SettingsStore:
             return default
         try:
             return json.loads(row.value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            _fallback('setting', 'invalid_json', exc=exc)
             return default
 
     def set(self, namespace: str, key: str, value: Any) -> None:
         """写入 / 覆盖一条设置（自动序列化为 JSON 文本，行级事务）。"""
         try:
             raw = json.dumps(value, ensure_ascii=False)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            storage_event('storage.settings.skipped', level='WARNING', reason='serialization_failed', exc=exc)
             return
-        with self._lock, self._Session() as s:
+        with StorageTransaction('settings_set') as tx, self._lock, self._Session() as s:
             row = s.execute(
                 select(AppSetting).where(
                     AppSetting.namespace == namespace,
@@ -306,13 +320,13 @@ class SettingsStore:
             else:
                 row.value = raw
                 row.updated_at = now
-            s.commit()
+            tx.commit(s)
 
     # ---------- 实例级个性化 ----------
 
     def get_personalization(self) -> dict[str, Any]:
         """一次查询完整集合；缺失、损坏或非法值逐字段回退默认。"""
-        with self._engine.connect() as conn:
+        with StorageTransaction('personalization_get'), self._engine.connect() as conn:
             rows = conn.execute(
                 select(AppSetting.key, AppSetting.value).where(
                     AppSetting.namespace == PERSONALIZATION_NAMESPACE
@@ -332,7 +346,7 @@ class SettingsStore:
         if not changes:
             return self.get_personalization()
         now = time.time()
-        with self._engine.begin() as conn:
+        with StorageTransaction('personalization_patch'), self._engine.begin() as conn:
             for key, value in changes.items():
                 if key == 'brand_name':
                     value = value.strip()
@@ -358,9 +372,11 @@ class SettingsStore:
         """读取当前权限策略；缺失 / 非法值一律回退为「每次询问」。"""
         mode = self.get(PERMISSION_NAMESPACE, 'mode', DEFAULT_PERMISSION['mode'])
         if mode not in PERMISSION_MODES:
+            _fallback('permission', 'invalid_mode')
             mode = DEFAULT_PERMISSION['mode']
         model = self.get(PERMISSION_NAMESPACE, 'approval_model', '')
         if not isinstance(model, str):
+            _fallback('permission', 'invalid_approval_model')
             model = ''
         return {'mode': mode, 'approval_model': model}
 
@@ -380,6 +396,7 @@ class SettingsStore:
         try:
             return normalize_highlight_rules(raw)
         except HighlightError:
+            _fallback('highlight', 'invalid_rules')
             return []
 
     def set_highlight(self, rules: Any) -> list[dict[str, Any]]:
@@ -396,6 +413,7 @@ class SettingsStore:
         try:
             return normalize_subagent_models(raw)
         except SubagentSettingsError:
+            _fallback('subagent', 'invalid_models')
             return []
 
     def set_subagent_models(self, models: Any) -> list[dict[str, Any]]:
@@ -460,7 +478,8 @@ def current_permission() -> dict[str, Any]:
     """
     try:
         return get_default_settings_store().get_permission()
-    except Exception:
+    except Exception as exc:
+        _fallback('permission', 'read_failed', exc=exc)
         return dict(DEFAULT_PERMISSION)
 
 
@@ -472,5 +491,6 @@ def current_subagent_models() -> list[dict[str, Any]]:
     """
     try:
         return get_default_settings_store().get_subagent_models()
-    except Exception:
+    except Exception as exc:
+        _fallback('subagent', 'read_failed', exc=exc)
         return []

@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from .auth.credentials import KeyStore, fingerprint, normalize_credential, normalize_jwk, p256_id
-from .auth.errors import AuthError, invalid
+from .auth.errors import AuthError, auth_event, invalid, log_rejection
 from .auth.state import StateStore
 from .auth.util import b64, canonical, identifier, name, strict_json
 
@@ -140,12 +140,19 @@ def main(argv: list[str] | None = None) -> int:
                             raise AuthError("not_found", "凭据不存在", 404)
                         record["name"] = label
                 result = store.mutate_locked(revision, change, allow_missing=True)
+        auth_event('auth.keys.completed', operation=args.command, count=len(result.credentials))
         print(json.dumps({"revision": result.revision, "credentials": result.public()}, ensure_ascii=False, indent=2))
         return 0
     except AuthError as exc:
+        log_rejection(exc, 'cli')
         print(f"{exc.code}: {exc.message}", file=sys.stderr)
         return 2
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from observability.config import configure_cli, shutdown
+    configure_cli('auth-cli')
+    try:
+        raise SystemExit(main())
+    finally:
+        shutdown()

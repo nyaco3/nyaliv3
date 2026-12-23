@@ -47,6 +47,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 
 from contextlib import closing, contextmanager, nullcontext
 from urllib.parse import urlparse
@@ -64,6 +65,7 @@ from client import (
 )
 from message import MessageSeq
 from message_format import freeze_user_meta, reconcile_user_meta
+from observability import emit, network_call
 from .attachments import (AttachmentError, MAX_BATCH, local_path, register_attachments,
                           resolve_attachments, preview_path, read_media)
 from . import context_usage, tool_policy
@@ -360,7 +362,8 @@ def manage_chatgpt():
         return jsonify(message=f'{name} 已同步 {len(models)} 个模型，请在模型选择器中选择。')
     except (OAuthError, ModelSourceError) as exc:
         return jsonify(error=str(exc)), 400
-    except Exception:
+    except Exception as exc:
+        emit('api.account_operation_failed', level='ERROR', exc=exc)
         return jsonify(error='ChatGPT 操作失败，请检查本机浏览器、依赖和凭据目录'), 500
     finally:
         _plan_lock.release()
@@ -468,7 +471,7 @@ def fetch_remote_models():
     if api_key:
         headers['Authorization'] = 'Bearer ' + api_key
     try:
-        resp = requests.get(url, headers=headers, timeout=(10, 30))
+        resp = network_call('model.list', requests.get, url, headers=headers, timeout=(10, 30))
     except requests.RequestException as exc:
         return jsonify({'error': f'请求 {url} 失败：{type(exc).__name__}: {exc}'}), 502
     if resp.status_code != 200:
@@ -478,6 +481,7 @@ def fetch_remote_models():
     try:
         body = resp.json()
     except ValueError:
+        emit('api.model_list_invalid', level='WARNING', reason='invalid_json')
         return jsonify({'error': '上游 /models 返回的不是 JSON'}), 502
     models = _extract_remote_models(body)
     existing = [m['id'] for m in models if store.contains(m['id'])]
@@ -2067,6 +2071,38 @@ def _chat_saved(data, reg, store, skill_catalog, max_rounds):
     return _bridge_stream(runtime, cid, run, follow=bool(data.get('follow')))
 
 
+@contextmanager
+def _local_stream_log(kind: str, pending_id: str | None = None):
+    """仅覆盖未经过 RunManager 的本机流；不保留事件或修改 NDJSON。"""
+    started = time.monotonic()
+    status = 'done'
+
+    def observe(item):
+        nonlocal status
+        if not isinstance(item, dict) or status == 'engine_error':
+            return
+        if item.get('type') == 'error':
+            status = 'engine_error'
+        elif item.get('type') in ('question', 'confirm') and item.get('id') and not item.get('auto'):
+            status = 'waiting_input'
+
+    emit('local_stream.started', kind=kind, pending_id=pending_id)
+    try:
+        yield observe
+    except GeneratorExit:
+        if status == 'done':
+            status = 'closed'
+        raise
+    except BaseException as exc:
+        status = 'failed'
+        emit('local_stream.exception', level='ERROR', kind=kind, pending_id=pending_id, exc=exc)
+        raise
+    finally:
+        emit('local_stream.finished', level='ERROR' if status in ('failed', 'engine_error') else 'INFO',
+             kind=kind, pending_id=pending_id, status=status,
+             elapsed_ms=int((time.monotonic() - started) * 1000))
+
+
 @bp.post('/chat')
 def chat():
     data = request.get_json(silent=True)
@@ -2131,8 +2167,9 @@ def chat():
 
     def generate():
         try:
-            with closing(events()) as gen:
+            with _local_stream_log('chat') as observe, closing(events()) as gen:
                 for item in gen:
+                    observe(item)
                     yield json.dumps(item, ensure_ascii=False) + '\n'
         except Exception as exc:
             yield json.dumps({'type': 'error', 'content': f'{type(exc).__name__}: {exc}'},
@@ -2168,13 +2205,16 @@ def answer():
     # RunManager 再校验当前状态，避免并发双答（包括没有 cid 的遗留入口）。
     pending = pending_store.get(qid)
     if pending is None:
+        emit('pending.answer_rejected', pending_id=qid, reason='missing')
         return jsonify({'error': '挂起的问题不存在或已被处理'}), 409
     action_error = validate_pending_answer(pending, ans)
     if action_error:
+        emit('pending.answer_rejected', pending_id=qid, reason='invalid_answer')
         return jsonify({'error': action_error}), 400
     pending_conversation_id = pending.get('conversation_id')
     pending_conv = store.get(pending_conversation_id) if pending_conversation_id else None
     if pending.get('role') in RETIRED_ROLES or (pending_conv and pending_conv.get('role') in RETIRED_ROLES):
+        emit('pending.answer_rejected', pending_id=qid, reason='read_only')
         return jsonify({'error': '该角色已退役，不能恢复历史任务', 'read_only': True}), 403
     skill_catalog = current_app.config['SKILL_CATALOG']
 
@@ -2232,13 +2272,15 @@ def answer():
     def _generate_unlocked():
         gen = None
         try:
-            gen = _resume()
-            try:
-                for item in gen:
-                    yield json.dumps(item, ensure_ascii=False) + '\n'
-            finally:
-                # 客户端断开（GeneratorExit）或迭代终止时，显式关闭引擎链
-                gen.close()
+            with _local_stream_log('answer', qid) as observe:
+                gen = _resume()
+                try:
+                    for item in gen:
+                        observe(item)
+                        yield json.dumps(item, ensure_ascii=False) + '\n'
+                finally:
+                    # 客户端断开（GeneratorExit）或迭代终止时，显式关闭引擎链
+                    gen.close()
         except GeneratorExit:
             raise
         except Exception as e:

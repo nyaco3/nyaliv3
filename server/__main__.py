@@ -60,10 +60,21 @@ def main(argv=None):
         if options.host == '0.0.0.0' and not options.origins:
             print('注意：尚未配置远程 --origin；只接受已列出的回环 Host。', flush=True)
     # Validate all flags before constructing persistent stores/background services.
-    from .app import create_app
-    app = create_app(auth_config=options.auth_config, runtime_v1_enabled=True,
-                     start_runtime=True, bind_process_defaults=True)
-    app.run(host=options.host, port=options.port, threaded=True, use_reloader=False)
+    from observability import configure, emit, shutdown
+    configure()
+    emit('service.starting', mode=options.mode)
+    try:
+        from .app import create_app
+        app = create_app(auth_config=options.auth_config, runtime_v1_enabled=True,
+                         start_runtime=True, bind_process_defaults=True)
+        emit('service.initialized', mode=options.mode)
+        app.run(host=options.host, port=options.port, threaded=True, use_reloader=False)
+    except (Exception, SystemExit) as exc:
+        emit('service.failed', level='CRITICAL', exc=exc)
+        raise
+    finally:
+        emit('service.stopping')
+        shutdown()
 
 
 if __name__ == '__main__':

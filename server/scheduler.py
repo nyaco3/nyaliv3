@@ -13,6 +13,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
+from observability import bind, emit, snapshot
+
 
 class CronError(ValueError):
     """五段式 cron 表达式不合法。"""
@@ -164,9 +166,11 @@ class ScheduleManager:
                 daemon=True,
             )
             self._thread.start()
+        emit('scheduler.started')
 
     def stop(self, *, wait: bool = True) -> None:
         """停止本实例后台资源；仅供隔离测试或宿主应用有序关闭使用。"""
+        emit('scheduler.stop_requested', kind='wait' if wait else 'no_wait')
         with self._wake:
             self._stop_requested = True
             thread = self._thread
@@ -181,6 +185,7 @@ class ScheduleManager:
                 self._thread = None
             if self._executor is executor:
                 self._executor = None
+        emit('scheduler.stop_returned', kind='wait' if wait else 'no_wait')
 
     def create(
         self, conversation_id: str, prompt: str, cron: str, recurring: bool,
@@ -219,19 +224,27 @@ class ScheduleManager:
             }
             rows[task_id] = task
             self._wake.notify_all()
-            return copy.deepcopy(task)
+            result = copy.deepcopy(task)
+        emit('schedule.created', conversation_id=conversation_id, task_id=task_id,
+             kind='recurring' if recurring else 'once', status='scheduled')
+        return result
 
     def cancel(self, conversation_id: str, task_id: str) -> dict[str, Any] | None:
         with self._wake:
             task = self._tasks.get(conversation_id, {}).get(task_id)
             if task is None:
+                emit('schedule.cancel_rejected', conversation_id=conversation_id, task_id=task_id,
+                     reason='missing')
                 return None
             if task['status'] not in ('completed', 'expired', 'cancelled'):
                 task['status'] = 'cancelled'
                 task['next_run_at'] = None
                 task['pending_question_id'] = None
             self._wake.notify_all()
-            return copy.deepcopy(task)
+            result = copy.deepcopy(task)
+        emit('schedule.cancel_requested', conversation_id=conversation_id, task_id=task_id,
+             status=result['status'])
+        return result
 
     def trigger_now(self, conversation_id: str, task_id: str) -> dict[str, Any] | None:
         """将可重试的任务立即排入执行队列，并标记为用户提前触发。"""
@@ -239,9 +252,15 @@ class ScheduleManager:
             task = self._tasks.get(conversation_id, {}).get(task_id)
             # running / waiting 任务已有不可中断的执行或挂起上下文，不能重复触发。
             if task is None or task['status'] not in ('scheduled', 'failed'):
+                emit('schedule.trigger_rejected', conversation_id=conversation_id, task_id=task_id,
+                     reason='missing' if task is None else 'not_triggerable',
+                     status=task['status'] if task else None,
+                     pending_id=task.get('pending_question_id') if task else None)
                 return None
             executor = self._executor
             if executor is None:
+                emit('schedule.trigger_rejected', level='WARNING', conversation_id=conversation_id,
+                     task_id=task_id, reason='scheduler_stopped')
                 raise RuntimeError('计划任务调度器尚未启动。')
             task['status'] = 'queued'
             task['next_run_at'] = None
@@ -250,7 +269,7 @@ class ScheduleManager:
             task['triggered_at'] = time.time()
             snapshot = copy.deepcopy(task)
             self._wake.notify_all()
-        executor.submit(self._execute, conversation_id, task_id)
+        self._dispatch(executor, conversation_id, task_id, early=True)
         return snapshot
 
     def remove(self, conversation_id: str, task_id: str) -> bool:
@@ -259,12 +278,16 @@ class ScheduleManager:
             rows = self._tasks.get(conversation_id, {})
             task = rows.get(task_id)
             if task is None or task['status'] in ('running', 'waiting'):
+                emit('schedule.remove_rejected', conversation_id=conversation_id, task_id=task_id,
+                     reason='missing' if task is None else 'busy', status=task['status'] if task else None,
+                     pending_id=task.get('pending_question_id') if task else None)
                 return False
             rows.pop(task_id, None)
             if not rows:
                 self._tasks.pop(conversation_id, None)
             self._wake.notify_all()
-            return True
+        emit('schedule.removed', conversation_id=conversation_id, task_id=task_id)
+        return True
 
     def get_namespace(self, conversation_id: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -281,19 +304,24 @@ class ScheduleManager:
 
     def remove_conversation(self, conversation_id: str) -> None:
         with self._wake:
-            self._tasks.pop(conversation_id, None)
+            removed = self._tasks.pop(conversation_id, None)
             self._latest_run_at.pop(conversation_id, None)
             self._wake.notify_all()
+        if removed:
+            emit('schedule.conversation_removed', conversation_id=conversation_id)
 
     def mark_running(self, conversation_id: str, task_id: str) -> bool:
         with self._lock:
             task = self._tasks.get(conversation_id, {}).get(task_id)
             if task is None or task['status'] == 'cancelled':
+                emit('schedule.start_skipped', conversation_id=conversation_id, task_id=task_id,
+                     reason='missing' if task is None else 'cancelled')
                 return False
             task['status'] = 'running'
             task['error'] = None
             task['pending_question_id'] = None
-            return True
+        emit('schedule.started', conversation_id=conversation_id, task_id=task_id, status='running')
+        return True
 
     def finish(
         self, conversation_id: str, task_id: str, *, error: str | None = None,
@@ -303,12 +331,15 @@ class ScheduleManager:
         with self._wake:
             task = self._tasks.get(conversation_id, {}).get(task_id)
             if task is None or task['status'] == 'cancelled':
+                emit('schedule.finish_skipped', conversation_id=conversation_id, task_id=task_id,
+                     reason='missing' if task is None else 'cancelled')
                 return
             task['last_run_at'] = now
             # 水位独立于任务行生命周期：一次性任务成功后虽会立即删除，
             # 但前端仍需据此发现该轮后台对话的新增消息。
             self._latest_run_at[conversation_id] = now
             task['error'] = error
+            reason = 'run_error' if error else None
             if pending_question_id:
                 task['status'] = 'waiting'
                 task['pending_question_id'] = pending_question_id
@@ -321,6 +352,7 @@ class ScheduleManager:
                     task['completed_at'] = now
                     task['next_run_at'] = None
                 else:
+                    reason = 'once_completed'
                     rows = self._tasks.get(conversation_id, {})
                     rows.pop(task_id, None)
                     if not rows:
@@ -332,6 +364,7 @@ class ScheduleManager:
                 try:
                     next_run = LocalCron(task['cron']).next_after(now)
                 except CronError as exc:
+                    reason = 'cron_error'
                     task['status'] = 'failed'
                     task['error'] = str(exc)
                     task['next_run_at'] = None
@@ -342,7 +375,11 @@ class ScheduleManager:
                     else:
                         task['status'] = 'scheduled'
                         task['next_run_at'] = next_run
+            status = 'completed' if reason == 'once_completed' else task['status']
             self._wake.notify_all()
+        emit('schedule.finished', level='ERROR' if error or status == 'failed' else 'INFO',
+             conversation_id=conversation_id, task_id=task_id, status=status,
+             reason=reason, pending_id=pending_question_id)
 
     def drop_if_exists(self, conversation_id: str, task_id: str) -> None:
         """会话已删除时从内存中移除任务。"""
@@ -351,8 +388,28 @@ class ScheduleManager:
             if not self._tasks.get(conversation_id):
                 self._tasks.pop(conversation_id, None)
             self._wake.notify_all()
+        emit('schedule.dropped', conversation_id=conversation_id, task_id=task_id,
+             reason='conversation_missing')
+
+    def _dispatch(self, executor, conversation_id: str, task_id: str, *, early: bool) -> None:
+        ids = dict(conversation_id=conversation_id, task_id=task_id)
+        emit('schedule.queued', kind='early' if early else 'cron', **ids)
+        request_id = snapshot().get('request_id') if early else None
+        try:
+            executor.submit(self._execute, conversation_id, task_id, request_id, time.monotonic())
+        except Exception as exc:
+            # 仅记录：提交失败时原实现不回滚 queued，仍向调用方抛出。
+            emit('schedule.dispatch_failed', level='ERROR', exc=exc, status='queued', **ids)
+            raise
 
     def _loop(self) -> None:
+        try:
+            self._dispatch_loop()
+        except BaseException as exc:
+            emit('scheduler.dispatcher_failed', level='ERROR', exc=exc)
+            raise
+
+    def _dispatch_loop(self) -> None:
         while True:
             due: list[tuple[str, str]] = []
             with self._wake:
@@ -367,6 +424,7 @@ class ScheduleManager:
                         if task['recurring'] and task['expires_at'] <= now:
                             task['status'] = 'expired'
                             task['next_run_at'] = None
+                            emit('schedule.expired', conversation_id=cid, task_id=task_id)
                             continue
                         next_run = task.get('next_run_at')
                         if next_run is not None and next_run <= now:
@@ -380,24 +438,50 @@ class ScheduleManager:
                     continue
                 executor = self._executor
             if executor is None:
+                emit('scheduler.dispatch_skipped', level='WARNING', reason='no_executor')
                 return
             for cid, task_id in due:
-                executor.submit(self._execute, cid, task_id)
+                self._dispatch(executor, cid, task_id, early=False)
 
-    def _execute(self, conversation_id: str, task_id: str) -> None:
+    def _execute(self, conversation_id: str, task_id: str, request_id=None, queued_at=None) -> None:
+        with bind(conversation_id=conversation_id, task_id=task_id, request_id=request_id):
+            started = time.monotonic()
+            emit('schedule.worker_started', wait_ms=int((started - queued_at) * 1000)
+                 if queued_at is not None else 0)
+            try:
+                self._run_job(conversation_id, task_id)
+            except BaseException as exc:
+                emit('schedule.worker_failed', level='ERROR', exc=exc)
+                raise
+            finally:
+                emit('schedule.worker_returned', elapsed_ms=int((time.monotonic() - started) * 1000))
+
+    def _run_job(self, conversation_id: str, task_id: str) -> None:
         with self._lock:
             task = self._tasks.get(conversation_id, {}).get(task_id)
             runner = self._runner
             if task is None or task['status'] != 'queued':
+                emit('schedule.worker_skipped', reason='missing' if task is None else 'not_queued')
                 return
             snapshot = copy.deepcopy(task)
         if runner is None:
+            emit('schedule.runner_missing', level='ERROR')
             self.finish(conversation_id, task_id, error='计划任务执行器尚未初始化。')
             return
         try:
             runner({**snapshot, 'conversation_id': conversation_id})
         except Exception as exc:  # runner 必须不让后台线程静默死亡
+            emit('schedule.runner_failed', level='ERROR', exc=exc)
             self.finish(conversation_id, task_id, error=f'{type(exc).__name__}: {exc}')
+        else:
+            # runner 已退出但状态未收尾；waiting 时保留 qid 供关联后续回答/取消。
+            with self._lock:
+                if self._tasks.get(conversation_id, {}).get(task_id) is not task:
+                    return
+                status, pending_id = task['status'], task.get('pending_question_id')
+            if status in ('queued', 'running', 'waiting'):
+                emit('schedule.state_retained', level='INFO' if status == 'waiting' else 'WARNING',
+                     status=status, pending_id=pending_id, reason='runner_returned')
 
 
 # 兼容直接使用工具的兜底实例；构造本身不启动线程。

@@ -48,6 +48,7 @@ from typing import Any, Callable, ContextManager, Generator, Iterable, Iterator
 
 from message import MessageSeq
 from message_format import freeze_user_meta
+from observability import bind, emit, snapshot
 
 from ..activity import conversation_activity
 from ..model_retry import RetryControl, use_retry_control
@@ -285,6 +286,10 @@ def _default_pending_drop(qid: str) -> None:
     cancel_pending(qid)
 
 
+def _log_kind(kind: str) -> str:
+    return kind if kind in ('chat', 'answer', 'schedule', 'subagent_resume') else 'other'
+
+
 class Run:
     """一次后台执行段（一个用户回合，或一次挂起恢复）。"""
 
@@ -314,6 +319,18 @@ class Run:
         self.children = ChildRegistry()
         self.created_at = time.time()
         self.finished_at: float | None = None
+        # 仅作诊断，不进入 snapshot / 事件；不要将请求上下文整体交给池线程。
+        context = snapshot()
+        self._request_id = context.get('request_id')
+        self._task_id = context.get('task_id')
+        self._submitted = time.monotonic()
+        self._engine_error = False
+
+    def _log_ids(self) -> dict:
+        ids = dict(conversation_id=self.conversation_id, root_run_id=self.root_run_id, run_id=self.id)
+        if self._task_id:
+            ids['task_id'] = self._task_id
+        return ids
 
     @property
     def active(self) -> bool:
@@ -354,6 +371,7 @@ class _Subscriber:
     def __init__(self, maxsize: int) -> None:
         self.q: queue.Queue = queue.Queue(maxsize=maxsize)
         self.overflow = False
+        self._request_id = snapshot().get('request_id')
 
     def offer(self, event: dict) -> None:
         if self.overflow:
@@ -363,6 +381,8 @@ class _Subscriber:
         except queue.Full:
             # 慢订阅者绝不能阻塞 worker：断开它，让前端按游标重连补播。
             self.overflow = True
+            # 慢客户端可能不再拉取；在首次溢出时记录订阅请求和投递线程的 Run。
+            emit('run.subscription_overflow', level='WARNING', request_id=self._request_id)
 
 
 class _Buffer:
@@ -458,15 +478,22 @@ class RunManager:
             (run, error)。error 非 None 时表示被拒绝（会话忙 / 已关闭）；
             命中幂等键时返回既有 Run 且 error 为 None。
         """
+        def reject(reason, error, *, existing=None, exc=None):
+            fields = existing._log_ids() if existing else {'conversation_id': conversation_id}
+            emit('run.rejected', level='ERROR' if exc is not None else 'WARNING', exc=exc,
+                 kind=_log_kind(kind), reason=reason, pending_id=resume_qid, **fields)
+            return None, error
+
         if not conversation_id:
-            return None, '后台运行需要关联会话（conversation_id）'
+            return reject('missing_conversation', '后台运行需要关联会话（conversation_id）')
         with self._lock:
             if self._closed:
-                return None, '服务正在关闭，暂不接受新的对话请求'
+                return reject('closed', '服务正在关闭，暂不接受新的对话请求')
             current = self._runs.get(conversation_id)
             if current is not None and client_turn_id and not resume_qid:
                 # 即使根回合已进入回答后的恢复段，也不能再次执行原始提交。
                 if current.root is not None and current.root.client_turn_id == client_turn_id:
+                    emit('run.deduplicated', status=current.status, **current._log_ids())
                     return current, None
             if resume_qid:
                 if current is None:
@@ -483,16 +510,23 @@ class RunManager:
                         and current.pending_qid == resume_qid
                     )
                 if not valid_resume or not self._safe_probe(resume_qid):
-                    return None, '该问题不是本会话当前等待的问题，或已被处理/取消'
+                    return reject('invalid_resume', '该问题不是本会话当前等待的问题，或已被处理/取消', existing=current)
             if current is not None and current.busy:
                 if resume_qid and current.status == 'waiting_input':
                     pass  # qid 与当前等待状态已在同一把锁内严格核验
                 elif current.status == 'waiting_input':
-                    return None, '该会话正在等待你回答挂起的问题，请先回答或取消'
+                    return reject('waiting_input', '该会话正在等待你回答挂起的问题，请先回答或取消', existing=current)
                 else:
-                    return None, '该会话已有正在执行的对话，请等待完成或先取消'
-            if admit is not None and (error := admit()) is not None:
-                return None, error
+                    return reject('busy', '该会话已有正在执行的对话，请等待完成或先取消', existing=current)
+            if admit is not None:
+                try:
+                    error = admit()
+                except Exception as exc:
+                    emit('run.admission_failed', level='ERROR', exc=exc,
+                         conversation_id=conversation_id, kind=_log_kind(kind))
+                    raise
+                if error is not None:
+                    return reject('admission_denied', error)
             buf = self._buffer(conversation_id)
             inherited = None
             if resume_qid and current is not None and current.status == 'waiting_input':
@@ -506,6 +540,7 @@ class RunManager:
             run.resume_qid = resume_qid
             if resume_qid and current is not None:
                 run.children = current.children
+                run._task_id = current._task_id
             if resume_qid:
                 # 工厂/上下文/引擎准备失败时仍能恢复原问题，不只留 pending 字典。
                 run.pending_qid = resume_qid
@@ -542,7 +577,9 @@ class RunManager:
                     self._finalize(run)
                 else:
                     self._runs.pop(conversation_id, None)
-                return None, f'无法启动后台执行：{type(exc).__name__}: {exc}'
+                return reject('executor_failed', f'无法启动后台执行：{type(exc).__name__}: {exc}',
+                              existing=run, exc=exc)
+            emit('run.queued', kind=_log_kind(kind), pending_id=resume_qid, **run._log_ids())
             return run, None
 
     def attach_initial_messages(self, run: Run, messages: Iterable[dict] | None) -> None:
@@ -583,13 +620,19 @@ class RunManager:
             run = self._runs.get(conversation_id)
             root = run.root if run is not None else None
             if root is None or root.root_run_id != root_run_id:
+                emit('run.message_rejected', conversation_id=conversation_id, reason='root_mismatch')
                 return False
             if client_message_id in root.user_message_ids:
-                return root.user_message_ids[client_message_id] == content
+                same = root.user_message_ids[client_message_id] == content
+                emit('run.message_deduplicated' if same else 'run.message_rejected',
+                     reason='duplicate_id', **run._log_ids())
+                return same
             if self._closed or not run.busy or run.cancel.is_set() or not root.accepting_user_messages:
+                emit('run.message_rejected', reason='inbox_closed', **run._log_ids())
                 return False
             root.pending_user_messages.append((client_message_id, content, freeze_user_meta()))
             root.user_message_ids[client_message_id] = content
+            emit('run.message_queued', **run._log_ids())
             return True
 
     def _apply_user_messages(
@@ -641,6 +684,8 @@ class RunManager:
             # Shutdown can close the inbox during I/O, but only the worker knows
             # the outcome of the in-flight batch.
             return
+        if root.pending_user_messages:
+            emit('run.messages_discarded', level='WARNING', **run._log_ids())
         while root.pending_user_messages:
             client_message_id, content, _ = root.pending_user_messages.popleft()
             self._emit(run, {
@@ -653,13 +698,17 @@ class RunManager:
         with self._lock:
             run = self._runs.get(conversation_id)
             if run is None or not run.busy:
+                emit('run.cancel_rejected', conversation_id=conversation_id, reason='not_busy')
                 return False, '当前没有正在执行的对话'
             run.cancel.set()
+            emit('run.cancel_requested', status=run.status, pending_id=run.pending_qid, **run._log_ids())
             waiting = run.status == 'waiting_input'
             if waiting:
                 # 与 submit(answer) 同锁线性化：保存子进展后再公开 cancelled，
                 # 不留「新恢复段已提交、旧取消才删除检查点」的竞态窗口。
-                self._finalize(run)
+                # 等待态没有 worker；沿用本次取消请求的 request_id。
+                with bind(**run._log_ids()):
+                    self._finalize(run)
                 if run.status != 'cancelled':
                     return False, run.error or '取消保存失败，请重试'
         return True, None
@@ -668,8 +717,11 @@ class RunManager:
         """仅提前唤醒当前等待，不排队、不提交新的 Run。"""
         with self._lock:
             run = self._runs.get(conversation_id)
-            return bool(run and run.status == 'running' and not run.cancel.is_set()
-                        and run.retry_control.wake(retry_id))
+            accepted = bool(run and run.status == 'running' and not run.cancel.is_set()
+                            and run.retry_control.wake(retry_id))
+            emit('run.retry_requested', status='accepted' if accepted else 'rejected',
+                 **(run._log_ids() if run else {'conversation_id': conversation_id}))
+            return accepted
 
     def control_child(self, conversation_id, sid, action, *, model=None, effort=None,
                       resolve=None):
@@ -681,18 +733,26 @@ class RunManager:
         with self._lock:
             run = self._runs.get(conversation_id)
             if run is None or not run.active or run.cancel.is_set():
+                emit('run.child_control_rejected', reason='inactive', conversation_id=conversation_id)
                 return None, '会话当前没有可控制的活跃运行（可能挂起、结束或已取消）'
             child = run.children.get(sid)
             if child is None:
+                emit('run.child_control_rejected', reason='child_missing', **run._log_ids())
                 return None, '当前运行没有该子代理；历史或其他会话的子代理不可控制'
             if action == 'switch_model':
                 try:
                     effort, thinking = resolve(model, effort or child.effort,
                                                True if effort else child.thinking)
                 except Exception as exc:
+                    emit('run.child_control_rejected', reason='invalid_target', exc=exc,
+                         level='WARNING', **run._log_ids())
                     return None, f'目标模型/推理强度不可用：{exc}'
-                return child.request(action, model, effort, thinking)
-            return child.request(action)
+                result = child.request(action, model, effort, thinking)
+            else:
+                result = child.request(action)
+            emit('run.child_control', kind=action if action in ('switch_model', 'stop') else 'other',
+                 status='rejected' if result[1] else 'accepted', **run._log_ids())
+            return result
 
     # ---------------------------------------------------------------- 查询
 
@@ -782,11 +842,21 @@ class RunManager:
         # worker. In particular ping=False must not disable idle revocation.
         wait_seconds = min(SUBSCRIBE_PING_SECONDS, 1.0) if access_check else SUBSCRIBE_PING_SECONDS
         next_ping = time.monotonic() + SUBSCRIBE_PING_SECONDS
+        ids = {'conversation_id': conversation_id, 'root_run_id': root_id}
+        started = time.monotonic()
+
+        def checked():
+            result = access_check()
+            if result is not None:
+                emit('run.subscription_revoked', level='WARNING', **ids)
+            return result
+
         try:
-            if access_check and (failure := access_check()) is not None:
+            if access_check and (failure := checked()) is not None:
                 yield failure
                 return
             if not complete:
+                emit('run.subscription_reset', level='WARNING', reason='buffer_gap', **ids)
                 yield {
                     'type': 'reset',
                     'seq': backlog[0]['seq'] - 1 if backlog else since,
@@ -795,7 +865,7 @@ class RunManager:
                     'root_run_id': root_id,
                 }
             for event in backlog:
-                if access_check and (failure := access_check()) is not None:
+                if access_check and (failure := checked()) is not None:
                     yield failure
                     return
                 if include_control or event.get('type') not in CONTROL_TYPES:
@@ -807,13 +877,13 @@ class RunManager:
             if not live:
                 return
             while True:
-                if access_check and (failure := access_check()) is not None:
+                if access_check and (failure := checked()) is not None:
                     yield failure
                     return
                 try:
                     event = sub.q.get(timeout=wait_seconds)
                 except queue.Empty:
-                    if access_check and (failure := access_check()) is not None:
+                    if access_check and (failure := checked()) is not None:
                         yield failure
                         return
                     with self._lock:
@@ -828,7 +898,7 @@ class RunManager:
                     return
                 if event['seq'] <= cursor:
                     continue
-                if access_check and (failure := access_check()) is not None:
+                if access_check and (failure := checked()) is not None:
                     yield failure
                     return
                 cursor = event['seq']
@@ -836,6 +906,13 @@ class RunManager:
                     yield event
                 if self._is_stop_event(event, stop_on_waiting, root_id):
                     return
+        except GeneratorExit:
+            emit('run.subscription_closed', reason='consumer_closed', **ids,
+                 elapsed_ms=int((time.monotonic() - started) * 1000))
+            raise
+        except Exception as exc:
+            emit('run.subscription_failed', level='ERROR', exc=exc, **ids)
+            raise
         finally:
             with self._lock:
                 buf.subs.discard(sub)
@@ -902,6 +979,11 @@ class RunManager:
         return wrapped
 
     def _work(self, run: Run, factory: Factory) -> None:
+        with bind(request_id=run._request_id, **run._log_ids()):
+            self._drive(run, factory)
+
+    def _drive(self, run: Run, factory: Factory) -> None:
+        wait_ms = int((time.monotonic() - run._submitted) * 1000)
         token = _current_run.set((self, run))
         try:
             ctx = self._context_factory() if self._context_factory else nullcontext()
@@ -910,6 +992,7 @@ class RunManager:
                 with conversation_activity.hold(run.conversation_id):
                     with self._lock:
                         run.status = 'running'
+                    emit('run.started', kind=_log_kind(run.kind), wait_ms=wait_ms)
                     self._emit(run, {
                         'type': 'run_start',
                         'run_id': run.id,
@@ -924,6 +1007,9 @@ class RunManager:
                             if not isinstance(item, dict):
                                 continue
                             self._emit(run, item)
+                            if item.get('type') == 'error' and not run._engine_error:
+                                run._engine_error = True
+                                emit('run.engine_error', level='ERROR', kind=_log_kind(run.kind))
                             if item.get('type') in ('question', 'confirm') and item.get('id'):
                                 run.pending_qid = item['id']
                                 # 保存完整事件：前端刷新后据此原样重建问题/确认卡片
@@ -944,17 +1030,27 @@ class RunManager:
                 # 取消优先：引擎抛出的取消信号不是失败，既不产出 error 段，
                 # 也不会被降级成「一次普通失败」——更不重跑 factory 重试模型。
                 run.cancel.set()
+                if type(exc).__name__ != 'RunCancelled':
+                    emit('run.worker_exception', level='WARNING', reason='during_cancel', exc=exc)
             else:
+                emit('run.worker_exception', level='ERROR', exc=exc)
                 run.error = f'{type(exc).__name__}: {exc}'
                 try:
                     self._emit(run, {'type': 'error', 'content': run.error})
-                except Exception:
-                    pass
+                except Exception as publish_exc:
+                    emit('run.publish_failed', level='ERROR', exc=publish_exc)
         finally:
             _current_run.reset(token)
             self._finalize(run)
 
     def _finalize(self, run: Run) -> None:
+        try:
+            self._finalize_locked(run)
+        except BaseException as exc:
+            emit('run.finalize_failed', level='ERROR', exc=exc, **run._log_ids())
+            raise
+
+    def _finalize_locked(self, run: Run) -> None:
         with self._lock:
             if run.status in ('done', 'failed', 'cancelled'):
                 return
@@ -964,6 +1060,7 @@ class RunManager:
                     try:
                         self._pending_drop(qid)
                     except Exception as exc:
+                        emit('run.cancel_failed', level='ERROR', exc=exc, pending_id=qid, **run._log_ids())
                         cancel_failed = True
                         run.error = f'取消时保存挂起进展失败：{type(exc).__name__}: {exc}'
                 if cancel_failed:
@@ -1009,6 +1106,8 @@ class RunManager:
                     'root_run_id': run.root_run_id,
                     'pending': pending,
                 })
+                emit('run.waiting', status=status, pending_id=run.pending_qid,
+                     elapsed_ms=int((time.monotonic() - run._submitted) * 1000), **run._log_ids())
                 return
             self._emit(run, {
                 'type': 'run_end',
@@ -1017,18 +1116,28 @@ class RunManager:
                 'status': status,
                 'error': run.error,
             })
+            # error 段不改变原协议的 run_end.status，但不能计入日志中的正常完成。
+            outcome = 'engine_error' if status == 'done' and run._engine_error else status
+            emit('run.finished', level='ERROR' if outcome in ('failed', 'engine_error') else 'INFO',
+                 status=outcome, kind=_log_kind(run.kind),
+                 elapsed_ms=int((time.monotonic() - run._submitted) * 1000), **run._log_ids())
 
     def _safe_probe(self, qid: str) -> bool:
         try:
             return bool(self._pending_probe(qid))
-        except Exception:
+        except Exception as exc:
+            emit('run.pending_probe_failed', level='ERROR', pending_id=qid, exc=exc)
             return False
 
     # ---------------------------------------------------------------- 生命周期
 
     def shutdown(self, wait: bool = False) -> None:
+        emit('runtime.shutdown_started', kind='wait' if wait else 'no_wait')
         with self._lock:
             self._closed = True
             for run in self._runs.values():
+                if run.busy:
+                    emit('run.shutdown_pending', level='WARNING', status=run.status, **run._log_ids())
                 self._discard_user_messages_locked(run)
         self._executor.shutdown(wait=wait, cancel_futures=True)
+        emit('runtime.shutdown_finished', kind='wait' if wait else 'no_wait')

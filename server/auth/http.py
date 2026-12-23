@@ -9,7 +9,7 @@ from flask import Blueprint, g, jsonify, request
 from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 
 from .config import AuthConfig
-from .errors import AuthError, invalid
+from .errors import AuthError, invalid, log_rejection
 from .service import AuthService
 from .state import ABSOLUTE_TTL
 from .util import b64, digest, identifier, opaque, strict_json, unb64
@@ -167,6 +167,7 @@ def install_auth(app, config: AuthConfig | Mapping | None = None) -> AuthService
 
     @app.errorhandler(AuthError)
     def auth_error(exc):
+        log_rejection(exc, 'http')
         response = jsonify(exc.as_dict())
         response.status_code = exc.status
         if exc.status == 429:

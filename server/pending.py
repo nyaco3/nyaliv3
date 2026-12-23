@@ -30,6 +30,8 @@ from __future__ import annotations
 import threading
 from typing import Any
 
+from observability import emit
+
 
 class PendingQuestionStore:
     """挂起问题存储（线程安全，不设 TTL，挂起状态直至被取出）。"""
@@ -44,51 +46,73 @@ class PendingQuestionStore:
         with self._lock:
             data = self._items.get(qid)
             if data is None or qid in self._claims:
+                emit('pending.claim_rejected', pending_id=qid,
+                     reason='missing' if data is None else 'claimed')
                 return None
             error = validator(data) if validator is not None else None
             if error:
+                emit('pending.claim_rejected', pending_id=qid, reason='invalid_answer')
                 raise ValueError(error)
             token = object()
             self._claims[qid] = token
-            return token, data
+        emit('pending.claimed', pending_id=qid)
+        return token, data
 
     def commit(self, qid: str, token: object) -> None:
         """仅认领者可消费；执行工具/模型之前必须提交。"""
         with self._lock:
             if self._claims.get(qid) is not token:
+                emit('pending.commit_rejected', level='WARNING', pending_id=qid, reason='invalid_claim')
                 raise RuntimeError('挂起检查点认领已失效')
             self._items.pop(qid)
             del self._claims[qid]
+        emit('pending.committed', pending_id=qid)
 
     def release(self, qid: str, token: object) -> None:
         with self._lock:
             if self._claims.get(qid) is token:
                 del self._claims[qid]
+            else:
+                # Finally also releases after commit; the consumed claim is not an error.
+                if qid in self._claims:
+                    emit('pending.release_rejected', level='WARNING', pending_id=qid, reason='invalid_claim')
+                return
+        emit('pending.released', pending_id=qid)
 
     def put(self, qid: str, data: dict[str, Any]) -> None:
         """保存一份挂起状态。"""
         with self._lock:
             if qid in self._claims:
+                emit('pending.put_rejected', level='WARNING', pending_id=qid, reason='claimed')
                 raise RuntimeError('不能覆盖已认领的挂起检查点')
             self._items[qid] = data
+        emit('pending.stored', pending_id=qid)
 
     def pop(self, qid: str) -> dict[str, Any] | None:
         """取出并移除挂起状态；不存在返回 None。"""
         with self._lock:
             if qid in self._claims:
+                emit('pending.pop_rejected', pending_id=qid, reason='claimed')
                 return None
-            return self._items.pop(qid, None)
+            data = self._items.pop(qid, None)
+        emit('pending.popped' if data is not None else 'pending.missing', pending_id=qid)
+        return data
 
     def take(self, qid: str, validator=None) -> dict[str, Any] | None:
         """锁内校验并消费；非法回答不丢检查点，并发重复回答只能成功一次。"""
         with self._lock:
             data = self._items.get(qid)
             if data is None or qid in self._claims:
+                emit('pending.take_rejected', pending_id=qid,
+                     reason='missing' if data is None else 'claimed')
                 return None
             error = validator(data) if validator is not None else None
             if error:
+                emit('pending.take_rejected', pending_id=qid, reason='invalid_answer')
                 raise ValueError(error)
-            return self._items.pop(qid)
+            data = self._items.pop(qid)
+        emit('pending.taken', pending_id=qid)
+        return data
 
     def get(self, qid: str) -> dict[str, Any] | None:
         """仅查看（不移除）挂起状态。"""
@@ -106,3 +130,4 @@ class PendingQuestionStore:
         with self._lock:
             self._items.clear()
             self._claims.clear()
+        emit('pending.cleared')
