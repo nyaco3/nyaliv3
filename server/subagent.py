@@ -43,12 +43,12 @@ from __future__ import annotations
 
 import copy as _copy
 import json
-import logging
 from copy import copy
 from typing import Any
 
 from client import model_config
 from message import MessageSeq
+from observability import emit
 from prompt.base_prompt import ScenarioPrompt
 from tools import (
     CONTEXT_FOLD_SYSTEM_GUIDE,
@@ -69,8 +69,6 @@ from tools.subagent_tool import (
 )
 
 from .settings import current_subagent_models
-
-_log = logging.getLogger(__name__)
 
 # 子代理轮数上限：None 表示与主循环完全一致（不设独立上限）。
 #
@@ -759,8 +757,8 @@ def clear_subagent_state(
     for namespace in namespaces:
         try:
             view.clear_namespace(conversation_id, namespace)
-        except Exception:
-            _log.warning('清理子代理 %s 的状态 %s 失败', sub_id, namespace, exc_info=True)
+        except Exception as exc:
+            emit('subagent.state.cleanup_failed', level='WARNING', exc=exc)
 
 
 # ── 结论提取 ────────────────────────────────────────────────────────

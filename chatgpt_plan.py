@@ -9,6 +9,8 @@ import threading
 import time
 from collections import OrderedDict
 
+from observability import emit
+
 USAGE = 'https://chatgpt.com/settings/usage'
 LIMIT = 'subscription_sharing_usage_limit_exceeded'
 TERMINAL_REFRESH = frozenset({
@@ -134,6 +136,8 @@ def observe(provider, token, *, headers=None, event=None, limit=False):
             _snapshots[key] = entry
             if len(_snapshots) > 64:
                 _snapshots.popitem(last=False)
+        if limit:
+            emit('plan.limit.observed', level='WARNING', error_code=LIMIT)
 
 
 def summary(profile):

@@ -18,15 +18,13 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 import re
 import time
 from typing import Any
 
 from data_dir import data_dir_name
-
-logger = logging.getLogger(__name__)
+from observability import emit
 
 # 超过该字符数的结果落盘（默认约 6~10K token）。
 # 解析优先级：调用方显式 threshold > 工具 `spill_threshold` 属性 > 环境变量 > 本默认值。
@@ -150,7 +148,7 @@ def spill_if_oversized(
         with open(path, 'w', encoding='utf-8') as f:
             f.write(content)
     except Exception as e:  # noqa: BLE001 —— 保护层绝不能把工具调用本身搞崩
-        logger.warning('工具结果落盘失败 tool=%s: %s', tool_name, e)
+        emit('tool.output.fallback', level='WARNING', operation='spill', reason='inline_truncate', exc=e)
         return _fallback_inline(text, str(e))
 
     total_lines = content.count('\n') + (0 if content.endswith('\n') else 1)

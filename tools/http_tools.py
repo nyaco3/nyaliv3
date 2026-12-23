@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import base64
 import json
-import logging
 import os
 import time
 from typing import Any
@@ -33,10 +32,9 @@ from typing import Any
 import requests
 
 from data_dir import data_dir_name
+from observability import emit, network_call
 
 from .base_tool import Tool, noop_consumer
-
-logger = logging.getLogger(__name__)
 
 # 支持的请求方法
 HTTP_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD")
@@ -389,8 +387,8 @@ class HttpRequestTool(Tool):
                 json_body=json_body, form=form, data=data,
                 files=files, body_b64=body_b64,
             )
-            resp = requests.request(
-                method, url,
+            resp = network_call(
+                'tool.http', requests.request, method, url,
                 params=params,
                 headers=headers,
                 timeout=timeout,
@@ -405,7 +403,6 @@ class HttpRequestTool(Tool):
             result_consumer(f"⏱ 请求超时（{timeout}s）：{method} {url}", False)
             return {"ok": False, "msg": f"请求超时（{timeout}s）", "url": url}
         except requests.RequestException as exc:
-            logger.error("HTTP 请求失败: %s", exc)
             result_consumer(f"❌ 请求失败：{exc}", False)
             return {"ok": False, "msg": f"请求失败：{exc}", "url": url}
 
@@ -444,6 +441,8 @@ class HttpRequestTool(Tool):
                     ctype = resp.headers.get("Content-Type", "")
                     body = f"<二进制响应已保存至文件：{path}（{desc}，Content-Type: {ctype}）>"
         except OSError as exc:
+            emit('tool.http.save_failed', level='WARNING', exc=exc,
+                 kind='explicit' if save_path else 'automatic')
             result_consumer(f"❌ 响应保存失败：{exc}", False)
             return {"ok": False, "msg": f"响应保存失败：{exc}", "url": url}
 
@@ -562,7 +561,6 @@ class HttpRequestTool(Tool):
         result_consumer = result_consumer or noop_consumer
         ans = (answer or "").strip()
         if ans == "允许":
-            logger.info("用户已确认发送请求 [%s %s]", method, url)
             return self._do_request(
                 method, url, params, headers, json_body, form, data, files,
                 body_b64, timeout, verify_ssl, result_consumer, save_path,

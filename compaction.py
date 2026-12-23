@@ -65,12 +65,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import re
 import time
 from typing import Any
 
-logger = logging.getLogger(__name__)
+from observability import emit
 
 STATE_NAMESPACE = 'compaction'
 STATE_KEY = 'state'
@@ -174,8 +173,8 @@ def load_state(store: Any, conversation_id: str | None) -> CompactionState:
         return CompactionState.from_json(
             store.get_state(conversation_id, STATE_NAMESPACE, STATE_KEY)
         )
-    except Exception:
-        logger.warning('读取上下文折叠状态失败，按未折叠处理', exc_info=True)
+    except Exception as exc:
+        emit('compaction.load.failed', level='WARNING', exc=exc, reason='use_original')
         return CompactionState()
 
 
@@ -188,8 +187,9 @@ def save_state(store: Any, conversation_id: str | None, state: CompactionState) 
             store.set_state(conversation_id, STATE_NAMESPACE, STATE_KEY, state.to_json())
         else:
             store.delete_state(conversation_id, STATE_NAMESPACE, STATE_KEY)
-    except Exception:
-        logger.warning('保存上下文折叠状态失败', exc_info=True)
+    except Exception as exc:
+        emit('compaction.save.failed', level='WARNING', exc=exc,
+             operation='set' if state.active else 'delete')
 
 
 # ── 消息序列工具（坐标系：非 system 消息序列，与数据库 messages.seq 一致）──────
@@ -556,6 +556,7 @@ def _commit(
             seq.set_compaction(state)
         else:
             current.copy_from(state)
+    emit('compaction.state.changed', status='active' if state.active else 'cleared')
 
 
 def apply(
@@ -625,13 +626,16 @@ def advance(
     starts = round_starts(msgs)
     target = len(starts) - keep_rounds
     if target <= 0:
+        emit('compaction.advance.skipped', reason='not_enough_rounds')
         return current, False
     new_prune = starts[target]
     old_prune = current.prune_upto if current.active else 0
     if new_prune <= old_prune:
+        emit('compaction.advance.skipped', reason='already_folded')
         return current, False
     savings = _per_message_savings(msgs)
     if _saved_upto(savings, new_prune) <= _saved_upto(savings, old_prune):
+        emit('compaction.advance.skipped', reason='no_savings')
         return current, False
     state = apply(
         msgs, target, store=store, conversation_id=conversation_id, seq=seq, now=now,
@@ -658,10 +662,7 @@ def attach_validated(
     """
     state = load_state(store, conversation_id)
     if state.active and not validate(state, msgs):
-        logger.warning(
-            '会话 %s 的上下文折叠线与当前历史不一致（历史被编辑或截断），本次按原文发送',
-            conversation_id,
-        )
+        emit('compaction.attach.skipped', level='WARNING', reason='history_mismatch')
         state = CompactionState()
     seq.set_compaction(state)
     return state

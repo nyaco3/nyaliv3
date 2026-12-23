@@ -23,11 +23,13 @@ from __future__ import annotations
 
 import json
 import re
+from functools import wraps
 from typing import Any
 
 import requests
 
 from client import api_model_for, endpoint_for, model_config, responses_endpoint_for
+from observability import bind, emit, network_call
 
 # 单次审批请求超时（秒）：审批发生在对话流中途，必须快速给出结论
 REQUEST_TIMEOUT = 20.0
@@ -183,7 +185,7 @@ def _responses_text(body: dict) -> str:
 
 
 def _post(url: str, headers: dict[str, str], payload: dict[str, Any]) -> requests.Response:
-    return requests.post(
+    return network_call('approval.review', requests.post,
         url,
         data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
         headers=headers,
@@ -191,6 +193,25 @@ def _post(url: str, headers: dict[str, str], payload: dict[str, Any]) -> request
     )
 
 
+def _observe_review(review):
+    @wraps(review)
+    def observed(*args, **kwargs):
+        with bind(kind='approval'):
+            try:
+                result = review(*args, **kwargs)
+            except Exception as exc:
+                emit('approval.fallback', level='WARNING', reason='review_failed', exc=exc)
+                raise
+            # 仅记录 _parse_decision 校验过的枚举；理由、工单和工具参数不进日志。
+            if result['decision'] == 'deny':
+                emit('approval.fallback', reason='denied')
+            else:
+                emit('approval.review.completed', status='allow')
+            return result
+    return observed
+
+
+@_observe_review
 def review_permission(
     model: str,
     *,
@@ -276,7 +297,9 @@ def review_permission(
             {**base, 'response_format': {'type': 'json_object'}},
         ]
     last_error = ''
-    for payload in attempts:
+    for attempt, payload in enumerate(attempts):
+        if attempt:
+            emit('approval.format.fallback', reason='schema_rejected', status='json_object')
         try:
             resp = _post(url, headers, payload)
         except requests.RequestException as exc:

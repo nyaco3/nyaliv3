@@ -12,6 +12,7 @@ from urllib.parse import urlsplit, urlunsplit
 import requests
 
 from model_sources import strip_endpoint_suffix
+from observability import emit, network_call
 
 AUDIO_URL_LIMIT = 50 * 1024 * 1024
 INLINE_LIMIT = 512 * 1024 * 1024
@@ -33,9 +34,9 @@ def _upload(url, key, data, mime, filename):
         headers['Authorization'] = 'Bearer ' + key
     # 不跟随重定向，避免由 307/308 把附件转发给另一主机。
     try:
-        with requests.post(url, data={'purpose': 'user_data'}, headers=headers,
-                           files={'file': (filename, data, mime)}, timeout=(15, 300),
-                           allow_redirects=False) as resp:
+        with network_call('media.upload', requests.post, url, data={'purpose': 'user_data'},
+                          headers=headers, files={'file': (filename, data, mime)},
+                          timeout=(15, 300), allow_redirects=False) as resp:
             if not 200 <= resp.status_code < 300:
                 raise RuntimeError(f'Files API 上传失败（HTTP {resp.status_code}），请检查模型连接和文件大小')
             result = resp.json()
@@ -65,12 +66,18 @@ def file_id(cfg, data, mime, filename):
         entry = _cache.get(scope)
         if entry and entry[1] > time.monotonic():
             _cache.move_to_end(scope)
-            return entry[0]
-        future = _pending.get(scope)
-        owner = future is None
-        if owner:
-            future = _pending[scope] = Future()
+            cached_id = entry[0]
+        else:
+            cached_id = None
+            future = _pending.get(scope)
+            owner = future is None
+            if owner:
+                future = _pending[scope] = Future()
+    if cached_id is not None:
+        emit('media.upload.skipped', level='DEBUG', reason='cache_hit')
+        return cached_id
     if not owner:
+        emit('media.upload.skipped', level='DEBUG', reason='in_flight')
         return future.result(timeout=330)
     try:
         fid, ttl = _upload(url, key, data, mime, filename)
@@ -81,10 +88,13 @@ def file_id(cfg, data, mime, filename):
                 while len(_cache) > _CACHE_LIMIT:
                     _cache.popitem(last=False)
         future.set_result(fid)
-        return fid
     except BaseException as exc:
         future.set_exception(exc)
+        emit('media.upload.failed', level='WARNING', exc=exc)
         raise
+    else:
+        emit('media.upload.completed', status='cached' if ttl > 0 else 'uncached')
+        return fid
     finally:
         with _lock:
             _pending.pop(scope, None)

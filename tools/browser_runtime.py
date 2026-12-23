@@ -22,6 +22,7 @@ from urllib.parse import urlsplit, urlunsplit
 import uuid
 
 from data_dir import data_dir_name
+from observability import emit
 
 
 MAX_EVENTS = 80
@@ -59,7 +60,9 @@ def normalize_browser_url(url: str) -> str:
     return urlunsplit((parts.scheme, authority, parts.path or '/', parts.query, parts.fragment))
 
 
-def _failure(code: str, message: str) -> dict:
+def _failure(code: str, message: str, operation: str = 'unknown', *, exc=None) -> dict:
+    # 仅记录内部错误码和通过 invoke 白名单的操作，不记录页面或导航信息。
+    emit('browser.operation.failed', level='WARNING', operation=operation, reason=code, exc=exc)
     return {'ok': False, 'error': code, 'message': str(message)[:1800]}
 
 
@@ -175,23 +178,23 @@ class BrowserRuntime:
         if operation not in {'open', 'inspect', 'action', 'screenshot', 'close'}:
             return _failure('invalid_operation', '未知浏览器操作')
         if not self._slots.acquire(blocking=False):
-            return _failure('browser_busy', '浏览器调用队列已满，请稍后再试')
+            return _failure('browser_busy', '浏览器调用队列已满，请稍后再试', operation)
         future = None
         try:
             # close / inspect 不会为了一个不存在的页面启动浏览器或工作线程。
             if self._thread is None and operation != 'open':
                 if operation == 'close':
                     return {'ok': True, 'closed': False}
-                return _failure('no_browser_session', '当前会话没有页面，请先 browser_open')
+                return _failure('no_browser_session', '当前会话没有页面，请先 browser_open', operation)
             self._ensure_worker()
             future = asyncio.run_coroutine_threadsafe(self._run(scope, operation, dict(params)), self._loop)
             return future.result(timeout=50)
         except FutureTimeout:
             if future:
                 future.cancel()  # 未执行的排队调用也必须取消，不能授权结束后迟到执行。
-            return _failure('browser_timeout', '浏览器操作超时，结果可能已生效；先检查状态，不要自动重试')
+            return _failure('browser_timeout', '浏览器操作超时，结果可能已生效；先检查状态，不要自动重试', operation)
         except Exception as exc:
-            return _failure('browser_error', str(exc))
+            return _failure('browser_error', str(exc), operation, exc=exc)
         finally:
             self._slots.release()
 
@@ -199,18 +202,18 @@ class BrowserRuntime:
         try:
             await asyncio.wait_for(self._gate.acquire(), 5)
         except asyncio.TimeoutError:
-            return _failure('browser_busy', '浏览器正在执行其他操作，本次操作未执行')
+            return _failure('browser_busy', '浏览器正在执行其他操作，本次操作未执行', operation)
         try:
             await self._expire()
             budget = max(15, min(40, params.get('timeout_ms', 10000) / 1000 + 10))
             return await asyncio.wait_for(self._dispatch(scope, operation, params), budget)
         except asyncio.TimeoutError:
-            result = _failure('browser_timeout', '浏览器操作超时；动作可能已生效，请先 inspect 核实，勿自动重试')
+            result = _failure('browser_timeout', '浏览器操作超时；动作可能已生效，请先 inspect 核实，勿自动重试', operation)
             if scope in self._sessions:
                 result.update(self._navigation_report(self._sessions[scope]))
             return result
         except Exception as exc:
-            result = _failure('browser_error', str(exc))
+            result = _failure('browser_error', str(exc), operation, exc=exc)
             if scope in self._sessions:
                 result.update(self._navigation_report(self._sessions[scope]))
             return result
@@ -342,7 +345,7 @@ class BrowserRuntime:
                     'note': '已到达 DOMContentLoaded，不代表所有异步任务或测试通过；请继续 inspect'}
         session = self._sessions.get(scope)
         if session is None or session.page is None or session.page.is_closed():
-            return _failure('no_browser_session', '页面不存在、已关闭或空闲过期；请重新 browser_open')
+            return _failure('no_browser_session', '页面不存在、已关闭或空闲过期；请重新 browser_open', operation)
         page = session.page
         if operation == 'inspect':
             limit = params.get('limit', 40)

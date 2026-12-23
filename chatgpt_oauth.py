@@ -13,6 +13,7 @@ import tempfile
 import time
 import uuid
 import webbrowser
+from contextlib import contextmanager
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -23,6 +24,7 @@ import requests
 from filelock import FileLock
 
 import chatgpt_plan as plan
+from observability import emit, network_call
 
 ISSUER = 'https://auth.openai.com'
 RESOURCE = 'https://api.openai.com/v1'
@@ -57,6 +59,25 @@ class VerificationUnavailable(OAuthError):
 
 class InvalidGrant(OAuthError):
     pass
+
+
+@contextmanager
+def _observe_oauth(operation):
+    """仅收集本地枚举，离开凭据锁后再记录业务结果；常规凭据命中不打点。"""
+    event = {'operation': operation}
+    try:
+        yield event
+    except Exception as exc:
+        reason = {InvalidGrant: 'invalid_grant', InvalidIdentity: 'invalid_identity',
+                  VerificationUnavailable: 'verification_unavailable', RemoteError: 'remote_error'}
+        event.setdefault('reason', reason.get(type(exc), 'error'))
+        if isinstance(exc, RemoteError) and exc.code in plan.MESSAGES:
+            event['error_code'] = exc.code
+        emit(f"oauth.{event['operation']}.failed", level='WARNING', exc=exc, **event)
+        raise
+    else:
+        if event['operation'] != 'access':
+            emit(f"oauth.{event['operation']}.completed", **event)
 
 
 def _atomic(path, value):
@@ -94,9 +115,17 @@ def host_id():
 
 def _request(url, *, form=None, bearer=None, revoke=False):
     headers = {'Authorization': 'Bearer ' + bearer} if bearer else {}
+    if revoke:
+        operation = 'oauth.revoke'
+    elif form:
+        operation = 'oauth.refresh' if form.get('grant_type') == 'refresh_token' else 'oauth.exchange'
+    elif bearer:
+        operation = 'oauth.models'
+    else:
+        operation = 'oauth.discovery' if url == ISSUER + '/.well-known/openid-configuration' else 'oauth.jwks'
     try:
-        with requests.request('POST' if form else 'GET', url, headers=headers,
-                              data=form, timeout=(8, 20), allow_redirects=False) as r:
+        with network_call(operation, requests.request, 'POST' if form else 'GET', url,
+                          headers=headers, data=form, timeout=(8, 20), allow_redirects=False) as r:
             if r.status_code == 200 and revoke:
                 return
             if r.status_code != 200:
@@ -287,6 +316,7 @@ def _profile(name):
     return ROOT / ('profile-' + name + '.json')
 
 
+@_observe_oauth('login')
 def login(name, consent=False, cancel=None):
     path = _profile(name)
     with _lock(name):
@@ -360,6 +390,9 @@ def note_access_error(provider, access, code):
         if profile.get('provider') == provider and tokens and tokens['access_token'] == access:
             tokens['expires'] = 0
             _atomic(path, profile)
+        else:
+            return
+    emit('oauth.access.expired', error_code=code)
 
 
 def _save_rotation(path, profile):
@@ -436,30 +469,38 @@ def _renew(path, profile):
 def access_token(provider):
     _, name, _ = provider.split(':')
     path = _profile(name)
-    with _lock(name):
+    with _observe_oauth('access') as event, _lock(name):
         profile = _load(path)
         if profile.get('provider') != provider:
+            event['reason'] = 'registration_mismatch'
             raise OAuthError('连接与本机注册不匹配，请检查账号别名')
         if profile.get('rotation'):
+            event.update(operation='refresh', kind='recover_rotation')
             tokens = _renew(path, profile)
         else:
             tokens = profile.get('tokens')
             if not tokens:
+                event['reason'] = 'not_logged_in'
                 raise OAuthError(f'请先运行 python -m chatgpt_oauth login {name}')
             if profile.get('refresh_pending'):
+                event.update(operation='refresh', reason='refresh_pending')
                 raise OAuthError('上次刷新结果未知，请重新登录')
             if (_enabled(tokens) and tokens.get('refresh_token')
                     and time.time() >= max(tokens['expires'] - 90, tokens['earliest'])):
+                event.update(operation='refresh', kind='rotate')
                 tokens = _renew(path, profile)
         if not _enabled(tokens):
+            event['reason'] = 'missing_scope'
             raise OAuthError(f'未获套餐权限，请运行 python -m chatgpt_oauth login {name} --consent')
         if tokens['expires'] <= time.time():
+            event['reason'] = 'expired'
             if tokens.get('refresh_token'):
                 raise OAuthError('访问令牌已过期，请稍后重试续期')
             raise OAuthError('ChatGPT 登录已过期，请重新授权')
         return tokens['access_token']
 
 
+@_observe_oauth('logout')
 def logout(name):
     path = _profile(name)
     with _lock(name):
@@ -468,17 +509,25 @@ def logout(name):
             raise OAuthError('未找到该账号')
         tokens = profile.get('rotation', {}).get('tokens') or profile.get('tokens', {})
         _clear_credentials(path, profile)
+        failure = None
         if tokens.get('refresh_token'):
             try:
                 _request(_endpoint('revocation_endpoint'), revoke=True, form={
                     'client_id': profile['client'], 'token': tokens['refresh_token'],
                     'token_type_hint': 'refresh_token'})
-                return True
-            except OAuthError:
-                pass
+            except OAuthError as exc:
+                failure = exc
+    if failure is not None:
+        emit('oauth.revoke.failed', level='WARNING', exc=failure)
         return False
+    if not tokens.get('refresh_token'):
+        emit('oauth.revoke.skipped', reason='no_refresh_token')
+        return False
+    emit('oauth.revoke.completed')
+    return True
 
 
+@_observe_oauth('sync')
 def sync_models(name, store):
     path = _profile(name)
     profile = _load(path)
@@ -542,9 +591,13 @@ def main():
 
 
 if __name__ == '__main__':
+    from observability.config import configure_cli, shutdown
+    configure_cli('oauth-cli')
     try:
         main()
     except KeyboardInterrupt:
         raise SystemExit('已取消') from None
     except (OAuthError, OSError, ValueError, KeyError) as exc:
         raise SystemExit(str(exc)) from None
+    finally:
+        shutdown()

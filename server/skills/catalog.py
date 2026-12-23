@@ -8,11 +8,13 @@ import stat
 import threading
 import uuid
 import zipfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
 from data_dir import data_dir_name
+from observability import emit
 
 from .frontmatter import SkillFrontmatterError, split_frontmatter
 
@@ -35,6 +37,20 @@ class SkillNotFoundError(SkillError):
 
 class SkillExistsError(SkillError):
     """同名 Skill 已存在。"""
+
+
+@contextmanager
+def _catalog_change(operation: str):
+    """只记录安装和卸载，不为每次工具 schema 扫描写日志。"""
+    try:
+        yield
+    except Exception as exc:
+        rejected = isinstance(exc, SkillError)
+        emit('skill.change.failed', level='WARNING' if rejected else 'ERROR',
+             operation=operation, reason='validation' if rejected else 'internal', exc=exc)
+        raise
+    else:
+        emit('skill.change.completed', operation=operation)
 
 
 @dataclass(frozen=True)
@@ -215,7 +231,7 @@ class SkillCatalog:
 
     def install_zip(self, source: BinaryIO) -> SkillInfo:
         """安全解压 ZIP 并原子安装一个含唯一 SKILL.md 的目录。"""
-        with self._lock:
+        with _catalog_change('install'), self._lock:
             self._ensure_root()
             staging_root = self.root / '._staging'
             staging_root.mkdir(parents=True, exist_ok=True)
@@ -276,7 +292,7 @@ class SkillCatalog:
 
     def uninstall(self, name: str) -> None:
         """删除由安装器管理的一级目录；嵌套发现的外部 Skill 不擅自删除。"""
-        with self._lock:
+        with _catalog_change('uninstall'), self._lock:
             info = self.get(name)
             if info.directory.parent != self.root:
                 raise SkillError('仅允许卸载 Skill 根目录下的一级安装包')

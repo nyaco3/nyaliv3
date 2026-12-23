@@ -7,11 +7,13 @@ import os
 import re
 import stat
 import uuid
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 
 from artifacts import _load_artifact, _sniff_mime, store_image_artifact
 from data_dir import data_dir_name
+from observability import emit
 
 MAX_FILE = 20 * 1024 * 1024
 MAX_BATCH = 50 * 1024 * 1024
@@ -36,6 +38,23 @@ _MEDIA_EXTENSIONS = {
 
 class AttachmentError(ValueError):
     pass
+
+
+@contextmanager
+def _attachment_errors(operation):
+    """只诊断失败，保留调用方原有的异常和 HTTP 错误处理。"""
+    try:
+        yield
+    except Exception as exc:
+        if isinstance(exc, AttachmentError):
+            reason = 'validation'
+        elif isinstance(exc, OSError):
+            reason = 'io'
+        else:
+            reason = 'internal'
+        emit('attachment.failed', level='ERROR' if reason == 'internal' else 'WARNING',
+             operation=operation, reason=reason, exc=exc)
+        raise
 
 
 def local_path(value):
@@ -121,6 +140,7 @@ def _describe(path, name, cwd, aid):
     return item
 
 
+@_attachment_errors('register')
 def register_attachments(store, conv, *, uploads=None, paths=None):
     cid = conv['id']
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', cid):
@@ -168,9 +188,13 @@ def register_attachments(store, conv, *, uploads=None, paths=None):
         raise AttachmentError('附件在读取期间变化，批次超过 50 MiB')
     for item in items:
         store.set_state(cid, NAMESPACE, item['id'], item)
-    return [public_attachment(item, cid) for item in items]
+    result = [public_attachment(item, cid) for item in items]
+    emit('attachment.registered', kind='upload' if uploads is not None else 'local',
+         count=len(items), size_bytes=sum(item['size'] for item in items))
+    return result
 
 
+@_attachment_errors('resolve')
 def resolve_attachments(store, cid, ids):
     if not isinstance(ids, list) or len(ids) > MAX_FILES or any(not isinstance(aid, str) for aid in ids):
         raise AttachmentError('attachment_ids 必须是最多 10 个 ID 的数组')
@@ -188,6 +212,7 @@ def resolve_attachments(store, cid, ids):
     return files, images
 
 
+@_attachment_errors('read_media')
 def read_media(store, cid, aid, kind):
     """只从当前会话授权索引读取与注册时快照一致的媒体字节。"""
     if (store is None or not isinstance(cid, str) or not cid
@@ -222,6 +247,7 @@ def read_media(store, cid, aid, kind):
     return deepcopy(item), data
 
 
+@_attachment_errors('preview')
 def preview_path(store, cid, aid):
     item = store.get_state(cid, NAMESPACE, aid)
     if not isinstance(item, dict) or not item.get('image'):

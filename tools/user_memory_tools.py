@@ -7,6 +7,7 @@ Agent 无需关心底层存储细节，只需通过记忆名存取即可。
 本模块供角色共享用户画像记忆，存储目录：tools/user_memory/data/memories/
 """
 
+from observability import emit
 from tools.base_tool import Tool, noop_consumer
 
 from typing import Any
@@ -237,6 +238,7 @@ class SearchMemoryTool(Tool):
         try:
             all_files = glob_module.glob(os.path.join(MEMORY_DIR, '*.md'))
             matched = []
+            skipped = 0
 
             for f in all_files:
                 mem_name = os.path.splitext(os.path.basename(f))[0]
@@ -254,12 +256,15 @@ class SearchMemoryTool(Tool):
                         if not re.search(content_pattern, content):
                             continue
                     except Exception:
+                        skipped += 1
                         continue
 
                 matched.append(mem_name)
                 if len(matched) >= max_results:
                     break
 
+            if skipped:
+                emit('memory.search.partial', level='WARNING', count=skipped, reason='read_or_match')
             result_consumer(f'搜索到 {len(matched)} 条相关记忆')
             return {
                 'ok': True,

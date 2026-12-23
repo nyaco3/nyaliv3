@@ -8,6 +8,7 @@ import mimetypes
 import os
 import socket
 import uuid
+from functools import wraps
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urljoin, urlparse
@@ -15,6 +16,7 @@ from urllib.parse import unquote, urljoin, urlparse
 import requests
 
 from data_dir import data_dir_name, is_valid_data_dir
+from observability import emit, network_call
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _GENERATED_FORMATS = {
@@ -85,7 +87,7 @@ def _download_http_image(url: str) -> tuple[bytes, str, str]:
     current = url
     for _ in range(6):
         _validate_public_http_url(current)
-        with requests.get(
+        with network_call('media.image.download', requests.get,
             current,
             headers={'Accept': 'image/*', 'User-Agent': 'Nyaliv3/1.0'},
             stream=True,
@@ -169,6 +171,20 @@ def _read_source(raw_url: str, cwd: Path) -> tuple[bytes, str, str]:
     return data, mime, str(path)
 
 
+def _observe_write(write):
+    @wraps(write)
+    def observed(*args, **kwargs):
+        try:
+            artifact = write(*args, **kwargs)
+        except Exception as exc:
+            emit('media.artifact.failed', level='WARNING', operation=write.__name__, exc=exc)
+            raise
+        emit('media.artifact.stored', operation=write.__name__)
+        return artifact
+    return observed
+
+
+@_observe_write
 def store_image_artifact(raw_url: str, cwd: str | None = None) -> dict[str, Any]:
     """把图片复制到 ``<cwd>/<数据目录>/pics`` 并返回可持久化引用。"""
     root = Path(cwd or Path.cwd()).expanduser().resolve()
@@ -246,6 +262,7 @@ def _generated_image_metadata(
     }
 
 
+@_observe_write
 def store_generated_image(image: dict[str, Any], cwd: str | None = None) -> dict[str, Any]:
     """解码原生图片生成结果并保存到 ``<cwd>/<数据目录>/generated_images``。"""
     root = Path(cwd or Path.cwd()).expanduser().resolve()
@@ -267,6 +284,7 @@ def store_generated_image(image: dict[str, Any], cwd: str | None = None) -> dict
     return _generated_image_metadata(image, data, target, root, mime, output_format)
 
 
+@_observe_write
 def save_generated_image(
     image: dict[str, Any], path: str, cwd: str | None = None, *, overwrite: bool = False,
 ) -> dict[str, Any]:
@@ -531,7 +549,9 @@ def replay_bytes(artifact: dict[str, Any], tier: str = REPLAY_TIER_FULL) -> tupl
             if temp.exists():
                 temp.unlink()
         return payload, out_mime
-    except Exception:
+    except Exception as exc:
+        emit('media.replay.fallback', level='WARNING', exc=exc,
+             status='original' if tier == REPLAY_TIER_FULL else 'full')
         if tier != REPLAY_TIER_FULL:
             return replay_bytes(artifact, REPLAY_TIER_FULL)
         return data, mime

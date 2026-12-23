@@ -19,7 +19,6 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import re
 import secrets
@@ -30,9 +29,9 @@ import threading
 import time
 from typing import Any
 
-from .base_tool import Tool, noop_consumer
+from observability import bind, emit, snapshot
 
-logger = logging.getLogger(__name__)
+from .base_tool import Tool, noop_consumer
 
 # ── 模块级共享状态 ─────────────────────────────────────
 _state_lock = threading.RLock()
@@ -476,6 +475,8 @@ def _launch_async(
             raise ValueError(f'{key} 必须是非空字符串或 None')
     cwd = os.path.abspath(cwd or os.getcwd())
     task_id = secrets.token_hex(8)
+    context = snapshot()
+    started = time.monotonic()
     proc = subprocess.Popen(
         _shell_argv(cmd),
         stdin=subprocess.PIPE,
@@ -501,13 +502,20 @@ def _launch_async(
     }
     with _state_lock:
         _async_tasks[task_id] = task
-    t = threading.Thread(
-        target=_collect_async_output, args=(task_id, proc, buf), daemon=True,
-    )
+
+    def collect() -> None:
+        # 工作线程只继承观测关联字段，不带入请求对象或命令参数。
+        with bind(**context):
+            emit('shell.task.started', operation='async', task_id=task_id)
+            _collect_async_output(task_id, proc, buf)
+            emit('shell.task.finished', operation='async', task_id=task_id,
+                 exit_code=proc.returncode, size_bytes=buf.total,
+                 elapsed_ms=int((time.monotonic() - started) * 1000))
+
+    t = threading.Thread(target=collect, daemon=True)
     task["thread"] = t
     t.start()
     _clean_expired_async()
-    logger.info("已启动异步任务 %s: %s", task_id, cmd)
     return task_id
 
 
@@ -558,7 +566,6 @@ def _collect_async_output(
             task["finished_at"] = time.time()
             task["done"] = True
     buf.close()  # 先置 done 再关闭缓冲，保证被唤醒的等待者能看到 done=True
-    logger.info("异步任务 %s 完成，exit_code=%s", task_id, proc.returncode)
 
 
 def _clean_expired_async() -> None:
@@ -584,11 +591,14 @@ def _kill_async_task(task_id: str, conversation_id=None, subagent_id=None) -> di
 
     proc: subprocess.Popen | None = task.get("proc")
     try:
-        if proc is not None and proc.poll() is None:
+        running = proc is not None and proc.poll() is None
+        if running:
             _terminate_process(proc)
     except PermissionError as exc:
+        emit('shell.task.cancel_failed', level='WARNING', task_id=task_id, reason='protected', exc=exc)
         return {"found": True, "protected": True, "msg": str(exc)}
     except Exception as exc:
+        emit('shell.task.cancel_failed', level='ERROR', task_id=task_id, reason='terminate', exc=exc)
         return {"found": True, "protected": True, "msg": f'终止失败：{exc}'}
     thread = task.get("thread")
     if thread is not None:
@@ -607,9 +617,14 @@ def _kill_async_task(task_id: str, conversation_id=None, subagent_id=None) -> di
             output = _truncate_output(text)
     output = output or "(无输出)"
     exit_code = task.get("exit_code")
+    if running:
+        # 超过 join 宽限期时没有最终退出码；不把协议占位值 -1 当作实际结果。
+        if exit_code is None:
+            emit('shell.task.cancel_requested', level='WARNING', task_id=task_id)
+        else:
+            emit('shell.task.cancelled', task_id=task_id, exit_code=exit_code)
     if exit_code is None:
         exit_code = -1
-    logger.info("已终止异步任务 %s: %s，exit_code=%s", task_id, task.get("cmd"), exit_code)
     return {
         "found": True,
         "cmd": task.get("cmd", ""),
@@ -718,21 +733,27 @@ class ShellExecTool(Tool):
                 result_consumer(f"🔄 用户已确认，已在后台执行命令（task_id={task_id}）：{cmd}")
                 return {"ok": True, "msg": "异步任务已启动", "task_id": task_id}
             except Exception as exc:
-                logger.error("启动异步任务失败: %s", exc)
+                emit('shell.task.failed', level='ERROR', operation='async', reason='launch', exc=exc)
                 result_consumer("❌ 启动异步任务失败", False)
                 return {"ok": False, "msg": str(exc), "output": ""}
 
+        started = time.monotonic()
         try:
             output, exit_code = _run_sync(cmd, timeout, cwd)
+            emit('shell.task.finished', operation='sync', exit_code=exit_code,
+                 elapsed_ms=int((time.monotonic() - started) * 1000))
             output = _truncate_output(output)
             emoji = "✔" if exit_code == 0 else "⚠️"
             result_consumer(f"{emoji} 执行命令（用户已确认，exit_code={exit_code}）：{cmd}\n{output}")
             return {"ok": True, "msg": "命令执行完成", "output": output, "exit_code": exit_code}
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            emit('shell.task.failed', level='WARNING', operation='sync', reason='timeout', exc=exc,
+                 elapsed_ms=int((time.monotonic() - started) * 1000))
             result_consumer(f"⏱ 命令执行超时（{timeout}s）：{cmd}", False)
             return {"ok": False, "msg": f"命令执行超时（{timeout}s）", "output": ""}
         except Exception as exc:
-            logger.error("命令执行失败: %s", exc)
+            emit('shell.task.failed', level='ERROR', operation='sync', reason='execute', exc=exc,
+                 elapsed_ms=int((time.monotonic() - started) * 1000))
             result_consumer("❌ 执行命令失败", False)
             return {"ok": False, "msg": str(exc), "output": ""}
 
@@ -803,7 +824,6 @@ class ShellExecTool(Tool):
             cwd = kwargs.get('__cwd__')
         ans = (answer or "").strip()
         if ans == "允许":
-            logger.info("用户已确认执行命令 [%s]", cmd)
             return self._do_exec(
                 cmd, mode, timeout, cwd, result_consumer,
                 **_owner_context(kwargs, web=True),
@@ -1035,7 +1055,6 @@ class ShellKillTool(Tool):
         result_consumer = result_consumer or noop_consumer
         ans = (answer or "").strip()
         if ans == "允许":
-            logger.info("用户已确认终止任务 [%s]", task_id or "全部")
             return self._do_kill(
                 task_id, result_consumer,
                 **_owner_context(kwargs, web=True),
@@ -1136,16 +1155,14 @@ class ShellSendInputTool(Tool):
             stdin.flush()
             if close_stdin:
                 stdin.close()
-                logger.info("异步任务 %s 的 stdin 已关闭", task_id)
-            logger.info("已向异步任务 %s 发送输入: %s", task_id, input_text)
             result_consumer(f"⌨️ 键入文本：{input_text}")
             return {"ok": True, "msg": "输入已发送"}
         except (BrokenPipeError, OSError) as exc:
-            logger.error("向异步任务 %s 发送 stdin 失败: %s", task_id, exc)
+            emit('shell.stdin.failed', level='WARNING', task_id=task_id, reason='io', exc=exc)
             result_consumer("❌ 发送输入失败：进程可能已关闭 stdin", False)
             return {"ok": False, "msg": f"发送输入失败: {exc}"}
         except Exception as exc:
-            logger.error("向异步任务 %s 发送 stdin 异常: %s", task_id, exc)
+            emit('shell.stdin.failed', level='ERROR', task_id=task_id, reason='write', exc=exc)
             result_consumer(f"❌ 发送输入异常：{exc}", False)
             return {"ok": False, "msg": str(exc)}
 
@@ -1183,7 +1200,6 @@ class ShellSendInputTool(Tool):
         result_consumer = result_consumer or noop_consumer
         ans = (answer or "").strip()
         if ans == "允许":
-            logger.info("用户已确认发送输入 [%s] -> %s", task_id, input_text)
             return self._do_send_input(
                 task_id, input_text, close_stdin, result_consumer,
                 **_owner_context(kwargs, web=True),

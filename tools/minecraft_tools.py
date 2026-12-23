@@ -12,6 +12,8 @@ from typing import Any
 
 import requests
 
+from observability import network_call
+
 from .base_tool import Tool, noop_consumer
 
 
@@ -218,9 +220,8 @@ class _MinecraftApiTool(Tool):
     ) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         try:
-            response = requests.request(
-                method,
-                url,
+            response = network_call(
+                'tool.minecraft', requests.request, method, url,
                 params=params,
                 json=json_body,
                 timeout=self.timeout,

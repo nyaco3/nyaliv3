@@ -16,9 +16,12 @@ import unicodedata
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import wraps
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import urlparse, urlsplit, urlunsplit
+
+from observability import emit
 
 # 协议后缀：endpoint 现在只保存基础地址，完整请求地址由 api_type 推导。
 ENDPOINT_SUFFIXES = ('/chat/completions', '/responses')
@@ -86,6 +89,21 @@ class UnknownModelError(LookupError):
 
 class UnknownModelSourceError(LookupError):
     """找不到指定连接源。"""
+
+
+def _observe_change(change):
+    """只在写方法退出事务后记录结果；模型 ID 也可能包含账号别名。"""
+    @wraps(change)
+    def observed(*args, **kwargs):
+        try:
+            result = change(*args, **kwargs)
+        except Exception as exc:
+            emit('model_source.failed', level='WARNING', operation=change.__name__, exc=exc)
+            raise
+        emit('model_source.completed', operation=change.__name__,
+             status='not_found' if result is False else 'ok')
+        return result
+    return observed
 
 
 class ModelSourceStore:
@@ -443,6 +461,7 @@ class ModelSourceStore:
             changed += 1
         return changed
 
+    @_observe_change
     def _initialize(self) -> None:
         with self._init_lock:
             conn = self._connect()
@@ -814,6 +833,7 @@ class ModelSourceStore:
         if row is not None:
             raise ModelSourceExistsError(f'模型 ID 已存在：{row["id"]}')
 
+    @_observe_change
     def create(self, source: dict[str, Any], *, migration: bool = False) -> dict[str, Any]:
         """兼容旧扁平创建；精确复用相同 endpoint/api_type/api_key/provider 连接。"""
         item = self.validate(source, migration=migration)
@@ -878,6 +898,7 @@ class ModelSourceStore:
         } for row in connection_rows]
         return [self.public_source(source) for source in sources] if public else sources
 
+    @_observe_change
     def sync_chatgpt(self, name: str, provider: str, models: list[dict]) -> None:
         """Replace one account's catalog atomically. Only used by local OAuth management."""
         from chatgpt_oauth import RESOURCE
@@ -902,6 +923,7 @@ class ModelSourceStore:
             for i, item in enumerate(items):
                 self._insert_model(conn, item, source_id, now + i * 0.00001)
 
+    @_observe_change
     def create_source(self, source: dict[str, Any]) -> dict[str, Any]:
         """原子创建一个具名连接源及其 1~50 个模型。"""
         if not isinstance(source, dict):
@@ -947,6 +969,7 @@ class ModelSourceStore:
             conn.close()
         return next(source for source in self.list_sources() if source['id'] == connection_id)
 
+    @_observe_change
     def add_models(self, source_id: int, models: Any) -> list[dict[str, Any]]:
         """向一个连接源原子添加 1~50 个模型。"""
         conn = self._connect()
@@ -979,6 +1002,7 @@ class ModelSourceStore:
             conn.close()
         return [self.require(item['id']) for item in items]
 
+    @_observe_change
     def update_source(self, source_id: int, patch: Any) -> dict[str, Any]:
         """部分更新连接源；ChatGPT 托管连接只能单独修改 cache_key_override。
 
@@ -1076,6 +1100,7 @@ class ModelSourceStore:
             conn.close()
         return next(item for item in self.list_sources() if item['id'] == source_id)
 
+    @_observe_change
     def update_model(self, model_id: str, patch: Any) -> dict[str, Any]:
         """部分更新模型：本地 ID 只读，其余字段按所属连接的协议重新校验。"""
         if not isinstance(patch, dict):
@@ -1147,6 +1172,7 @@ class ModelSourceStore:
             conn.close()
         return self.require(model_id)
 
+    @_observe_change
     def delete(self, model_id: str) -> bool:
         """兼容旧接口：仅删除模型，不自动删除其连接源。"""
         conn = self._connect()
@@ -1171,6 +1197,7 @@ class ModelSourceStore:
         finally:
             conn.close()
 
+    @_observe_change
     def delete_source(self, source_id: int, *, cascade: bool = False) -> bool:
         """删除连接源；默认拒绝非空源，仅 cascade=True 显式级联模型。"""
         conn = self._connect()

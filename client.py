@@ -18,6 +18,7 @@ import chatgpt_plan
 from artifacts import original_image, replay_data_url
 from image_policy import KIND_DUP, TIER_THUMB, ReplayCursor
 from model_sources import build_endpoint, get_default_model_source_store
+from observability import bind, emit, network_call, snapshot
 from reasoning_state import compatible as reasoning_compatible, origin_for
 
 
@@ -286,10 +287,12 @@ def _post_cancellable(session, cancel_event, url, **kwargs):
     done = threading.Event()
     lock = threading.Lock()
     state = {'abandoned': False}
+    fields = snapshot()
 
     def connect() -> None:
         try:
-            box['resp'] = session.post(url, stream=True, **kwargs)
+            with bind(**fields):
+                box['resp'] = network_call('model.stream', session.post, url, stream=True, **kwargs)
         except BaseException as exc:    # noqa: BLE001 —— 原样转交调用线程
             box['exc'] = exc
         with lock:
@@ -331,7 +334,7 @@ def _open_stream(
     session = _stream_session()
     if cancel_event is None:
         try:
-            with session.post(
+            with network_call('model.stream', session.post,
                 url, json=json, data=data, headers=headers, stream=True, timeout=timeout,
                 allow_redirects=allow_redirects,
             ) as resp:
@@ -697,6 +700,9 @@ def _plan_error(cfg, headers, resp, event=None):
     info = chatgpt_plan.diagnostics(resp.text[:8192] if event is None else event, resp.headers)
     code = info.get('code', '')
     normalized = code.replace('subscription_sharing_v2_', 'subscription_sharing_')
+    # diagnostics 只限制了字符集，未知上游 code 仍可能包含原文或身份信息。
+    emit('model.plan.failed', level='WARNING', kind='http' if event is None else 'stream',
+         error_code=normalized if normalized in chatgpt_plan.MESSAGES else 'unknown')
     if normalized == chatgpt_plan.LIMIT:
         _plan_observe(cfg, headers, limit=True)
     if status == 401 or event is not None:
@@ -815,6 +821,7 @@ def _replay_image_entries(images, cursor, cfg=None):
             value = original_image(image) if upload else replay_data_url(image, kind)
         except Exception as exc:
             # 已失效的本地文件不能锁死整个会话；网络失败则必须显式上报。
+            emit('media.replay.unavailable', level='WARNING', exc=exc, reason='local_read')
             entries.append(('text', _image_unavailable_text(image, exc)))
             continue
         if upload:
@@ -944,7 +951,8 @@ def completions(message_seq, tools=None, model=None):
 	  "top_logprobs": None
 	})
 	url, headers = endpoint_for(model)
-	resp = requests.post(url, data=payload, headers=headers, timeout=REQUEST_TIMEOUT)
+	resp = network_call('model.completion', requests.post, url, data=payload, headers=headers,
+	                    timeout=REQUEST_TIMEOUT)
 	return resp.json()
 
 def normalize_chat_usage(raw: dict) -> dict:
@@ -1422,7 +1430,7 @@ def generate_image(
         }],
         'tool_choice': 'auto',
     }
-    with requests.post(
+    with network_call('model.image', requests.post,
         build_endpoint(cfg['endpoint'], 'responses'),
         json=payload,
         headers=_auth_headers(cfg, 'application/json'),
@@ -1459,9 +1467,9 @@ def analyze_video(cfg, item, data, prompt):
             {'type': 'input_text', 'text': prompt + '\n请实际查看视频，给出关键证据的时间戳；无法确认的内容请明示。'},
         ]}],
     }
-    with requests.post(build_endpoint(cfg['endpoint'], 'responses'), json=payload,
-                       headers=_auth_headers(cfg, 'application/json'), timeout=REQUEST_TIMEOUT,
-                       allow_redirects=False) as resp:
+    with network_call('model.video', requests.post, build_endpoint(cfg['endpoint'], 'responses'),
+                      json=payload, headers=_auth_headers(cfg, 'application/json'),
+                      timeout=REQUEST_TIMEOUT, allow_redirects=False) as resp:
         if resp.status_code != 200:
             raise RuntimeError(f'托管视频分析失败（HTTP {resp.status_code}）')
         response = resp.json()
