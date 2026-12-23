@@ -754,6 +754,7 @@
         tokens: state.usage.tokens,
         hit: state.usage.hit,
         miss: state.usage.miss,
+        cache_known: state.usage.cacheKnown, cache_unknown_tokens: state.usage.cacheUnknownTokens,
         completion: state.usage.completion,
         write: state.usage.write,
         cost: null,
@@ -796,7 +797,7 @@
 
       items.forEach((item, position) => {
         const limit = Number(item.context_limit) || contextLimitFor(item.model);
-        const accounted = [item.hit, item.miss, item.completion]
+        const accounted = [item.hit, item.miss, item.cache_unknown_tokens, item.completion]
           .reduce((sum, value) => sum + Math.max(0, Number(value) || 0), 0);
         // 文本百分比只比较实际 token 组分，不把 Free（上下文余量）计入分母。
         const hitPct = pct(item.hit, accounted);
@@ -804,23 +805,26 @@
         const outPct = pct(item.completion, accounted);
         // 背景切片仍按上下文上限计算，保留原有 Free 余量与柱宽逻辑。
         const hitBarPct = pct(item.hit, limit);
-        const missBarPct = pct(item.miss, limit);
+        const missBarPct = pct(item.cache_known === false ? item.cache_unknown_tokens : item.miss, limit);
         const outBarPct = pct(item.completion, limit);
         // 上游没给 usage 的那一次请求 token 不可知：只如实标「未知」，
         // 绝不把未知当成 0（那等于宣称这次请求没烧 token）。
         const known = item.tokens_known !== false && item.unknown !== true;
+        const cacheKnown = known && item.cache_known !== false;
+        const fmtCache = (value) => cacheKnown ? fmtN(value) : "未知";
+        const inputNote = known && !cacheKnown ? ` · 输入 ${fmtN(item.cache_unknown_tokens)}，缓存未知` : "";
         const fmtTok = (value) => (known ? fmtN(value) : "未知");
         const row = el("div", "token-ledger-grid token-ledger-row" + (item.legacy ? " is-legacy" : ""));
         row.setAttribute("role", "row");
         row.setAttribute(
           "aria-label",
-          `第 ${item.index || position + 1} 轮，Hit ${fmtTok(item.hit)}，Miss ${fmtTok(item.miss)}，` +
+          `第 ${item.index || position + 1} 轮${inputNote}，Hit ${fmtCache(item.hit)}，Miss ${fmtCache(item.miss)}，` +
           `Out ${fmtTok(item.completion)}，Write ${fmtTok(item.write)}，开销 ${fmtCost(item.cost)}`
         );
 
         const bars = el("div", "token-ledger-bars");
         bars.setAttribute("aria-hidden", "true");
-        [["hit", hitBarPct], ["miss", missBarPct], ["out", outBarPct]].forEach(([kind, width]) => {
+        [["hit", hitBarPct], [cacheKnown ? "miss" : "unclassified", missBarPct], ["out", outBarPct]].forEach(([kind, width]) => {
           const bar = el("span", "is-" + kind);
           bar.style.width = width + "%";
           bars.appendChild(bar);
@@ -833,15 +837,16 @@
         copy.appendChild(el(
           "small",
           null,
-          `#${item.index || position + 1} · ${item.model || "未知模型"} · ${formatTokens(limit)} context`
+          `#${item.index || position + 1} · ${item.model || "未知模型"} · ${formatTokens(limit)} context` + inputNote
           + (known ? "" : " · 用量未知" + (item.unknown_reason ? "（" + item.unknown_reason + "）" : ""))
         ));
         row.appendChild(copy);
-        row.appendChild(metric(fmtTok(item.hit), known ? hitPct : null, "—"));
-        row.appendChild(metric(fmtTok(item.miss), known ? missPct : null, "—"));
+        row.appendChild(metric(fmtCache(item.hit), cacheKnown ? hitPct : null, "—"));
+        row.appendChild(metric(fmtCache(item.miss), cacheKnown ? missPct : null, "—"));
         row.appendChild(metric(fmtTok(item.completion), known ? outPct : null, "—"));
         row.appendChild(metric(fmtTok(item.write), null, known ? "-" : "—"));
-        row.appendChild(metric(fmtCost(item.cost), null, item.legacy ? "历史累计不可拆分" : "本轮"));
+        row.appendChild(metric(fmtCost(item.cost), null, item.legacy ? "历史累计不可拆分" :
+          (known && !cacheKnown && item.cost != null ? "按未命中估算" : "本轮")));
         table.appendChild(row);
       });
       body.appendChild(table);
@@ -1851,6 +1856,7 @@
       miss: 0,          // 刷新/重进后恢复）；cost 由后端按实际使用模型单价
       completion: 0,    // 累计（真实计费，切模型不影响历史金额），随 usage 段下发
       write: 0,
+      cacheKnown: true, cacheUnknownTokens: 0, totalCacheUnknownTokens: 0,
       totalHit: 0,
       totalMiss: 0,
       totalCompletion: 0,
@@ -4097,14 +4103,72 @@
       removeSource.type = "button";
       removeSource.setAttribute("aria-label", "删除连接源 " + (source.name || source.id));
       removeSource.addEventListener("click", () => deleteModelSource(source, removeSource));
-      groupActions.append(editSource, removeSource);
+      const plan = source.provider?.startsWith("chatgpt:");
+      if (!plan) groupActions.appendChild(editSource);
+      groupActions.appendChild(removeSource);
       head.appendChild(groupActions);
       group.appendChild(head);
 
       const meta = el("div", "source-group-meta");
       meta.appendChild(el("span", null, sourceProtocolLabel(source.api_type)));
-      if (source.provider) meta.appendChild(el("span", null, source.provider));
-      meta.appendChild(el("span", source.has_api_key ? "source-item-key" : "", source.has_api_key ? "● KEY 已保存" : "○ 无 KEY"));
+      if (plan) {
+        meta.appendChild(el("span", null, "ChatGPT · " + source.plan_status));
+        const usage = source.plan_usage;
+        if (usage) {
+          meta.appendChild(el("span", null, "套餐 · " + (usage.type || "未返回类型")));
+          if (usage.limited) meta.appendChild(el("span", null, "近期触及套餐或应用上限"));
+          for (const windowInfo of usage.windows) {
+            const {minutes, remaining, reset, observed, kind} = windowInfo;
+            const period = !minutes ? (kind === "primary" ? "主窗口" : "次窗口")
+              : minutes % 1440 === 0 ? (minutes / 1440) + " 天"
+              : minutes % 60 === 0 ? (minutes / 60) + " 小时" : minutes + " 分钟";
+            const time = new Date(observed * 1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
+            const item = el("span", null, period + "剩余 " + remaining + "% · " + time);
+            if (reset) item.title = "重置时间 " + new Date(reset * 1000).toLocaleString();
+            meta.appendChild(item);
+          }
+          if (usage.credits) {
+            const updated = new Date(usage.credits.observed * 1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
+            meta.appendChild(el("span", null, "积分余额 " + usage.credits.balance + " · " + updated));
+          }
+          const link = el("a", null, usage.windows.length || usage.credits ? "查看官方用量 ↗" : "额度 · 前往 ChatGPT 查看 ↗");
+          link.href = "https://chatgpt.com/settings/usage";
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          meta.appendChild(link);
+        }
+      } else {
+        if (source.provider) meta.appendChild(el("span", null, source.provider));
+        meta.appendChild(el("span", source.has_api_key ? "source-item-key" : "", source.has_api_key ? "● KEY 已保存" : "○ 无 KEY"));
+      }
+      if (source.api_type === "responses" && typeof source.cache_key_override === "boolean") {
+        const label = el("label", "source-cache-toggle");
+        label.title = "开启后允许上游返回的缓存键替换本地会话键。关闭仍会发送当前键。";
+        const box = el("input");
+        box.type = "checkbox";
+        box.checked = source.cache_key_override;
+        box.setAttribute("aria-label", `${source.name}：缓存键覆盖`);
+        box.addEventListener("change", async () => {
+          box.disabled = true;
+          const enabled = box.checked;
+          try {
+            const data = await sourceRequest(`/api/model-sources/${encodeURIComponent(source.id)}`, {
+              method: "PATCH", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ cache_key_override: enabled }),
+            });
+            if (data?.source?.cache_key_override !== enabled) throw new Error("服务端未保存缓存键设置");
+            source.cache_key_override = enabled;
+            setSourceStatus(`${source.name}：缓存键覆盖已${enabled ? "开启" : "关闭"}，下次请求生效。`, "success");
+          } catch (error) {
+            box.checked = source.cache_key_override;
+            setSourceStatus(error.message, "error");
+          } finally {
+            box.disabled = false;
+          }
+        });
+        label.append(box, "缓存键覆盖");
+        meta.appendChild(label);
+      }
       group.appendChild(meta);
 
       const models = Array.isArray(source.models) ? source.models : [];
@@ -4131,7 +4195,8 @@
         removeModel.type = "button";
         removeModel.setAttribute("aria-label", "删除模型 " + (model.display_name || model.id));
         removeModel.addEventListener("click", () => deleteSourceModel(model, removeModel));
-        rowActions.append(editModel, removeModel);
+        if (!plan) rowActions.appendChild(editModel);
+        rowActions.appendChild(removeModel);
         row.appendChild(rowActions);
         modelList.appendChild(row);
       });
@@ -4140,7 +4205,7 @@
       const add = el("button", "source-group-add", "＋ 添加模型");
       add.type = "button";
       add.addEventListener("click", () => setAppendSourceMode(source, true));
-      group.appendChild(add);
+      if (!plan) group.appendChild(add);
       fragment.appendChild(group);
     });
     sourceUI.list.appendChild(fragment);
@@ -4153,6 +4218,7 @@
     }
     try {
       const data = await sourceRequest("/api/model-sources");
+      $("#planLogin").hidden = !data.chatgpt_local;
       state.sources = (data && data.sources) || [];
       renderSourceList();
       return state.sources;
@@ -4874,6 +4940,38 @@
   });
   sourceUI.addModel.addEventListener("click", () => addSourceModelCard({}, true));
   sourceUI.fetchModels.addEventListener("click", () => { void fetchRemoteModels(); });
+  const planPanel = $("#planLogin");
+  planPanel.addEventListener("click", async (event) => {
+    const action = event.target.dataset.plan;
+    if (!action) return;
+    const profile = $("#planProfile").value.trim();
+    const status = $("#planStatus");
+    if (action === "logout" && !window.confirm("退出 ChatGPT 账号 " + profile + "？后续套餐请求将停止。")) return;
+    const cancel = planPanel.querySelector('[data-plan="cancel"]');
+    const send = () => sourceRequest("/api/model-sources/chatgpt", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({action, profile, consent: $("#planConsent").checked}),
+    });
+    if (action === "cancel") {
+      try { await send(); } catch (error) { status.textContent = error.message; }
+      return;
+    }
+    const fields = planPanel.querySelectorAll('input, button:not([data-plan="cancel"])');
+    fields.forEach((field) => { field.disabled = true; });
+    cancel.hidden = action !== "login";
+    status.textContent = action === "login" ? "请在系统浏览器中授权，5 分钟内有效。" : "正在处理…";
+    try {
+      const result = await send();
+      await refreshSourceData();
+      status.textContent = result.message;
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      fields.forEach((field) => { field.disabled = false; });
+      cancel.hidden = true;
+      $("#planConsent").checked = false;
+    }
+  });
   sourceUI.newMode.addEventListener("click", () => setCreateSourceMode(true));
   sourceUI.dialog.addEventListener("click", (event) => {
     if (event.target.closest("[data-source-close]")) closeSourceDialog();
@@ -4893,6 +4991,7 @@
     state.usage = {
       tokens: 0, hit: 0, miss: 0, completion: 0, write: 0,
       totalHit: 0, totalMiss: 0, totalCompletion: 0, totalWrite: 0,
+      cacheKnown: true, cacheUnknownTokens: 0, totalCacheUnknownTokens: 0,
       cost: 0, history: [],
     };
     renderCtx();
@@ -4912,6 +5011,9 @@
       tokens: Number(u.tokens) || 0,
       hit: Number(u.hit) || 0,
       miss: Number(u.miss) || 0,
+      cacheKnown: u.cache_known !== false,
+      cacheUnknownTokens: Number(u.cache_unknown_tokens) || 0,
+      totalCacheUnknownTokens: Number(u.total_cache_unknown_tokens) || 0,
       completion: Number(u.completion) || 0,
       write: Number(u.write) || 0,
       totalHit: Number(u.total_hit) || 0,
@@ -4951,6 +5053,7 @@
       const node = els.ctxSegs.find((item) => item.dataset.seg === seg.key);
       if (!node) return;
       node.style.width = seg.width + "%";
+      node.classList.toggle("is-unclassified", !!seg.unclassified);
       node.title = seg.title;
     });
     els.ctxBar.classList.toggle("warn", bar.warn);
@@ -5308,6 +5411,8 @@
     const unknown = u.unknown === true || u.tokens_known === false;
     const hit = unknown ? null : Number(u.prompt_cache_hit_tokens) || 0;
     const miss = unknown ? null : Number(u.prompt_cache_miss_tokens) || 0;
+    const cacheKnown = !unknown && u.cache_known !== false;
+    const cacheUnknownTokens = Number(u.cache_unknown_tokens) || 0;
     const comp = unknown ? null : Number(u.completion_tokens) || 0;
     const write = unknown ? null : Number(u.prompt_cache_write_tokens) || 0;
     const total = unknown ? null : Number(u.total_tokens) || 0;
@@ -5325,6 +5430,7 @@
         label: u.turn_label || (sub ? "子代理调用" : "模型调用"), model: u.model || els.modelSel.value,
         context_limit: Number(u.context_limit) || state.ctxLimit,
         tokens: total, hit, miss, completion: comp, write,
+        cache_known: cacheKnown, cache_unknown_tokens: cacheUnknownTokens,
         unknown, tokens_known: !unknown, unknown_reason: u.unknown_reason,
         cost: u.turn_cost != null && Number.isFinite(Number(u.turn_cost)) ? Number(u.turn_cost) : null,
         cost_complete: u.cost_complete, unknown_cost_attempts: u.unknown_cost_attempts,
@@ -5334,7 +5440,8 @@
       // 兼容旧服务：只有明确主键才能差量累计，防止恢复重放双计。
       // 未知用量不参与差量：同一 invocation 由「已知」被改写成「未知」时，
       // 倒扣旧值会把累计水位改小（等于宣称这次请求退了 token）。
-      if (!u.session_usage && !unknown) {
+      if (!u.session_usage && !unknown && !sub) {
+        state.usage.totalCacheUnknownTokens += cacheUnknownTokens - (Number(previous?.cache_unknown_tokens) || 0);
         state.usage.totalHit += hit - (previous ? Number(previous.hit) || 0 : 0);
         state.usage.totalMiss += miss - (previous ? Number(previous.miss) || 0 : 0);
         state.usage.totalCompletion += comp - (previous ? Number(previous.completion) || 0 : 0);
@@ -5343,18 +5450,20 @@
     }
     if (!sub && !unknown && [u.total_tokens, u.prompt_cache_hit_tokens,
       u.prompt_cache_miss_tokens, u.completion_tokens, u.prompt_cache_write_tokens].some((n) => n != null)) {
-      Object.assign(state.usage, { tokens: total, hit, miss, completion: comp, write });
+      Object.assign(state.usage, { tokens: total, hit, miss, cacheKnown, cacheUnknownTokens, completion: comp, write });
     }
     const summary = u.session_usage;
     if (summary) {
       // 子 raw usage 不代表主上下文；但 session_usage 是主上下文权威摘要。
       // 部分旧摘要没带水位时保持原值，不能把缺失字段强制写成 0。
       const fields = { tokens: "tokens", hit: "hit", miss: "miss", completion: "completion", write: "write",
+        cache_unknown_tokens: "cacheUnknownTokens", total_cache_unknown_tokens: "totalCacheUnknownTokens",
         total_hit: "totalHit", total_miss: "totalMiss", total_completion: "totalCompletion",
         total_write: "totalWrite", total_cost: "cost" };
       Object.entries(fields).forEach(([key, target]) => {
         if (summary[key] != null && Number.isFinite(Number(summary[key]))) state.usage[target] = Number(summary[key]);
       });
+      if (summary.cache_known != null) state.usage.cacheKnown = summary.cache_known;
       if (summary.cost_complete != null) state.usage.costComplete = summary.cost_complete;
       else if (summary.total_cost != null) state.usage.costComplete = true;
       state.usage.unknownCostAttempts = Number(summary.unknown_cost_attempts) || 0;

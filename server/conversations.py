@@ -207,15 +207,16 @@ SCOPE_MAIN = 'main'
 SCOPE_SUBAGENT = 'subagent'
 
 # 最新一轮（主对话上下文水位）
-_USAGE_TURN_KEYS = ('tokens', 'hit', 'miss', 'completion', 'write')
+_USAGE_TURN_KEYS = ('tokens', 'hit', 'miss', 'completion', 'write', 'cache_unknown_tokens')
 # 累计增量
-_USAGE_TOTAL_KEYS = ('total_hit', 'total_miss', 'total_completion', 'total_write')
+_USAGE_TOTAL_KEYS = ('total_hit', 'total_miss', 'total_completion', 'total_write', 'total_cache_unknown_tokens')
 _USAGE_INPUT_KEYS = _USAGE_TURN_KEYS + _USAGE_TOTAL_KEYS
 
 
 def _empty_scope_stats() -> dict[str, Any]:
     return {
         'total_hit': 0, 'total_miss': 0, 'total_completion': 0, 'total_write': 0,
+        'total_cache_unknown_tokens': 0,
         'total_cost': 0.0, 'invocations': 0,
         'unknown_cost_attempts': 0, 'cost_complete': True,
     }
@@ -225,6 +226,7 @@ def _empty_subagent_stats(model: str | None = None) -> dict[str, Any]:
     return {
         'model': model or '',
         'total_hit': 0, 'total_miss': 0, 'total_completion': 0, 'total_write': 0,
+        'total_cache_unknown_tokens': 0,
         'tokens': 0, 'cost': 0.0, 'invocations': 0,
         'unknown_cost_attempts': 0, 'cost_complete': True,
     }
@@ -297,6 +299,7 @@ def session_usage_summary(usage: dict | None) -> dict[str, Any]:
     data = _normalize_usage(usage)
     summary = {key: data[key] for key in _USAGE_INPUT_KEYS}
     summary.update({
+        'cache_known': data.get('cache_known', True),
         'total_cost': data['total_cost'],
         'cost_complete': data['cost_complete'],
         'unknown_cost_attempts': data['unknown_cost_attempts'],
@@ -1534,6 +1537,10 @@ class ConversationStore:
         clean = {k: int(v) for k, v in usage.items() if k in _USAGE_INPUT_KEYS}
         if not clean and not unknown:
             return None
+        # 旧调用者没有 cache_known，沿用原口径；整次无 usage 与缺少缓存细分不同。
+        cache_known = usage.get('cache_known') is not False and not unknown
+        if not cache_known and not unknown:
+            clean['total_cache_unknown_tokens'] = clean.get('cache_unknown_tokens', 0)
         scope = SCOPE_SUBAGENT if scope == SCOPE_SUBAGENT else SCOPE_MAIN
         # 子代理上下文与主对话上下文互不相干，绝不允许覆盖主水位
         if scope == SCOPE_SUBAGENT:
@@ -1554,7 +1561,7 @@ class ConversationStore:
             actual_model = model or conv.model
             turn_cost = None if unknown else compute_cost_known(
                 clean.get('total_hit', 0),
-                clean.get('total_miss', 0),
+                clean.get('total_miss', 0) + clean.get('total_cache_unknown_tokens', 0),
                 clean.get('total_completion', 0),
                 model=actual_model,
                 write=clean.get('total_write', 0),
@@ -1569,6 +1576,8 @@ class ConversationStore:
                 'tokens': clean.get('tokens', 0),
                 'hit': clean.get('hit', 0),
                 'miss': clean.get('miss', 0),
+                'cache_known': cache_known,
+                'cache_unknown_tokens': clean.get('cache_unknown_tokens', 0),
                 'completion': clean.get('completion', 0),
                 'write': clean.get('write', 0),
                 'cost': turn_cost,          # None = 费用未知（未定价 / 无 usage）
@@ -1585,6 +1594,9 @@ class ConversationStore:
                     turn_entry['reason'] = ' '.join(str(unknown_reason).split())[:200]
 
             if update_context:
+                if not unknown:
+                    merged['cache_known'] = cache_known
+                    merged['cache_unknown_tokens'] = clean.get('cache_unknown_tokens', 0)
                 for key in _USAGE_TURN_KEYS:
                     if key in clean:
                         merged[key] = clean[key]
@@ -1607,7 +1619,7 @@ class ConversationStore:
                 if actual_model:
                     sub['model'] = actual_model
                 for key in _USAGE_TOTAL_KEYS:
-                    sub[key] += clean.get(key, 0)
+                    sub[key] = sub.get(key, 0) + clean.get(key, 0)
                 # 与 subagent done 段的 tokens 口径一致：各轮 total_tokens 之和
                 sub['tokens'] += clean.get('tokens', 0)
                 sub['invocations'] += 1

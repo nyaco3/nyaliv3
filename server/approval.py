@@ -223,11 +223,7 @@ def review_permission(
         raise ApprovalError(f'审批模型 {model} 的协议 {api_type!r} 不受支持')
     responses = api_type == 'responses'
 
-    if responses:
-        url, headers = responses_endpoint_for(model)
-        headers = {**headers, 'Accept': 'application/json'}
-    else:
-        url, headers = endpoint_for(model)
+    from client import chatgpt_auxiliary, is_chatgpt
     messages = [
         {'role': 'system', 'content': SYSTEM_PROMPT},
         {'role': 'user', 'content': _build_user_prompt(
@@ -241,7 +237,15 @@ def review_permission(
             recent_user_message=recent_user_message,
         )},
     ]
+    if is_chatgpt(cfg):
+        try:
+            body = chatgpt_auxiliary(cfg, messages, {'type': 'json_schema', **DECISION_SCHEMA})
+            return _parse_decision(_responses_text(body))
+        except Exception as exc:
+            raise ApprovalError('ChatGPT 审批未完成，请人工确认') from exc
     if responses:
+        url, headers = responses_endpoint_for(model)
+        headers = {**headers, 'Accept': 'application/json'}
         base: dict[str, Any] = {
             'model': api_model_for(model),
             'input': messages,
@@ -259,6 +263,7 @@ def review_permission(
             {**base, 'text': {'format': {'type': 'json_object'}}},
         ]
     else:
+        url, headers = endpoint_for(model)
         base = {
             'model': api_model_for(model),
             'messages': messages,

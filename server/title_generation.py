@@ -8,7 +8,7 @@ import uuid
 
 import requests
 from model_sources import build_endpoint
-from client import _auth_headers, _responses_usage
+from client import _auth_headers, _responses_usage, normalize_chat_usage
 
 NAMESPACE = 'title_generation'
 KEY = 'model'
@@ -20,6 +20,12 @@ SYSTEM = '为用户的首条消息生成简短准确的会话标题。只返回�
 def request_title(cfg, user_text):
     responses = cfg['api_type'] == 'responses'
     messages = [{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': user_text[:2000]}]
+    from client import chatgpt_auxiliary, is_chatgpt
+    if is_chatgpt(cfg):
+        from .approval import _responses_text
+        body = chatgpt_auxiliary(cfg, messages)
+        title = ' '.join(_responses_text(body).split()).strip('"‘’“”')[:120]
+        return title, _responses_usage(body['usage']) if body.get('usage') else None
     payload = {'model': cfg['api_model'], 'stream': False}
     if responses:
         payload.update(input=messages, store=False, max_output_tokens=128)
@@ -79,12 +85,13 @@ class TitleGenerator:
             try:
                 title, usage = request_title(cfg, first)
                 if usage:
-                    hit = int(usage.get('prompt_cache_hit_tokens') or
-                              (usage.get('prompt_tokens_details') or {}).get('cached_tokens') or 0)
+                    usage = normalize_chat_usage(usage)
+                    hit = usage['prompt_cache_hit_tokens']
+                    miss = usage['prompt_cache_miss_tokens']
                     prompt = int(usage.get('prompt_tokens') or 0)
-                    miss = int(usage.get('prompt_cache_miss_tokens', max(0, prompt-hit)))
                     out = int(usage.get('completion_tokens') or 0)
                     self.store.save_usage(cid, {'tokens': prompt+out, 'hit': hit, 'miss': miss,
+                        'cache_known': usage['cache_known'], 'cache_unknown_tokens': usage['cache_unknown_tokens'],
                         'completion': out, 'total_hit': hit, 'total_miss': miss, 'total_completion': out},
                         model=model, label='自动生成标题', update_context=False, invocation_id=invocation_id)
                 else:

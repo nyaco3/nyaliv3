@@ -3895,6 +3895,10 @@ button {
   background: var(--ledger-miss);
 }
 
+.token-ledger-bars .is-unclassified,
+:root .ctx-seg.is-miss.is-unclassified {
+  background: repeating-linear-gradient(120deg, #8997a888 0 4px, #8997a844 4px 8px);
+}
 .token-ledger-legend .is-out,
 .token-ledger-bars .is-out {
   background: var(--ledger-out);
@@ -6669,6 +6673,21 @@ button {
   padding: 0.72rem 0.75rem 0.42rem;
 }
 
+.plan-login {
+  padding: .65rem .75rem;
+  margin-bottom: .65rem;
+  font-size: .78rem;
+  line-height: 1.55;
+  max-height: 55%;
+  overflow-y: auto;
+}
+.plan-login summary { cursor: pointer; font-weight: 600; }
+.plan-login p, .plan-login div { margin-top: .45rem; overflow-wrap: anywhere; }
+.plan-login label { display: block; margin-top: .35rem; }
+.plan-login input:not([type=checkbox]) { width: 60%; padding: .2rem; }
+.plan-login div { display: flex; flex-wrap: wrap; gap: .35rem; }
+.source-group-meta code { overflow-wrap: anywhere; }
+
 .source-group-heading { min-width: 0; }
 
 .source-group-name {
@@ -6712,6 +6731,19 @@ button {
   background: var(--mint-50);
   color: var(--mint-500);
 }
+
+.source-group-meta .source-cache-toggle {
+  display: inline-flex;
+  gap: .35rem;
+  align-items: center;
+  padding: .18rem .45rem;
+  background: var(--cream-100);
+  border-radius: var(--radius-full);
+  color: var(--brown-600);
+  cursor: pointer;
+  font-size: .72rem;
+}
+.source-cache-toggle input { margin: 0; accent-color: var(--mint-500); cursor: inherit; }
 
 .source-delete,
 .source-model-delete,

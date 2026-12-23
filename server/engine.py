@@ -329,8 +329,8 @@ class _UsageRecorder:
         miss = int(u.get('prompt_cache_miss_tokens') or 0)
         comp = int(u.get('completion_tokens') or 0)
         write = int(u.get('prompt_cache_write_tokens') or 0)
-        # 「上游没报缓存细分就整段按未命中计价」的兜底，已由 normalize_chat_usage
-        # 统一负责（它保证两个细分键必然存在），此处不再重复判断，避免两处口径漂移。
+        # 未披露缓存细分的输入只在估算费用时按未命中价算，不参与命中率。
+        unclassified = u['cache_unknown_tokens']
         tokens = int(u.get('total_tokens') or 0)
         payload = {
             **u,
@@ -343,13 +343,14 @@ class _UsageRecorder:
         if self.store is not None and self.conversation_id:
             merged = self.store.save_usage(self.conversation_id, {
                 'tokens': tokens, 'hit': hit, 'miss': miss,
+                'cache_known': u['cache_known'], 'cache_unknown_tokens': unclassified,
                 'completion': comp, 'write': write,
                 'total_hit': hit, 'total_miss': miss,
                 'total_completion': comp, 'total_write': write,
             }, model=self.model, label=label, context_limit=self.context_limit,
                update_context=self.update_context, scope=self.scope,
                scope_id=self.scope_id, invocation_id=invocation_id)
-        turn_cost = compute_cost_known(hit, miss, comp, self.model, write=write)
+        turn_cost = compute_cost_known(hit, miss + unclassified, comp, self.model, write=write)
         self._count(invocation_id, turn_cost, tokens)
         return self._decorate(
             payload, merged, invocation_id=invocation_id, label=label,
@@ -757,6 +758,8 @@ def _stream_model_round(
             stream = stream_completions(
                 seq, tools=tools, model=model, effort=effort, thinking=thinking,
                 prompt_cache_key=cache.get('key'),
+                # 即使 fork 继承父会话缓存键，或上游改写键，OAuth 会话仍按本地作用域隔离。
+                oauth_session_id=usage.scope_id if usage.scope == SCOPE_SUBAGENT else usage.conversation_id,
                 cancel_event=cancel_event,
                 **stream_kwargs,
             )

@@ -14,6 +14,7 @@ import requests
 from requests.adapters import BaseAdapter, HTTPAdapter
 
 import media_files
+import chatgpt_plan
 from artifacts import original_image, replay_data_url
 from image_policy import KIND_DUP, TIER_THUMB, ReplayCursor
 from model_sources import build_endpoint, get_default_model_source_store
@@ -318,7 +319,7 @@ def _post_cancellable(session, cancel_event, url, **kwargs):
 
 @contextlib.contextmanager
 def _open_stream(
-    url: str, *, headers: dict, json=None, data=None, timeout, cancel_event=None,
+    url: str, *, headers: dict, json=None, data=None, timeout, cancel_event=None, allow_redirects=True,
 ):
     """发起流式 POST 并在退出时关闭响应与会话（带 TCP keepalive，连接池跨请求复用）。
 
@@ -332,6 +333,7 @@ def _open_stream(
         try:
             with session.post(
                 url, json=json, data=data, headers=headers, stream=True, timeout=timeout,
+                allow_redirects=allow_redirects,
             ) as resp:
                 yield resp
         finally:
@@ -339,7 +341,7 @@ def _open_stream(
         return
     # 失败路径（取消 / 请求异常）的会话收尾由 _post_cancellable 负责
     resp = _post_cancellable(
-        session, cancel_event, url,
+        session, cancel_event, url, allow_redirects=allow_redirects,
         json=json, data=data, headers=headers, timeout=timeout,
     )
     try:
@@ -478,6 +480,7 @@ TRANSIENT_ERROR_CODES = frozenset({
     'server_error', 'internal_server_error', 'internal_error', 'api_error',
     'overloaded', 'overloaded_error', 'engine_overloaded', 'model_overloaded', 'server_is_overloaded',
     'service_unavailable', 'temporarily_unavailable', 'capacity_exceeded',
+    'subscription_sharing_usage_unavailable',
     'upstream_error', 'bad_gateway', 'gateway_timeout',
     'timeout', 'request_timeout', 'deadline_exceeded',
     'rate_limit_error', 'rate_limit_exceeded', 'rate_limited',
@@ -494,6 +497,7 @@ PERMANENT_ERROR_CODES = frozenset({
     'authentication_error', 'invalid_api_key', 'invalid_authentication',
     'permission_error', 'permission_denied', 'account_deactivated',
     'insufficient_quota', 'billing_hard_limit_reached', 'quota_exceeded',
+    'subscription_sharing_usage_limit_exceeded',
     # 模型不可用
     'model_not_found', 'unknown_model', 'model_terminated',
     # 长度限制（输入超限 / 输出被截断）：同一请求重发结果相同
@@ -660,9 +664,101 @@ def reasoning_effort_for(model: str, product_effort: str) -> str:
     return resolve_effort_thinking(model, product_effort, True)[0]
 
 
+def is_chatgpt(cfg):
+    return str(cfg.get('provider', '')).startswith('chatgpt:')
+
+
+def _chatgpt_payload(payload):
+    # SIWC accepts only streamed, stateless Responses with namespaced local tools.
+    body = {k: payload[k] for k in ('model', 'reasoning', 'include', 'text', 'prompt_cache_key')
+            if k in payload}
+    inputs = []
+    for raw in payload['input']:
+        item = dict(raw)
+        if item.get('role') == 'system':
+            item['role'] = 'developer'
+        if item.get('type') == 'function_call':
+            item['namespace'] = 'nyaliv3'
+        inputs.append(item)
+    if payload.get('tools'):
+        body['tools'] = [{'type': 'namespace', 'name': 'nyaliv3',
+                          'description': 'Local nyaliv3 agent tools', 'tools': payload['tools']}]
+    return dict(body, input=inputs, stream=True, store=False)
+
+
+def _plan_observe(cfg, request_headers, **data):
+    chatgpt_plan.observe(cfg['provider'], request_headers['Authorization'].removeprefix('Bearer '), **data)
+
+
+def _plan_error(cfg, headers, resp, event=None):
+    # Never put arbitrary upstream messages, user input or HTTP headers into diagnostics.
+    from chatgpt_oauth import note_access_error
+    status = resp.status_code if event is None else None
+    info = chatgpt_plan.diagnostics(resp.text[:8192] if event is None else event, resp.headers)
+    code = info.get('code', '')
+    normalized = code.replace('subscription_sharing_v2_', 'subscription_sharing_')
+    if normalized == chatgpt_plan.LIMIT:
+        _plan_observe(cfg, headers, limit=True)
+    if status == 401 or event is not None:
+        note_access_error(cfg['provider'], headers['Authorization'].removeprefix('Bearer '), code)
+    if normalized in chatgpt_plan.TEMPORARY:
+        info['type'] = 'service_unavailable'
+    elif normalized in chatgpt_plan.MESSAGES and normalized != chatgpt_plan.LIMIT:
+        info['type'] = 'permission_denied' if status in (401, 403) else 'invalid_request'
+    elif status in (401, 403):
+        info['type'] = 'permission_denied'
+    message = chatgpt_plan.explain(info, status)
+    if status:
+        message += f' (HTTP {status})'
+    raise _responses_runtime_error(message, info, status=status, retry_after=_retry_after_seconds(resp))
+
+
+def chatgpt_auxiliary(cfg, messages, text_format=None):
+    """Collect a bounded streaming response for title generation or tool approval."""
+    payload = {'model': cfg['api_model'], 'input': messages}
+    if text_format:
+        payload['text'] = {'format': text_format}
+    headers = _auth_headers(cfg, 'text/event-stream')
+    deadline = time.monotonic() + 25
+    size = 0
+    with _open_stream(build_endpoint(cfg['endpoint'], 'responses'), headers=headers,
+                      json=_chatgpt_payload(payload), timeout=(5, 20), allow_redirects=False) as resp:
+        _plan_observe(cfg, headers, headers=resp.headers)
+        if resp.status_code != 200:
+            _plan_error(cfg, headers, resp)
+        for line in resp.iter_lines():
+            size += len(line)
+            if size > 262144 or time.monotonic() > deadline:
+                raise ValueError('ChatGPT 辅助请求超出限制')
+            if not line.startswith(b'data:'):
+                continue
+            data = line[5:].strip()
+            if data == b'[DONE]':
+                break
+            event = json.loads(data)
+            if event.get('type') == 'codex.rate_limits':
+                _plan_observe(cfg, headers, event=event)
+            if event.get('type') == 'response.completed':
+                return event['response']
+            if event.get('type') in ('response.failed', 'response.incomplete', 'error'):
+                _plan_error(cfg, headers, resp, event)
+    raise ValueError('ChatGPT 辅助请求未完成')
+
+
 def _auth_headers(cfg: dict, accept: str) -> dict[str, str]:
     headers = {'Content-Type': 'application/json', 'Accept': accept}
-    if cfg.get('api_key'):
+    if is_chatgpt(cfg):
+        from chatgpt_oauth import RESOURCE, access_token, VerificationUnavailable, OAuthError
+        if (cfg['endpoint'] != RESOURCE or cfg['api_type'] != 'responses'
+                or cfg.get('api_key') or accept != 'text/event-stream'):
+            raise ValueError('ChatGPT 套餐仅允许官方流式 Responses 请求')
+        try:
+            headers['Authorization'] = 'Bearer ' + access_token(cfg['provider'])
+        except VerificationUnavailable as exc:
+            raise ModelAPIError(str(exc), status=503, protocol='responses') from exc
+        except OAuthError as exc:
+            raise ModelAPIError(str(exc), status=getattr(exc, 'status', 401), protocol='responses') from exc
+    elif cfg.get('api_key'):
         headers['Authorization'] = 'Bearer ' + cfg['api_key']
     return headers
 
@@ -864,8 +960,8 @@ def normalize_chat_usage(raw: dict) -> dict:
 
     - 两个都报（DeepSeek 等）→ 原样保留；
     - 只报 hit → ``miss = prompt - hit``，剩余输入按未命中计价，不当免费；
-    - 两个都不报（千问 / 多数 OpenAI 兼容网关）→ hit 取
-      ``prompt_tokens_details.cached_tokens``，miss 取其余额。
+    - 无 hit → 优先读取 ``prompt_tokens_details.cached_tokens``，或由已报的 miss 反推。
+      未报细分时，输入归入 cache_unknown_tokens，只在估算费用时按未命中计。
 
     实测千问同前缀隐式命中 75%~87%。``prompt_cache_write_tokens`` 本轮**不**从
     ``cache_write_tokens`` /
@@ -875,13 +971,22 @@ def normalize_chat_usage(raw: dict) -> dict:
     单独定义（见 Step 2），不在本次修复范围内。
     """
     u = dict(raw or {})
-    if 'prompt_cache_hit_tokens' not in u:
-        details = u.get('prompt_tokens_details')
-        cached = (details.get('cached_tokens') if isinstance(details, dict) else 0) or 0
-        u['prompt_cache_hit_tokens'] = int(cached)
-    if 'prompt_cache_miss_tokens' not in u:
-        prompt = int(u.get('prompt_tokens') or 0)
-        u['prompt_cache_miss_tokens'] = max(0, prompt - int(u['prompt_cache_hit_tokens'] or 0))
+    prompt = int(u.get('prompt_tokens') or 0)
+    hit = u.get('prompt_cache_hit_tokens')
+    miss = u.get('prompt_cache_miss_tokens')
+    details = u.get('prompt_tokens_details')
+    if hit is None and isinstance(details, dict):
+        hit = details.get('cached_tokens')
+    if hit is None and miss is not None and u.get('prompt_tokens') is not None:
+        hit = max(0, prompt - int(miss))
+    # 二次归一化时不能把先前填充的数值 0 重新判成上游明确上报。
+    known = u.get('cache_known') is not False and hit is not None
+    u['cache_known'] = known
+    u['cache_unknown_tokens'] = 0 if known else prompt
+    u['prompt_cache_hit_tokens'] = int(hit) if known else 0
+    u['prompt_cache_miss_tokens'] = (
+        (int(miss) if miss is not None else max(0, prompt - int(hit))) if known else 0
+    )
     return u
 
 
@@ -1225,19 +1330,19 @@ def _responses_usage(raw: dict) -> dict:
     """Responses usage → 现有 Chat usage 兼容结构。"""
     input_tokens = int(raw.get('input_tokens') or 0)
     output_tokens = int(raw.get('output_tokens') or 0)
-    details = raw.get('input_tokens_details') or {}
-    cached = int(details.get('cached_tokens') or 0)
+    details = raw.get('input_tokens_details')
+    details = details if isinstance(details, dict) else {}
+    cached = details.get('cached_tokens')
     # 本地 Codex 代理实测在此字段返回 Prompt Cache 写入量。
     cache_write = int(details.get('cache_write_tokens') or 0)
-    return {
+    return normalize_chat_usage({
         'prompt_tokens': input_tokens,
         'completion_tokens': output_tokens,
         'total_tokens': int(raw.get('total_tokens') or input_tokens + output_tokens),
         'prompt_cache_hit_tokens': cached,
-        'prompt_cache_miss_tokens': max(0, input_tokens - cached),
         'prompt_cache_write_tokens': cache_write,
         'completion_tokens_details': raw.get('output_tokens_details') or {},
-    }
+    })
 
 
 def _format_responses_error_detail(detail) -> str:
@@ -1369,9 +1474,24 @@ def analyze_video(cfg, item, data, prompt):
         raise RuntimeError('托管视频未返回分析文本')
     return text
 
+def _oauth_session_uuid(message_seq, local_id: str | None) -> str:
+    """只从本地身份生成请求头；绝不把上游回传的路由键写进 HTTP 头。"""
+    if local_id:
+        try:
+            return str(uuid.UUID(str(local_id)))
+        except ValueError:
+            # 非 UUID 的本地标识也应可跨请求重建，且不含任意请求头字符。
+            return str(uuid.uuid5(uuid.NAMESPACE_URL, f'nyaliv3:session:{local_id}'))
+    # CLI / 直接调用无持久会话 ID，生命周期跟随自己的 MessageSeq。
+    if not getattr(message_seq, '_oauth_session_uuid', None):
+        message_seq._oauth_session_uuid = str(uuid.uuid4())
+    return message_seq._oauth_session_uuid
+
+
 def _stream_responses_once(
     message_seq, tools=None, model=None, effort='high', thinking=True,
     prompt_cache_key: str | None = None, cancel_event=None, sampling=None,
+    *, oauth_session_id: str | None = None,
 ):
     """执行单次 Responses API 流式请求；重试策略由 ``stream_responses`` 负责。
 
@@ -1418,8 +1538,13 @@ def _stream_responses_once(
     max_output = cfg.get('max_output_tokens')
     if max_output:
         payload['max_output_tokens'] = int(max_output)
+    plan = is_chatgpt(cfg)
+    if plan:
+        payload = _chatgpt_payload(payload)
     url = build_endpoint(cfg['endpoint'], 'responses')
     headers = _auth_headers(cfg, 'text/event-stream')
+    if plan:
+        headers['session_id'] = _oauth_session_uuid(message_seq, oauth_session_id)
     # 与本请求配置同一时刻的快照；必须早于任何完整/部分推理项交付引擎。
     yield {'type': '_response_origin', 'origin': response_origin}
     # 空闲看门狗的阶段判定。推理阶段 = 开了思考，且尚未开始输出正文 / 工具参数，
@@ -1434,9 +1559,13 @@ def _stream_responses_once(
 
     with _open_stream(
         url, json=payload, headers=headers, timeout=_stream_timeout(bool(thinking)),
-        cancel_event=cancel_event,
+        cancel_event=cancel_event, allow_redirects=not plan,
     ) as resp:
+        if plan:
+            _plan_observe(cfg, headers, headers=resp.headers)
         if resp.status_code != 200:
+            if plan:
+                _plan_error(cfg, headers, resp)
             detail = resp.text[:1000]
             raise ModelAPIError(
                 f'Responses API 请求失败: {resp.status_code}: {detail}',
@@ -1506,9 +1635,9 @@ def _stream_responses_once(
             if not raw_line:
                 continue
             line = raw_line.decode('utf-8')
-            if not line.startswith('data: '):
+            if not line.startswith('data:'):
                 continue
-            data_str = line[6:]
+            data_str = line[5:].lstrip()
             if data_str == '[DONE]':
                 if not completed:
                     detail = stream_error_detail or {
@@ -1526,12 +1655,17 @@ def _stream_responses_once(
                 return
             event = json.loads(data_str)
             event_type = event.get('type')
+            if plan and event_type == 'codex.rate_limits':
+                _plan_observe(cfg, headers, event=event)
+                continue
             last_event_meta = {'type': event_type or '(missing)'}
             if event.get('sequence_number') is not None:
                 last_event_meta['sequence_number'] = event['sequence_number']
 
             # 同时支持嵌套 error 与 code/headers 位于事件顶层的代理格式。
             if event_type == 'error' or (not event_type and (event.get('error') or event.get('code'))):
+                if plan:
+                    _plan_error(cfg, headers, resp, event)
                 codes = vendor_error_codes(event)
                 if 'server_is_overloaded' in codes:
                     # 这是明确的终止原因；不要等待可能永远不到达的 [DONE]，
@@ -1552,11 +1686,12 @@ def _stream_responses_once(
                     phase='partial_output' if emitted_public else 'before_output',
                 )
 
-            response = event.get('response')
-            # 暂时禁用上游返回的 prompt_cache_key 覆盖机制：忽略响应中的路由键，
-            # 沿用本地生成/已保存的会话亲和键；不再设置 response_cache_key，
-            # response.completed 时也就不会 yield _prompt_cache_key。
-            upstream_cache_key = None
+            # 默认只发送本地会话键。仅显式开启的连接可在完整响应后改写亲和状态。
+            if cfg.get('cache_key_override'):
+                response = event.get('response')
+                key = response.get('prompt_cache_key') if isinstance(response, dict) else None
+                if isinstance(key, str) and key.strip():
+                    response_cache_key = key.strip()
 
             if event_type == 'response.reasoning_text.delta':
                 delta = event.get('delta') or ''
@@ -1653,6 +1788,8 @@ def _stream_responses_once(
                 partial_usage = response.get('usage')
                 if isinstance(partial_usage, dict) and partial_usage:
                     yield {'type': 'usage', 'usage': _responses_usage(partial_usage)}
+                if plan:
+                    _plan_error(cfg, headers, resp, event)
                 # 没有 response.completed 确实等于没有完整响应，但**中断原因**
                 # 决定了能不能重发：response.incomplete 的 max_output_tokens、
                 # response.failed 的 content_filter / invalid_prompt 都是永久
@@ -1707,6 +1844,7 @@ def _stream_responses_once(
 def stream_responses(
     message_seq, tools=None, model=None, effort='high', thinking=True,
     prompt_cache_key: str | None = None, cancel_event=None, sampling=None,
+    *, oauth_session_id: str | None = None,
 ):
     """单次 Responses 请求；自动重试与人工恢复统一由引擎负责。
 
@@ -1716,7 +1854,7 @@ def stream_responses(
     yield from _stream_responses_once(
         message_seq, tools=tools, model=model, effort=effort,
         thinking=thinking, prompt_cache_key=prompt_cache_key,
-        cancel_event=cancel_event, sampling=sampling,
+        cancel_event=cancel_event, sampling=sampling, oauth_session_id=oauth_session_id,
     )
 
 
@@ -1735,6 +1873,7 @@ def _apply_sampling(payload: dict, sampling) -> None:
 def stream_completions(
     message_seq, tools=None, model=None, effort='high', thinking=True,
     prompt_cache_key: str | None = None, cancel_event=None, sampling=None,
+    *, oauth_session_id: str | None = None,
 ):
     """统一流入口；协议由模型源的 api_type 明确决定。
 
@@ -1746,7 +1885,7 @@ def stream_completions(
     if cfg['api_type'] == 'responses':
         yield from stream_responses(
             message_seq, tools=tools, model=model, effort=effort, thinking=thinking,
-            prompt_cache_key=prompt_cache_key,
+            prompt_cache_key=prompt_cache_key, oauth_session_id=oauth_session_id,
             cancel_event=cancel_event, sampling=sampling,
         )
     else:

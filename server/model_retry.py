@@ -110,6 +110,7 @@ _VENDOR_AUTH_CODES = frozenset({
     'authentication_error', 'invalid_api_key', 'invalid_authentication',
     'permission_error', 'permission_denied', 'account_deactivated',
     'insufficient_quota', 'billing_hard_limit_reached', 'quota_exceeded',
+    'subscription_sharing_usage_limit_exceeded',
 })
 _VENDOR_MODEL_CODES = frozenset({'model_not_found', 'unknown_model', 'model_terminated'})
 _VENDOR_CONTEXT_CODES = frozenset({

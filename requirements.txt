@@ -19,3 +19,6 @@ Pillow>=10,<13
 # Agent tools and built-in roles
 PyYAML>=6.0,<7
 markitdown[pdf,docx,pptx,xlsx]>=0.1.7,<0.2
+
+# Sign in with ChatGPT (OIDC)
+PyJWT[crypto]>=2.10.1,<3

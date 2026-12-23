@@ -728,6 +728,20 @@
             <h4 id="sourceListTitle">已连接的来源</h4>
             <span id="sourceCount">尚未读取</span>
           </div>
+          <details class="source-group plan-login" id="planLogin" hidden>
+            <summary>使用 ChatGPT 套餐</summary>
+            <p>仅供个人本机使用。所选模型和后台任务将使用该工作区的套餐或额度。
+              <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">管理用量</a></p>
+            <label>账号别名 <input id="planProfile" value="personal" maxlength="32" autocomplete="off"></label>
+            <label><input id="planConsent" type="checkbox"> 重新申请套餐权限</label>
+            <div>
+              <button type="button" class="source-mode-back" data-plan="login">Continue with ChatGPT</button>
+              <button type="button" class="source-mode-back" data-plan="sync">同步模型</button>
+              <button type="button" class="source-mode-back" data-plan="logout">退出授权</button>
+              <button type="button" class="source-mode-back" data-plan="cancel" hidden>取消登录</button>
+            </div>
+            <p role="status" id="planStatus">不同账号或工作区请使用不同别名。</p>
+          </details>
           <div class="source-list" id="sourceList" aria-live="polite">
             <div class="source-list-empty is-loading" role="status">打开设置后读取连接源…</div>
           </div>

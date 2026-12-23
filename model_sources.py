@@ -29,7 +29,7 @@ VALID_REASONING_PROFILES = frozenset({'none', 'deepseek', 'openai'})
 MODEL_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$')
 PRICE_KEYS = ('hit', 'miss', 'out', 'write')
 ZERO_PRICE = {key: 0.0 for key in PRICE_KEYS}
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 INPUT_CAPABILITIES = ('supports_file_api', 'supports_audio', 'supports_video')
 MAX_BATCH_MODELS = 50
 MAX_OUTPUT_TOKENS_LIMIT = 1_000_000
@@ -469,6 +469,10 @@ class ModelSourceStore:
                     self._migrate_v4_to_v5(conn)
                 self._migrate_v5_to_v6(conn)
                 self._migrate_v6_to_v7(conn)
+                # v8：新旧连接都默认不采纳上游返回的缓存键；同步目录不重置偏好。
+                if 'cache_key_override' not in {r['name'] for r in conn.execute('PRAGMA table_info(model_connections)')}:
+                    conn.execute('''ALTER TABLE model_connections ADD COLUMN
+                        cache_key_override INTEGER NOT NULL DEFAULT 0 CHECK(cache_key_override IN (0,1))''')
                 # 每次启动都规整 endpoint（去协议后缀），幂等。
                 # 仅规范存储形式，不是上游有效变更，不轮换 reasoning_revision。
                 self._normalize_endpoints(conn)
@@ -504,7 +508,11 @@ class ModelSourceStore:
         api_type = source.get('api_type')
         if api_type not in VALID_API_TYPES:
             raise ModelSourceError('字段 "api_type" 只能是 completion 或 responses')
-
+        override = source.get('cache_key_override', False)
+        if not isinstance(override, bool):
+            raise ModelSourceError('字段 "cache_key_override" 必须是布尔值')
+        if override and api_type != 'responses':
+            raise ModelSourceError('只有 Responses 连接支持缓存键覆盖')
         api_key = source.get('api_key', '')
         if api_key is None:
             api_key = ''
@@ -519,6 +527,7 @@ class ModelSourceStore:
             'name': name if require_name else None,
             'endpoint': endpoint,
             'api_type': api_type,
+            'cache_key_override': override,
             'api_key': api_key,
             'provider': provider.strip(),
         }
@@ -676,6 +685,7 @@ class ModelSourceStore:
             'reasoning_profile': row['reasoning_profile'],
             'reasoning_compatibility_group': row['reasoning_compatibility_group'],
             'reasoning_revision': row['reasoning_revision'],
+            'cache_key_override': bool(row['cache_key_override']),
             'max_output_tokens': (
                 None if row['max_output_tokens'] is None else int(row['max_output_tokens'])
             ),
@@ -721,6 +731,7 @@ class ModelSourceStore:
             'provider': source['provider'],
             'endpoint': source['endpoint'],
             'api_type': source['api_type'],
+            'cache_key_override': bool(source.get('cache_key_override', False)),
             'has_api_key': bool(source.get('api_key')),
             'created_at': source['created_at'],
             'updated_at': source['updated_at'],
@@ -731,7 +742,7 @@ class ModelSourceStore:
     def _model_select(where: str = '') -> str:
         return f'''
             SELECT m.*, c.id AS source_id, c.name AS source_name,
-                   c.provider, c.endpoint, c.api_type, c.api_key, c.reasoning_revision
+                   c.provider, c.endpoint, c.api_type, c.api_key, c.reasoning_revision, c.cache_key_override
             FROM models AS m
             JOIN model_connections AS c ON c.id = m.connection_id
             {where}
@@ -860,11 +871,36 @@ class ModelSourceStore:
             'api_type': row['api_type'],
             'api_key': row['api_key'],
             'reasoning_revision': row['reasoning_revision'],
+            'cache_key_override': bool(row['cache_key_override']),
             'created_at': float(row['created_at']),
             'updated_at': float(row['updated_at']),
             'models': models_by_source.get(int(row['id']), []),
         } for row in connection_rows]
         return [self.public_source(source) for source in sources] if public else sources
+
+    def sync_chatgpt(self, name: str, provider: str, models: list[dict]) -> None:
+        """Replace one account's catalog atomically. Only used by local OAuth management."""
+        from chatgpt_oauth import RESOURCE
+        if not provider.startswith(f'chatgpt:{name}:') or not models:
+            raise ModelSourceError('无效的 ChatGPT 连接')
+        items = [self._validate_model(m, api_type='responses') for m in models]
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute('SELECT id FROM model_connections WHERE provider=?',
+                               (provider,)).fetchone()
+            if row:
+                source_id = row['id']
+                conn.execute('DELETE FROM models WHERE connection_id=?', (source_id,))
+                conn.execute('UPDATE model_connections SET updated_at=? WHERE id=?', (now, source_id))
+            else:
+                source_id = conn.execute('''
+                    INSERT INTO model_connections
+                    (name, endpoint, api_type, provider, reasoning_revision, created_at, updated_at)
+                    VALUES (?, ?, 'responses', ?, ?, ?, ?)
+                ''', ('ChatGPT · ' + name, RESOURCE, provider, uuid.uuid4().hex, now, now)).lastrowid
+            for i, item in enumerate(items):
+                self._insert_model(conn, item, source_id, now + i * 0.00001)
 
     def create_source(self, source: dict[str, Any]) -> dict[str, Any]:
         """原子创建一个具名连接源及其 1~50 个模型。"""
@@ -891,11 +927,11 @@ class ModelSourceStore:
                 raise ModelSourceExistsError('相同连接配置的连接源已存在')
             cursor = conn.execute('''
                 INSERT INTO model_connections (
-                    name, endpoint, api_type, api_key, provider, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    name, endpoint, api_type, api_key, provider, created_at, updated_at, cache_key_override
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 connection['name'], connection['endpoint'], connection['api_type'],
-                connection['api_key'], connection['provider'], now, now,
+                connection['api_key'], connection['provider'], now, now, connection['cache_key_override'],
             ))
             connection_id = int(cursor.lastrowid)
             for item in items:
@@ -921,6 +957,8 @@ class ModelSourceStore:
             ).fetchone()
             if source is None:
                 raise UnknownModelSourceError(f'连接源不存在：{source_id}')
+            if source['provider'].startswith('chatgpt:'):
+                raise ModelSourceError('ChatGPT 连接由本机 chatgpt_oauth 管理')
             items = self._validate_batch(models, api_type=source['api_type'])
             self._raise_if_model_ids_exist(conn, items)
             now = time.time()
@@ -942,7 +980,7 @@ class ModelSourceStore:
         return [self.require(item['id']) for item in items]
 
     def update_source(self, source_id: int, patch: Any) -> dict[str, Any]:
-        """部分更新连接源：可改 name/endpoint/api_type/api_key，provider 不可改。
+        """部分更新连接源；ChatGPT 托管连接只能单独修改 cache_key_override。
 
         ``api_key`` 缺省或为空表示保持原 Key；仅 ``clear_api_key=True`` 才清空。
         协议切换时同步刷新模型的默认 reasoning_profile（保留内置 deepseek 档）。
@@ -958,15 +996,20 @@ class ModelSourceStore:
             ).fetchone()
             if row is None:
                 raise UnknownModelSourceError(f'连接源不存在：{source_id}')
+            if row['provider'].startswith('chatgpt:') and set(patch) != {'cache_key_override'}:
+                raise ModelSourceError('ChatGPT 连接由本机 chatgpt_oauth 管理')
             current = {
                 'name': row['name'],
                 'endpoint': row['endpoint'],
                 'api_type': row['api_type'],
                 'api_key': row['api_key'],
                 'provider': row['provider'],
+                'cache_key_override': bool(row['cache_key_override']),
             }
             merged = dict(current)
-            for key in ('name', 'endpoint', 'api_type'):
+            if patch.get('api_type') == 'completion':
+                merged['cache_key_override'] = False
+            for key in ('name', 'endpoint', 'api_type', 'cache_key_override'):
                 if key in patch:
                     merged[key] = patch[key]
             clear_api_key = patch.get('clear_api_key', False)
@@ -1016,11 +1059,11 @@ class ModelSourceStore:
             conn.execute('''
                 UPDATE model_connections
                 SET name = ?, endpoint = ?, api_type = ?, api_key = ?, updated_at = ?,
-                    reasoning_revision = ?
+                    reasoning_revision = ?, cache_key_override = ?
                 WHERE id = ?
             ''', (
                 connection['name'], connection['endpoint'], connection['api_type'],
-                connection['api_key'], now, revision, source_id,
+                connection['api_key'], now, revision, connection['cache_key_override'], source_id,
             ))
             conn.commit()
         except sqlite3.IntegrityError as exc:
@@ -1048,6 +1091,8 @@ class ModelSourceStore:
             ).fetchone()
             if row is None:
                 raise UnknownModelError(f'模型源不存在或已删除：{model_id}')
+            if row['provider'].startswith('chatgpt:'):
+                raise ModelSourceError('ChatGPT 连接由本机 chatgpt_oauth 管理')
             current = self._row_to_internal(row)
             merged: dict[str, Any] = {
                 'id': model_id,

@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 
 from contextlib import closing, contextmanager, nullcontext
 from urllib.parse import urlparse
@@ -324,11 +325,60 @@ def _same_origin_write() -> str | None:
     return None
 
 
+_plan_lock = threading.Lock()
+_plan_cancel = threading.Event()
+
+
+@bp.post('/model-sources/chatgpt')
+def manage_chatgpt():
+    # Only a same-origin browser on a personal loopback installation may start a login.
+    if (not current_app.extensions['nyaliv3_auth'].local
+            or request.remote_addr not in ('127.0.0.1', '::1')
+            or request.headers.get('Origin') != request.host_url.rstrip('/')
+            or not request.is_json):
+        return jsonify(error='仅允许本机页面管理 ChatGPT 登录'), 403
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get('profile'), str):
+        return jsonify(error='缺少账号别名'), 400
+    from chatgpt_oauth import login, logout, sync_models, OAuthError
+    name, action = data['profile'], data.get('action')
+    if action == 'cancel':
+        _plan_cancel.set()
+        return jsonify(message='已请求取消')
+    if action not in ('login', 'sync', 'logout'):
+        return jsonify(error='未知操作'), 400
+    if not _plan_lock.acquire(blocking=False):
+        return jsonify(error='本机正在处理另一个 ChatGPT 操作'), 409
+    try:
+        _plan_cancel.clear()
+        if action == 'logout':
+            revoked = logout(name)
+            return jsonify(message='已退出并撤销授权' if revoked else '已本地退出，请在 ChatGPT 设置中检查远端授权')
+        if action == 'login':
+            login(name, consent=data.get('consent') is True, cancel=_plan_cancel)
+        models = sync_models(name, current_app.config['MODEL_SOURCE_STORE'])
+        return jsonify(message=f'{name} 已同步 {len(models)} 个模型，请在模型选择器中选择。')
+    except (OAuthError, ModelSourceError) as exc:
+        return jsonify(error=str(exc)), 400
+    except Exception:
+        return jsonify(error='ChatGPT 操作失败，请检查本机浏览器、依赖和凭据目录'), 500
+    finally:
+        _plan_lock.release()
+
+
 @bp.get('/model-sources')
 def list_model_sources():
     """按连接源分组列出模型；连接凭据仅返回 has_api_key。"""
     store = current_app.config['MODEL_SOURCE_STORE']
-    return jsonify({'sources': store.list_sources(public=True)})
+    sources = store.list_sources(public=True)
+    for source in sources:
+        if source['provider'].startswith('chatgpt:'):
+            from chatgpt_oauth import account_info
+            info = account_info(source['provider'])
+            source['plan_status'] = info['plan_status']
+            if current_app.extensions['nyaliv3_auth'].local and 'plan_usage' in info:
+                source['plan_usage'] = info['plan_usage']
+    return jsonify({'sources': sources, 'chatgpt_local': current_app.extensions['nyaliv3_auth'].local})
 
 
 FETCH_MODELS_LIMIT = 500
@@ -395,6 +445,8 @@ def fetch_remote_models():
         source = next((s for s in store.list_sources() if s['id'] == source_id), None)
         if source is None:
             return jsonify({'error': f'连接源不存在：{source_id}'}), 404
+        if source['provider'].startswith('chatgpt:'):
+            return jsonify({'error': '请在本机使用 chatgpt_oauth sync 同步套餐目录'}), 400
         endpoint, api_key = source['endpoint'], source.get('api_key') or ''
         # 表单里临时填写了新的 endpoint / Key 时优先使用（编辑连接源场景）
         if isinstance(data.get('endpoint'), str) and data['endpoint'].strip():
