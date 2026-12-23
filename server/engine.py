@@ -90,12 +90,13 @@ Retry-After），并产出以下过程段：
 from __future__ import annotations
 import contextvars
 import json
-import logging
 import os
 import queue
+import re
 import threading
 import time
 import uuid
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Generator
 from client import (
@@ -109,6 +110,7 @@ from client import (
 import compaction
 from media_files import video_enabled
 from message import MessageSeq, has_response_reasoning
+from observability import bind, emit, watch_tool
 from prompt.base_prompt import ScenarioPrompt
 from reasoning_state import compatible as reasoning_compatible
 from tools import (
@@ -127,13 +129,14 @@ from .conversations import (
     ConversationStore,
     session_usage_summary,
 )
+from .isolated_tools import execute_isolated, supports
 from .model_retry import MAX_RETRIES, ModelRetryExhausted, ModelRetryPending, RunCancelled
 from .pending import PendingQuestionStore
 from .runtime.children import CHILD_STOP_ERROR, ChildStopped, register_child, finish_child
 from .runtime.manager import apply_run_user_messages
 from .pricing import compute_cost_known
 from .settings import MODE_ALLOW_ALL, MODE_AUTO, current_permission
-from .tool_output import spill_if_oversized
+from .tool_output import resolve_threshold, spill_if_oversized
 from .subagent import (
     SUB_MAX_ROUNDS,
     SUBAGENT_RESUME_NAMESPACE,
@@ -211,7 +214,45 @@ def _cache_state_key(scope: str, scope_id: str | None) -> str:
     return PROMPT_CACHE_STATE_KEY
 
 
-_log = logging.getLogger(__name__)
+def _event(event: str, *, level: str = 'INFO', **fields) -> None:
+    """日志不可影响业务。传固定分类与标识，不传异常正文、参数、结果或缓存键。"""
+    try:
+        emit(event, level=level, **fields)
+    except Exception:
+        pass
+
+
+@contextmanager
+def _observe(factory, *args, **fields):
+    """隔离观测器初始化/清理故障；绝不捕获业务异常，也不允许 __exit__ 吞取消。"""
+    stack = ExitStack()
+    try:
+        stack.enter_context(factory(*args, **fields))
+    except Exception:
+        pass
+    try:
+        yield
+    finally:
+        try:
+            stack.close()
+        except Exception:
+            pass
+
+
+def _elapsed_ms(start: float) -> int:
+    return max(0, round((time.monotonic() - start) * 1000))
+
+
+def _identifier(value):
+    # 工具名、调用 ID 等来自模型；未知工具甚至可能是一段提示或 URL。
+    return value if isinstance(value, str) and re.fullmatch(r'[\w.:-]{1,160}', value) else None
+
+
+def _tool_fields(seq, call, conversation_id) -> dict:
+    sid = getattr(seq, '_subagent_id', None)
+    return dict(conversation_id=conversation_id, tool_call_id=_identifier(call.get('id')),
+                tool=_identifier((call.get('function') or {}).get('name')), scope_id=sid,
+                scope=SCOPE_SUBAGENT if sid else SCOPE_MAIN)
 
 
 def _resolve_prompt_cache_key(
@@ -483,6 +524,7 @@ class _RoundOutcome:
         self.committed = False
         # 最终成功那次请求的耗时统计（见 _timing_payload）；随 assistant 消息落库
         self.timing: dict | None = None
+        self.manual_retry = False
 
     def replay_items(self) -> list[dict] | None:
         """中断时可安全回放的 response_items：已完成的推理项 + 已输出的正文。
@@ -573,6 +615,7 @@ def validate_pending_answer(data: dict, answer: str) -> str | None:
 def _resume_outcome(seq: MessageSeq, checkpoint: dict, answer: str) -> _RoundOutcome:
     outcome = checkpoint['outcome']
     outcome.committed = False
+    outcome.manual_retry = True
     if answer == 'retry_without_reasoning':
         # 仅屏蔽现有历史及失败请求的内部状态；后续新推理仍可回放。
         seq.cut_reasoning_replay()
@@ -594,6 +637,7 @@ def _session_sampling(usage: '_UsageRecorder') -> dict | None:
     try:
         values = getter(usage.conversation_id) or {}
     except Exception:       # noqa: BLE001 —— 采样参数读取失败不应中断对话
+        _event('model.sampling.failed', level='WARNING', conversation_id=usage.conversation_id)
         return None
     sampling = {k: v for k, v in values.items() if v is not None}
     return sampling or None
@@ -646,20 +690,23 @@ def _incomplete_phase(outcome: _RoundOutcome, produced: bool) -> str:
     return PHASE_BEFORE_OUTPUT
 
 
-def _safe_unknown_usage(
-    usage: _UsageRecorder, *, invocation_id: str, label: str, reason: str,
-) -> dict | None:
-    """在**异常处理路径上**如实记一次未知用量；记账自身失败时返回 None。
-
-    只用于 except 分支：此时已经有一个真实错误要上报，若记账（SQLite 写入等）
-    再抛一次，原始错误会被替换掉、调用方看到的是牛头不对马嘴的失败原因。
-    正常路径仍直接调用 ``record_unknown``，记账失败就该如实炸出来。
-    """
+def _record_usage(usage: _UsageRecorder, request: dict, label: str, *,
+                  raw: dict | None = None, reason: str | None = None, safe: bool = False):
+    """只在中断清理/凭据切换的未知用量结算中容错，正常记账失败原样上抛。"""
     try:
-        return usage.record_unknown(
-            invocation_id=invocation_id, label=label, reason=reason,
-        )
-    except Exception:       # noqa: BLE001 —— 不掩盖正在处理的原始错误
+        with _observe(bind, **request):
+            if reason is None:
+                result = usage.record(raw or {}, invocation_id=request['invocation_id'], label=label)
+                if type(result) is dict:
+                    _event('model.usage.received', input_tokens=result.get('prompt_tokens'),
+                           output_tokens=result.get('completion_tokens'), **request)
+                return result
+            _event('model.usage.unknown', level='WARNING', **request)
+            return usage.record_unknown(invocation_id=request['invocation_id'], label=label, reason=reason)
+    except Exception:
+        _event('model.usage.failed', level='ERROR', usage_received=reason is None, **request)
+        if not safe:
+            raise
         return None
 
 
@@ -724,11 +771,42 @@ def _stream_model_round(
     scratch: list = []
     request_started = False
     usage_seen = True
-    # 人工恢复仍是同一个逻辑轮，但获得新的有限自动重试额度。
-    if outcome.content:
-        decision = model_retry.RetryDecision(False, 'manual_retry', '用户选择继续本逻辑轮')
-        _apply_continuation(seq, scratch, outcome, decision, decision.code)
+    round_start = time.monotonic()
+    request = dict(conversation_id=usage.conversation_id, scope=usage.scope,
+                   scope_id=usage.scope_id, model=_identifier(model), round=round_no)
+    active = received = output_seen = False
+    request_start = round_start
+    stage = 'before_request'
+    round_status = 'failed'
+    _event('model.round.started', **request)
+
+    def begin_request(invocation_id: str) -> None:
+        nonlocal active, received, output_seen, request_start, stage
+        request.update(invocation_id=invocation_id, attempt=attempt + 1)
+        # 真实请求可在同一 attempt 内切换凭据；不要继承前一个请求的输出/用量标记。
+        active, received, output_seen = True, False, False
+        request_start, stage = time.monotonic(), 'stream'
+        _event('model.request.started', **request)
+
+    def end_request(status: str, level: str = 'INFO', **fields) -> None:
+        nonlocal active
+        if not active:
+            return
+        active = False
+        _event('model.request.' + status, level=level, **request, **fields,
+               elapsed_ms=_elapsed_ms(request_start), usage_received=received,
+               partial=output_seen and status != 'completed')
+
+    def recovered() -> None:
+        if attempt or outcome.manual_retry:
+            _event('model.retry.recovered', **request, retries=attempt,
+                   reason='manual' if outcome.manual_retry else 'automatic', elapsed_ms=_elapsed_ms(round_start))
+
     try:
+        # 人工恢复仍是同一个逻辑轮，但获得新的有限自动重试额度。
+        if outcome.content:
+            decision = model_retry.RetryDecision(False, 'manual_retry', '用户选择继续本逻辑轮')
+            _apply_continuation(seq, scratch, outcome, decision, decision.code)
         while True:
             model_retry.ensure_not_cancelled(cancel_event, '模型请求前')
             invocation_id = uuid.uuid4().hex
@@ -755,14 +833,16 @@ def _stream_model_round(
             if usage.scope == SCOPE_MAIN and usage.store is not None and usage.conversation_id and hasattr(usage.store, 'set_state'):
                 from .context_usage import NAMESPACE, KEY
                 seq._context_usage_consumer = lambda value: usage.store.set_state(usage.conversation_id, NAMESPACE, KEY, value)
-            stream = stream_completions(
-                seq, tools=tools, model=model, effort=effort, thinking=thinking,
-                prompt_cache_key=cache.get('key'),
-                # 即使 fork 继承父会话缓存键，或上游改写键，OAuth 会话仍按本地作用域隔离。
-                oauth_session_id=usage.scope_id if usage.scope == SCOPE_SUBAGENT else usage.conversation_id,
-                cancel_event=cancel_event,
-                **stream_kwargs,
-            )
+            begin_request(invocation_id)
+            with _observe(bind, **request):
+                stream = stream_completions(
+                    seq, tools=tools, model=model, effort=effort, thinking=thinking,
+                    prompt_cache_key=cache.get('key'),
+                    # 即使 fork 继承父会话缓存键，或上游改写键，OAuth 会话仍按本地作用域隔离。
+                    oauth_session_id=usage.scope_id if usage.scope == SCOPE_SUBAGENT else usage.conversation_id,
+                    cancel_event=cancel_event,
+                    **stream_kwargs,
+                )
 
             def _timing_event() -> dict | None:
                 """本次请求的耗时事件（仅主对话；子代理不展示）。"""
@@ -783,7 +863,9 @@ def _stream_model_round(
                         # 写入等本地 OSError/JSONDecodeError 不能借此伪装为挂起。
                         try:
                             model_retry.ensure_not_cancelled(cancel_event, '模型流安全边界')
-                            item = next(iterator)
+                            # 只绑定同步驱动区间：引擎向调用者 yield 时已恢复外层上下文。
+                            with _observe(bind, **request):
+                                item = next(iterator)
                         except StopIteration:
                             break
                         except Exception:
@@ -809,6 +891,7 @@ def _stream_model_round(
                             model_retry.ensure_not_cancelled(cancel_event, '等待模型响应')
                             continue
                         if kind == '_prompt_cache_reset':
+                            end_request('interrupted', 'WARNING', reason='credential_switch')
                             _reset_prompt_cache(seq, cache, item.get('key'))
                             # 凭据已切换：旧凭据签发的推理密文不可再使用
                             outcome.reasoning_items.clear()
@@ -818,16 +901,15 @@ def _stream_model_round(
                             # save_usage 判定为「重复到达」而丢弃第二次的用量。
                             # 换 ID 之前先给已经发生过的那次请求结账——拿不到
                             # usage 就如实记未知，绝不当作免费。
-                            settled = _safe_unknown_usage(
-                                usage,
-                                invocation_id=invocation_id,
-                                label=_usage_label(outcome, round_no),
+                            settled = _record_usage(
+                                usage, request, _usage_label(outcome, round_no), safe=True,
                                 reason='上游凭据切换后重发请求，前一次请求的用量未知',
                             ) if not usage_seen else None
                             usage_seen = True
                             if settled is not None:
                                 yield {'type': 'usage', 'usage': settled}
                             invocation_id = uuid.uuid4().hex
+                            begin_request(invocation_id)
                             usage_seen = False
                             request_started = False
                             continue
@@ -847,14 +929,12 @@ def _stream_model_round(
                             )
                             continue
                         if kind == 'usage':
-                            usage_seen = True
+                            usage_seen = received = True
                             completion_tokens = int(
                                 (item.get('usage') or {}).get('completion_tokens') or 0
                             ) or completion_tokens
-                            yield {'type': 'usage', 'usage': usage.record(
-                                item.get('usage') or {},
-                                invocation_id=invocation_id,
-                                label=_usage_label(outcome, round_no),
+                            yield {'type': 'usage', 'usage': _record_usage(
+                                usage, request, _usage_label(outcome, round_no), raw=item.get('usage'),
                             )}
                             continue
                         if kind == 'finish':
@@ -866,11 +946,13 @@ def _stream_model_round(
                             'reasoning', 'reasoning_summary', 'content', 'tool',
                         ):
                             first_token_at = time.monotonic()
+                            _event('model.response.first_output', level='DEBUG', **request,
+                                   first_output_ms=round((first_token_at - request_start) * 1000))
                         if kind == 'tool' and item.get('name'):
                             tool_obj = prompt.get_tool_by_name(item['name'])
                             if tool_obj is not None:
                                 item['display_name'] = tool_obj.display_name
-                        produced = True
+                        produced = output_seen = True
                         _accumulate(outcome, item)
                         yield item
                     if finish_item is None:
@@ -886,7 +968,8 @@ def _stream_model_round(
                         )
                 finally:
                     # 客户端断开 / 取消 / 异常：立刻关掉上游连接，停止烧 token
-                    stream.close()
+                    with _observe(bind, **request):
+                        stream.close()
             except (GeneratorExit, RunCancelled):
                 raise
             except Exception as exc:  # noqa: BLE001 —— 统一分类后决定重试
@@ -898,13 +981,19 @@ def _stream_model_round(
                 if not transport:
                     # 本地程序/记账错误必须暴露，不自动重试、不进入人工模型恢复。
                     raise
+                http_status = getattr(exc, 'status', None)
+                interrupted = output_seen or finish_item is not None or isinstance(exc, ModelStreamIncomplete)
+                end_request('interrupted' if interrupted else 'failed',
+                            'WARNING' if decision.retryable or finish_item is not None else 'ERROR',
+                            error_code=decision.code, retryable=decision.retryable and finish_item is None,
+                            http_status=http_status if type(http_status) is int else None,
+                            reason='after_finish' if finish_item is not None else _incomplete_phase(outcome, produced))
                 if finish_item is not None:
                     # 完整响应后的传输中断不再花钱重发；本地记账错误仍须原样失败。
                     if not usage_seen:
                         usage_seen = True
-                        settled = usage.record_unknown(
-                            invocation_id=invocation_id,
-                            label=_usage_label(outcome, round_no),
+                        settled = _record_usage(
+                            usage, request, _usage_label(outcome, round_no),
                             reason=f'finish 之后连接中断，未收到用量统计：{exc}',
                         )
                         yield {'type': 'usage', 'usage': settled}
@@ -912,6 +1001,8 @@ def _stream_model_round(
                     if timing_event is not None:
                         outcome.timing = {k: v for k, v in timing_event.items() if k != 'type'}
                         yield timing_event
+                    round_status = 'completed'
+                    recovered()
                     yield finish_item
                     return
                 phase = getattr(exc, 'phase', None) or _incomplete_phase(outcome, produced)
@@ -919,9 +1010,8 @@ def _stream_model_round(
                     usage_seen = True
                     # 这次请求已经消耗了上游算力，却拿不到用量：如实记未知，
                     # 不能因为失败就当作免费。
-                    settled = usage.record_unknown(
-                        invocation_id=invocation_id,
-                        label=_usage_label(outcome, round_no),
+                    settled = _record_usage(
+                        usage, request, _usage_label(outcome, round_no),
                         reason=decision.reason,
                     )
                     if settled is not None:
@@ -944,6 +1034,12 @@ def _stream_model_round(
                             f'模型请求连续失败 {attempt + 1} 次，已达自动重试上限'
                             f'（{MAX_RETRIES} 次）：{decision.reason}'
                         )
+                    if decision.retryable:
+                        _event('model.retry.exhausted', level='ERROR', **request, retries=attempt,
+                               error_code=decision.code, reason='stall_limit' if stall_exhausted else 'retry_limit')
+                    _event('model.retry.manual_pending', level='WARNING', **request, retries=attempt,
+                           error_code=decision.code, retryable=decision.retryable)
+                    round_status = 'pending'
                     # 不发送终态 error：外层把逻辑轮保存为人工恢复检查点。
                     raise ModelRetryPending(
                         detail, attempts=attempt + 1, code=decision.code,
@@ -956,7 +1052,12 @@ def _stream_model_round(
                     delay = decision.retry_after
                 else:
                     delay = model_retry.backoff_delay(attempt, decision.retry_after)
+                wait_start = time.monotonic()
+                stage = 'backoff'
                 with model_retry.retry_window(delay, cancel_event, main=usage.scope == SCOPE_MAIN) as wait:
+                    _event('model.retry.scheduled', level='WARNING', **request, retries=attempt,
+                           retry_id=wait.id, error_code=decision.code,
+                           delay_ms=delay * 1000, partial=produced)
                     yield {
                         'type': 'retry',
                         'attempt': attempt,
@@ -973,6 +1074,9 @@ def _stream_model_round(
                     }
                     model_retry.sleep_for_retry(delay, wait if wait.manual else cancel_event)
                 model_retry.ensure_not_cancelled(cancel_event, '重试前')
+                _event('model.retry.woken', **request, retry_id=wait.id, retries=attempt, elapsed_ms=_elapsed_ms(wait_start),
+                       reason='manual' if wait.wake.is_set() else 'timer')
+                stage = 'before_request'
                 yield {'type': 'retry_start', 'retry_id': wait.id}
                 if outcome.content:
                     # 已经有正文：保存进展并发起**新请求**续写（非断点续传）
@@ -981,25 +1085,39 @@ def _stream_model_round(
             # 流干净结束，且 finish 已收到（无 finish 的情况已在 try 内抛出）
             if not usage_seen:
                 usage_seen = True
-                yield {'type': 'usage', 'usage': usage.record_unknown(
-                    invocation_id=invocation_id,
-                    label=_usage_label(outcome, round_no),
+                yield {'type': 'usage', 'usage': _record_usage(
+                    usage, request, _usage_label(outcome, round_no),
                     reason='上游本次请求没有返回用量统计',
                 )}
+            end_request('completed')
+            round_status = 'completed'
+            recovered()
             timing_event = _timing_event()
             if timing_event is not None:
                 outcome.timing = {k: v for k, v in timing_event.items() if k != 'type'}
                 yield timing_event
             yield finish_item
             return
+    except (GeneratorExit, RunCancelled) as exc:
+        if round_status != 'completed':
+            cancelled = isinstance(exc, RunCancelled) or (cancel_event is not None and cancel_event.is_set())
+            round_status = 'cancelled' if cancelled else 'interrupted'
+            if stage == 'backoff':
+                _event('model.retry.' + round_status, **request, retries=attempt, elapsed_ms=_elapsed_ms(wait_start))
+            end_request(round_status, reason='cancelled' if cancelled else 'closed')
+        raise
+    except Exception:
+        end_request('failed', 'ERROR', error_code=model_retry.CODE_INTERNAL)
+        raise
     finally:
+        _event('model.round.finished', **request, status=round_status, elapsed_ms=_elapsed_ms(round_start),
+               retries=attempt, reason=stage)
         # close/RunCancelled 可发生在任意 yield（含重试/usage 边界）。只结算
         # 已观察到请求事件且尚未结账的 invocation；GeneratorExit 绝不 yield。
         if request_started and not usage_seen:
             usage_seen = True
-            _safe_unknown_usage(
-                usage, invocation_id=invocation_id,
-                label=_usage_label(outcome, round_no),
+            _record_usage(
+                usage, request, _usage_label(outcome, round_no), safe=True,
                 reason='模型请求已开始，但取消或中断时尚未收到用量统计',
             )
         # 续写脚手架永远不进历史：无论成功、失败、取消还是客户端断开
@@ -1054,6 +1172,8 @@ def _controlled_model_round(seq, prompt, *, child_control=None, **kwargs):
             usage.billing['effort'] = effort
         kwargs.update(model=model, effort=effort, thinking=thinking)
         child.switched(model, effort, thinking)
+        _event('subagent.model_changed', conversation_id=usage.conversation_id,
+               scope=usage.scope, scope_id=usage.scope_id, model=_identifier(model), round=rounds)
         yield {'type': 'model_changed', 'model': model, 'effort': effort,
                'previous_model': previous, 'state': 'model_changed'}
 
@@ -1299,6 +1419,8 @@ def run_agent(
                 rounds += 1
             if max_rounds is not None and rounds > max_rounds:
                 if not ended:
+                    _event('model.round.limit', level='WARNING', conversation_id=conversation_id,
+                           scope=usage_scope, scope_id=usage_scope_id, round=rounds)
                     yield {
                         'type': 'error',
                         'content': f'工具调用轮数超过上限（{max_rounds}），已中止本轮对话',
@@ -1583,6 +1705,7 @@ def cancel_pending(qid: str, conversation_store: ConversationStore | None = None
     try:
         _stop_pending_data(data, conversation_store)
         pending_store.commit(qid, token)
+        _event('pending.cancelled', conversation_id=data.get('conversation_id'), pending_id=_identifier(qid))
     finally:
         pending_store.release(qid, token)
 
@@ -1752,6 +1875,19 @@ def resume_agent(
                 stopping = True
         # 严格执行边界：此后任何程序异常都不得重新开放旧 qid，避免重放工具。
         pending_store.commit(qid, token)
+        _event('pending.cancelled' if stopping else 'pending.resumed',
+               conversation_id=data.get('conversation_id'), pending_id=_identifier(qid))
+        if target_retry:
+            target = data.get('subagent') or data
+            _event('model.retry.manual', conversation_id=data.get('conversation_id'), pending_id=_identifier(qid),
+                   scope=SCOPE_SUBAGENT if data.get('subagent') else SCOPE_MAIN,
+                   scope_id=target.get('id') if data.get('subagent') else None,
+                   round=target.get('rounds'), model=_identifier(target.get('model')),
+                   reason='stop' if stopping else ('skip_reasoning' if answer == 'retry_without_reasoning' else 'retry'))
+    except Exception:
+        _event('pending.resume_failed', level='ERROR', conversation_id=data.get('conversation_id'),
+               pending_id=_identifier(qid))
+        raise
     finally:
         # 准备/取消保存失败可重试；已经 commit 则为空操作。
         pending_store.release(qid, token)
@@ -1798,7 +1934,7 @@ def resume_agent(
     for ev in _apply_pending_answer(
         seq, prompt, data['call'], answer, session_cwd,
         conversation_store=conversation_store,
-        conversation_id=data.get('conversation_id'),
+        conversation_id=data.get('conversation_id'), cancel_event=cancel_event,
     ):
         yield ev
     try:
@@ -1853,6 +1989,14 @@ def resume_agent(
         _persist_conversation(seq, conversation_store, data.get('conversation_id'))
 
 
+def _save_tool_output(text, tool, name, call_id, cwd, fields, cancel_event):
+    if not isinstance(text, str) or getattr(tool, 'spill_exempt', False) or len(text) <= resolve_threshold(tool):
+        return text
+    # Spilling is a separate write in the owner process, never kill it mid-write.
+    with _observe(bind, **fields, phase='spill'), _observe(watch_tool, cancel_event):
+        return spill_if_oversized(text, tool=tool, tool_name=name, call_id=call_id, cwd=cwd)
+
+
 def _apply_pending_answer(
     seq: MessageSeq,
     prompt: ScenarioPrompt,
@@ -1863,6 +2007,7 @@ def _apply_pending_answer(
     decision_ok: bool = True,
     conversation_store: ConversationStore | None = None,
     conversation_id: str | None = None,
+    cancel_event: Any = None,
 ) -> list[dict]:
     """把挂起工具的用户回答写回 seq，并返回待下发的 tool_result 段。
 
@@ -1874,11 +2019,15 @@ def _apply_pending_answer(
     并保存到独立的 tool_results 中，不混入工具结果正文或落盘文件。
     """
     from .tool_policy import is_disabled, blocked_result
+    fields = _tool_fields(seq, call, conversation_id)
+    fields['kind'] = 'resume'
     if is_disabled(conversation_store, conversation_id, call['function']['name']):
+        _event('tool.rejected', **fields, reason='disabled')
         return [blocked_result(seq, call)]
     tool = prompt.get_tool_by_name(call['function']['name']) if prompt else None
     if tool is None or not getattr(tool, 'web_interactive', False):
         seq.tool(answer, call['id'])
+        _event('tool.completed', **fields, reason='answer_only')
         return []
 
     try:
@@ -1890,27 +2039,33 @@ def _apply_pending_answer(
     def consumer(msg: str, ok: bool = True) -> None:
         events.append({'msg': msg, 'ok': ok})
 
+    started = time.monotonic()
+    _event('tool.started', **fields)
+    denied = getattr(tool, 'confirm_interactive', False) and isinstance(answer, str) and answer.strip() != '允许'
     try:
-        ref = tool.resume_execute(
-            answer, result_consumer=consumer, __cwd__=cwd,
-            __message_seq__=seq,
-            __state_store__=conversation_store,
-            __conversation_id__=conversation_id,
-            __subagent_id__=getattr(seq, '_subagent_id', None),
-            **t_args,
-        )
+        with _observe(bind, **fields), _observe(watch_tool, cancel_event):
+            ref = tool.resume_execute(
+                answer, result_consumer=consumer, __cwd__=cwd,
+                __message_seq__=seq,
+                __state_store__=conversation_store,
+                __conversation_id__=conversation_id,
+                __subagent_id__=getattr(seq, '_subagent_id', None),
+                **t_args,
+            )
+    except RunCancelled:
+        _event('tool.cancelled', **fields, elapsed_ms=_elapsed_ms(started))
+        raise
     except NotImplementedError:
         ref = answer
     except Exception as e:
         ref = f'恢复执行工具 {call["function"]["name"]} 发生异常： {str(e)}'
         events.append({'msg': f'恢复执行工具 {call["function"]["name"]} 发生异常：{e}', 'ok': False})
+    failed = (isinstance(ref, dict) and ref.get('ok') is False) or any(not ev['ok'] for ev in events)
     if isinstance(ref, dict):
         ref = json.dumps(ref, ensure_ascii=False)
     # 超大结果落盘 + 重定向（写入历史与前端 raw_json 均为重定向后的版本）
-    raw_result = spill_if_oversized(
-        str(ref), tool=tool, tool_name=call['function']['name'],
-        call_id=call['id'], cwd=cwd,
-    )
+    raw_result = _save_tool_output(str(ref), tool, call['function']['name'], call['id'],
+                                   cwd, fields, cancel_event)
     # 普通提问默认没有 result_consumer 提示，也必须产出稳定的 tool_result，
     # 让实时工具卡立即拿到 tool_call_id 与原始结果；不能只依赖流结束后的历史回放补齐。
     if not events:
@@ -1924,6 +2079,11 @@ def _apply_pending_answer(
             {'content': ev['msg'], 'ok': ev['ok']} for ev in events
         ],
     )
+    if denied:
+        _event('tool.rejected', **fields, reason='denied', elapsed_ms=_elapsed_ms(started))
+    else:
+        _event('tool.failed' if failed else 'tool.completed', **fields,
+               level='WARNING' if failed else 'INFO', elapsed_ms=_elapsed_ms(started))
     return [
         {
             'type': 'tool_result',
@@ -2037,6 +2197,9 @@ def _resume_subagent_pending(
         sub_id, sub_model, sub_effort, sub_thinking, cancel_event, resume=True,
     )
     child_cancel = child_control if child_control is not None else cancel_event
+    _event('subagent.resumed', conversation_id=conversation_id, scope=SCOPE_SUBAGENT, scope_id=sub_id,
+           model=_identifier(sub_model), tool_call_id=_identifier(data['call'].get('id')),
+           reason='interrupted' if answer is None else 'pending')
 
     sub_events = list(meta.get('events') or [])
     tokens = int(meta.get('tokens') or 0)
@@ -2121,7 +2284,7 @@ def _resume_subagent_pending(
         else:
             for item in _apply_pending_answer(
                 sub_seq, sub_prompt, meta['call'], answer, sub_cwd,
-                conversation_store=tool_store, conversation_id=conversation_id,
+                conversation_store=tool_store, conversation_id=conversation_id, cancel_event=child_cancel,
             ):
                 _collect_subagent_event(sub_events, item)
                 yield {'type': 'subagent', 'id': sub_id, 'sub': item}
@@ -2300,7 +2463,7 @@ def _save_pending(
     subagent_resume 是手动继续时原卡片及工具结果的位置，回答后也不重启父循环。
     """
     qid = qid or uuid.uuid4().hex
-    pending_store.put(qid, {
+    checkpoint = {
         'messages': seq.to_list(include_tool_results=True),
         'prompt_snapshot': getattr(seq, '_prompt_snapshot', None),
         'call': call,
@@ -2319,7 +2482,17 @@ def _save_pending(
         'subagent_resume': subagent_resume,
         'model_retry': model_retry_checkpoint,
         '_store': conversation_store,
-    })
+    }
+    fields = dict(conversation_id=conversation_id, round=rounds, pending_id=_identifier(qid),
+                  scope=SCOPE_SUBAGENT if subagent else SCOPE_MAIN, scope_id=(subagent or {}).get('id'),
+                  tool_call_id=_identifier((call or {}).get('id')),
+                  kind='model_retry' if model_retry_checkpoint or (subagent or {}).get('model_retry') else 'tool')
+    try:
+        pending_store.put(qid, checkpoint)
+    except Exception:
+        _event('pending.save_failed', level='ERROR', **fields)
+        raise
+    _event('pending.saved', **fields)
     return qid
 
 
@@ -2339,10 +2512,20 @@ def _persist_conversation(
     """
     if not enabled or store is None or not conversation_id:
         return False
-    messages = [m for m in seq.to_list(include_tool_results=True) if m['role'] != 'system']
-    if appended is not None:
-        messages.extend(appended.to_list(include_tool_results=True))
-    return store.save_messages(conversation_id, messages) is not None
+    started = time.monotonic()
+    try:
+        messages = [m for m in seq.to_list(include_tool_results=True) if m['role'] != 'system']
+        if appended is not None:
+            messages.extend(appended.to_list(include_tool_results=True))
+        saved = store.save_messages(conversation_id, messages) is not None
+    except Exception:
+        _event('conversation.persist_failed', level='ERROR', conversation_id=conversation_id,
+               elapsed_ms=_elapsed_ms(started))
+        raise
+    _event('conversation.persisted' if saved else 'conversation.persist_failed',
+           level='DEBUG' if saved else 'WARNING', conversation_id=conversation_id,
+           count=len(messages), elapsed_ms=_elapsed_ms(started))
+    return saved
 
 
 def _latest_user_message(seq: MessageSeq) -> str:
@@ -2419,6 +2602,7 @@ def _resolve_permission_decision(
             recent_user_message=_latest_user_message(seq),
         )
     except ApprovalError as exc:
+        _event('tool.approval.fallback', level='WARNING', tool_call_id=_identifier(call_id), reason='approval_failed')
         # 安全优先：审批链路任何失败都退回人工确认，绝不静默放行。
         yield {
             'type': 'tool_result',
@@ -2428,6 +2612,7 @@ def _resolve_permission_decision(
         }
         return None
     except Exception as exc:  # 兜底：审批服务的意外异常同样不得中断对话
+        _event('tool.approval.fallback', level='WARNING', tool_call_id=_identifier(call_id), reason='internal_error')
         yield {
             'type': 'tool_result',
             'content': f'🛡 权限自动审批异常（{type(exc).__name__}: {exc}），已回退为人工确认',
@@ -2439,6 +2624,7 @@ def _resolve_permission_decision(
     allowed = verdict['decision'] == 'allow'
     reason = verdict.get('reason') or ('已批准' if allowed else '已拒绝')
     if not allowed:
+        _event('tool.approval.fallback', tool_call_id=_identifier(call_id), reason='review_denied')
         # 审批模型的「拒绝」只是建议：不直接拒绝，而是转人工确认，由用户最终决定。
         # 建议随 confirm 段下发（seg['review']），前端在确认卡上展示理由。
         seg['review'] = {'model': approval_model, 'decision': 'deny', 'reason': reason}
@@ -2501,10 +2687,7 @@ def _parallel_limit() -> int:
     try:
         value = int(raw)
     except ValueError:
-        _log.warning(
-            '%s=%r 不是整数，按默认并发上限 %d 处理',
-            PARALLEL_TOOLS_ENV, raw, DEFAULT_PARALLEL_TOOLS,
-        )
+        _event('tool.parallel.fallback', level='WARNING', reason='invalid_limit')
         return DEFAULT_PARALLEL_TOOLS
     return max(0, min(value, MAX_PARALLEL_TOOLS))
 
@@ -2741,6 +2924,11 @@ def _run_parallel_group(
     异常优先级：子调用内部异常 > 取消（RunCancelled）；都在并入结果之后抛出。
     """
     n = len(calls)
+    group_start = time.monotonic()
+    sid = getattr(seq, '_subagent_id', None)
+    group_fields = dict(conversation_id=tool_kwargs.get('conversation_id'), scope_id=sid,
+                        scope=SCOPE_SUBAGENT if sid else SCOPE_MAIN)
+    _event('tool.parallel.started', **group_fields, count=n)
     stop = _ScopedCancel(cancel_event)
     stages = [MessageSeq() for _ in range(n)]
     out: queue.Queue = queue.Queue()
@@ -2793,10 +2981,8 @@ def _run_parallel_group(
             return payload
         outcomes[i] = (kind, payload)
         if kind == _REC_FAIL and not isinstance(payload, RunCancelled):
-            _log.error(
-                '并行工具调用 %s 发生内部异常', calls[i].get('id'),
-                exc_info=(type(payload), payload, payload.__traceback__),
-            )
+            _event('tool.parallel.failed', level='ERROR', **group_fields,
+                   tool_call_id=_identifier(calls[i].get('id')), kind=kinds[i])
             stop.set(SIBLING_FAILED_SUB_ERROR)
         elif kind == _REC_DONE and isinstance(payload, dict) and payload.get('pending'):
             state['paused'] = True
@@ -2812,10 +2998,8 @@ def _run_parallel_group(
             except queue.Empty:
                 if not warned and time.monotonic() - started > _PARALLEL_JOIN_WARN_SECONDS:
                     warned = True
-                    _log.warning(
-                        '并行工具组收尾已等待 %.0f 秒，仍有 %d 个调用未结束',
-                        _PARALLEL_JOIN_WARN_SECONDS, len(threads) - len(outcomes),
-                    )
+                    _event('tool.parallel.waiting', level='WARNING', **group_fields,
+                           elapsed_ms=_elapsed_ms(started), count=len(threads) - len(outcomes))
                 continue
             absorb(record)
         for thread in threads.values():
@@ -2840,6 +3024,8 @@ def _run_parallel_group(
                 note = PARALLEL_CRASHED_RESULT
                 stage.tool(note, call['id'], tool_results=[{'content': note, 'ok': False}])
             seq.adopt(stage)
+        _event('tool.parallel.joined', **group_fields, elapsed_ms=_elapsed_ms(group_start), count=len(threads),
+               status='stopped' if stop.is_set() else ('pending' if state['paused'] else 'completed'))
 
     try:
         while True:
@@ -2882,6 +3068,7 @@ def _run_parallel_group(
                 for i, value in waiting[1:]
             ]
             queued.extend(calls[state['next']:])
+            _event('tool.parallel.pending', **group_fields, count=len(waiting))
             yield questions[first]
             model_retry.ensure_not_cancelled(cancel_event, '保存并行组挂起前')
             return {**pending, 'call': calls[first], 'remaining_calls': queued}
@@ -2965,17 +3152,22 @@ def _execute_one_tool(
     完成段同时带 aborted=True。
 
     """
+    fields = _tool_fields(seq, call, conversation_id)
     if call.get('_pending_subagent'):
+        _event('subagent.dequeued', **fields)
         # 已启动的并行兄弟：只展示保存的问题，绝不重新创建子 id/请求/工具。
         yield call['_pending_event']
         return call['_pending_subagent']
     t_name = call['function']['name']
     from .tool_policy import is_disabled, blocked_result
     if is_disabled(conversation_store, conversation_id, t_name):
+        _event('tool.rejected', **fields, reason='disabled')
         yield blocked_result(seq, call)
         return
     tool = prompt.get_tool_by_name(t_name)
     if not tool:
+        fields.pop('tool', None)  # 未注册的名字不属于可信标识。
+        _event('tool.rejected', level='WARNING', **fields, reason='unknown_tool')
         msg = f'调用了未知的工具 {t_name}'
         seq.tool(f'未知的工具: {t_name}', call['id'])
         yield {
@@ -3036,6 +3228,8 @@ def _execute_one_tool(
                 seq, tool, t_name, question, t_args, seg, cwd, call['id'],
             )
             if decision is not None:
+                _event('tool.approval.automatic', **fields,
+                       reason='allow_all' if decision['mode'] == MODE_ALLOW_ALL else 'review_allowed')
                 seg['auto'] = decision
                 yield seg  # 只读决策卡片：前端渲染禁用按钮 + 结论徽章
                 answer = '允许' if decision['decision'] == 'allow' else '拒绝'
@@ -3044,7 +3238,7 @@ def _execute_one_tool(
                     decision_note=decision['note'],
                     decision_ok=decision['decision'] == 'allow',
                     conversation_store=conversation_store,
-                    conversation_id=conversation_id,
+                    conversation_id=conversation_id, cancel_event=cancel_event,
                 ):
                     yield ev
                 return None  # 已就地完成，不挂起，继续执行本轮剩余调用
@@ -3070,6 +3264,8 @@ def _execute_one_tool(
             if len(options) >= 2:
                 seg['options'] = options
                 seg['multiple'] = t_args.get('multiple') is True
+        _event('tool.pending', **fields, pending_id=qid,
+               kind='confirm' if getattr(tool, 'confirm_interactive', False) else 'question')
         yield seg
         return {'pending': True, 'id': qid}
     events: list[dict] = []
@@ -3079,6 +3275,7 @@ def _execute_one_tool(
     try:
         t_args = json.loads(call['function']['arguments'])
     except Exception as e:
+        _event('tool.rejected', level='WARNING', **fields, reason='invalid_arguments')
         msg = f'参数解析异常：{e}'
         seq.tool(f'参数解析异常： {str(e)}', call['id'])
         yield {
@@ -3087,19 +3284,31 @@ def _execute_one_tool(
             'raw_json': json.dumps({'error': msg}, ensure_ascii=False),
         }
         return
+    started = time.monotonic()
     try:
-        ref = tool.execute(
-            **t_args,
-            result_consumer=consumer,
-            __conversation_id__=conversation_id,
-            __subagent_id__=getattr(seq, '_subagent_id', None),
-            __state_store__=conversation_store,
-            __cwd__=cwd,
-            __model__=model,
-            __message_seq__=seq,
-        )
+        isolated = supports(tool)
+        fields['kind'] = 'isolated' if isolated else 'inline'
+        _event('tool.started', **fields)
+        with _observe(bind, **fields), _observe(watch_tool, cancel_event):
+            if isolated:
+                ref = execute_isolated(tool, t_args, cwd=cwd, cancel_event=cancel_event, result_consumer=consumer)
+            else:
+                ref = tool.execute(
+                    **t_args,
+                    result_consumer=consumer,
+                    __conversation_id__=conversation_id,
+                    __subagent_id__=getattr(seq, '_subagent_id', None),
+                    __state_store__=conversation_store,
+                    __cwd__=cwd,
+                    __model__=model,
+                    __message_seq__=seq,
+                )
         generated_outputs = seq.image_outputs()
+    except RunCancelled:
+        _event('tool.cancelled', **fields, elapsed_ms=_elapsed_ms(started))
+        raise
     except Exception as e:
+        _event('tool.failed', level='ERROR', **fields, reason='exception', elapsed_ms=_elapsed_ms(started))
         msg = f'调用 {t_name} 发生异常：{e}'
         seq.tool(f'调用工具 {t_name} 发生异常： {str(e)}', call['id'])
         yield {
@@ -3108,9 +3317,14 @@ def _execute_one_tool(
             'raw_json': json.dumps({'error': msg}, ensure_ascii=False),
         }
         return
+    failed = (isinstance(ref, dict) and ref.get('ok') is False) or any(not ev['ok'] for ev in events)
+    timeout = isolated and isinstance(ref, dict) and ref.get('ok') is False and ref.get('error_code') == 'timeout'
+    if timeout and not any(not ev['ok'] for ev in events):
+        consumer('工具执行超时', False)
     if isinstance(ref, dict):
         ref = json.dumps(ref, ensure_ascii=False)
     if not isinstance(ref, str):
+        _event('tool.failed', level='ERROR', **fields, reason='invalid_result', elapsed_ms=_elapsed_ms(started))
         msg = f'{t_name} 返回了无法识别的结果'
         seq.tool('wtf??? how i messed up', call['id'])
         yield {
@@ -3120,9 +3334,7 @@ def _execute_one_tool(
         }
         return
     # 超大结果落盘 + 重定向：必须在写回 seq 之前，否则历史每轮都要重复携带全文
-    ref = spill_if_oversized(
-        ref, tool=tool, tool_name=t_name, call_id=call['id'], cwd=cwd,
-    )
+    ref = _save_tool_output(ref, tool, t_name, call['id'], cwd, fields, cancel_event)
     # result_consumer 收集的友好提示也随 tool 消息一起保存（用于历史回放），
     # 格式与流式 tool_result 段一致：{content, ok}
     seq.tool(
@@ -3130,6 +3342,8 @@ def _execute_one_tool(
         call['id'],
         tool_results=[{'content': ev['msg'], 'ok': ev['ok']} for ev in events],
     )
+    _event('tool.failed' if failed else 'tool.completed', **fields, elapsed_ms=_elapsed_ms(started),
+           level='WARNING' if failed else 'INFO', error_code='timeout' if timeout else None)
     # 工具执行结束后，把友好提示与原始结果一并产出给前端；call id 让并行/
     # 连续工具调用可精确归属。未提供友好提示时也产出一条稳定的完成摘要，
     # 保证详情 Alert 在实时阶段即可读取原始 JSON。
@@ -3226,12 +3440,13 @@ def _subagent_effort(
     try:
         return resolve_effort_thinking(model, entry_effort, True)
     except Exception:  # noqa: BLE001 —— 配置异常时退回主代理强度，不拖垮调用
-        _log.warning('子代理推理强度 %r 无法解析，沿用主代理强度', entry_effort)
+        _event('subagent.effort_fallback', level='WARNING', model=_identifier(model), reason='invalid_effort')
         return effort, thinking
 
 
 def _reject_subagent_call(seq: MessageSeq, call: dict, reason: str) -> dict:
     """调用参数不合法：不启动子代理，写回失败的工具结果（主模型可据此修正后重试）。"""
+    _event('subagent.rejected', level='WARNING', tool_call_id=_identifier(call.get('id')), reason='invalid_call')
     msg = f'子代理未启动：{reason}'
     seq.tool(msg, call['id'], tool_results=[{'content': msg, 'ok': False}])
     return {
@@ -3369,6 +3584,9 @@ def _execute_subagent_stream(
     billing['effort'] = sub_effort
     child_control = register_child(sub_id, sub_model, sub_effort, sub_thinking, cancel_event)
     child_cancel = child_control if child_control is not None else cancel_event
+    _event('subagent.started', conversation_id=conversation_id, scope=SCOPE_SUBAGENT, scope_id=sub_id,
+           tool_call_id=_identifier(call.get('id')), model=_identifier(sub_model), kind=agent_type,
+           reason='parallel' if fork_parent_seq is not None else 'serial')
     finish_kwargs = {
         'billing': billing,
         'result_start': fork_base,
@@ -3527,12 +3745,14 @@ def _forward_subagent_events(
     try:
         while True:
             try:
-                item = next(source)
+                with _observe(bind, scope=SCOPE_SUBAGENT, scope_id=sub_id):
+                    item = next(source)
             except StopIteration as stop:
                 return stop.value
             except (GeneratorExit, RunCancelled):
                 raise
             except BaseException as exc:  # noqa: BLE001 —— 子失败不拖垮主代理
+                _event('subagent.failed', level='ERROR', scope=SCOPE_SUBAGENT, scope_id=sub_id)
                 if child_control is not None:
                     child_control.finish('failed')
                 state['error'] = (
@@ -3558,8 +3778,10 @@ def _forward_subagent_events(
                 yield {**item, 'type': 'subagent', 'id': sub_id, 'state': 'model_changed'}
                 continue
             if kind in ('question', 'confirm'):
-                if child_control is not None and not item.get('auto'):
-                    child_control.phase('pending')
+                if not item.get('auto'):
+                    _event('subagent.pending', scope=SCOPE_SUBAGENT, scope_id=sub_id, kind=kind)
+                    if child_control is not None:
+                        child_control.phase('pending')
                 yield {**item, 'scope': SCOPE_SUBAGENT, 'subagent_id': sub_id}
                 continue
             if kind == 'error':
@@ -3567,7 +3789,8 @@ def _forward_subagent_events(
             _collect_subagent_event(sub_events, item)
             yield {'type': 'subagent', 'id': sub_id, 'sub': item}
     finally:
-        source.close()
+        with _observe(bind, scope=SCOPE_SUBAGENT, scope_id=sub_id):
+            source.close()
 
 
 def _finish_subagent(
@@ -3634,7 +3857,7 @@ def _finish_subagent(
         resume_id = uuid.uuid4().hex
         config = resume_config
         control = config.get('control')
-        conversation_store.set_state(conversation_id, SUBAGENT_RESUME_NAMESPACE, resume_id, {
+        checkpoint = {
             'id': sub_id, 'parent_call_id': parent_call['id'], 'task': task, 'agent_type': agent_type,
             'system': config.get('system'), 'cwd': config.get('cwd'), 'fork_base': result_start,
             'model': control.model if control is not None else config['model'],
@@ -3646,7 +3869,14 @@ def _finish_subagent(
             'notes': list(notes), 'namespaces': sorted(namespaces),
             'prompt_cache_key': getattr(sub_seq, '_prompt_cache_key', None) or config.get('prompt_cache_key'),
             'reasoning_replay_cutoff': sub_seq.reasoning_replay_cutoff,
-        })
+        }
+        try:
+            conversation_store.set_state(conversation_id, SUBAGENT_RESUME_NAMESPACE, resume_id, checkpoint)
+        except Exception:
+            _event('subagent.checkpoint_failed', level='ERROR', scope=SCOPE_SUBAGENT,
+                   scope_id=sub_id, conversation_id=conversation_id)
+            raise
+        _event('subagent.checkpoint_saved', scope=SCOPE_SUBAGENT, scope_id=sub_id, conversation_id=conversation_id)
     record = {
         'id': sub_id,
         'task': task,
@@ -3677,6 +3907,11 @@ def _finish_subagent(
     if resume_id is None:
         clear_subagent_state(conversation_store, conversation_id, sub_id, set(namespaces))
     finish_child(sub_id, error=error or ('子代理未产出结论' if aborted else None))
+    status = ('stopped' if error == CHILD_STOP_ERROR else 'cancelled' if error == CANCELLED_SUB_ERROR
+              else 'interrupted' if error in (CLOSED_SUB_ERROR, SIBLING_FAILED_SUB_ERROR)
+              else 'failed' if aborted else 'completed')
+    _event('subagent.finished', scope=SCOPE_SUBAGENT, scope_id=sub_id, conversation_id=conversation_id,
+           tool_call_id=_identifier(parent_call.get('id')), model=_identifier(stats.get('model')), status=status)
     return result, aborted
 
 
