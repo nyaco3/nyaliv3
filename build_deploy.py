@@ -36,6 +36,7 @@ DEFAULT_EXCLUDES = [
     'config.py', 'server/config.py', '.env', '.env.*',
     '*.db', '*.db-*', '*.sqlite', '*.sqlite-*', '*.sqlite3', '*.sqlite3-*',
     '*.log', 'artifacts/*',
+    *(prefix + filename + '.jsonl*' for prefix in ('', '*/') for filename in ('app', 'model', 'error')),
     # 构建产物 / 旧 ZIP / 环境 / 缓存
     'dist/*', '*.zip', '.venv/*', 'venv/*', '__pycache__/*', '*.py[cod]',
     '.pytest_cache/*', '.mypy_cache/*', '.ruff_cache/*', '.coverage', 'htmlcov/*',

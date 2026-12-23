@@ -14,6 +14,11 @@ venv/
 .env.*
 !.env.example
 .nyaliv3/
+.*v3/
+/server/static/fonts/
+app.jsonl*
+model.jsonl*
+error.jsonl*
 
 # SQLite runtime files and sidecars
 *.db
@@ -37,4 +42,3 @@ venv/
 # Build artifacts (build_deploy.py)
 dist/
 *.zip
-/server/static/fonts/
