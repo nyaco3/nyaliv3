@@ -2112,36 +2112,33 @@ button {
   padding: 0.9rem 1.3rem;
 }
 
-/* 弹窗滚动区沿用 Token 明细的薄荷主题细条；Firefox 与 WebKit 分别适配。 */
-.model-dialog-body,
-.source-dialog-content,
-.source-list,
-.source-form {
-  scrollbar-width: thin;
-  scrollbar-color: var(--mint-200) transparent;
-}
-
-.model-dialog-body::-webkit-scrollbar,
-.source-dialog-content::-webkit-scrollbar,
-.source-list::-webkit-scrollbar,
-.source-form::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
-
-.model-dialog-body::-webkit-scrollbar-thumb,
-.source-dialog-content::-webkit-scrollbar-thumb,
-.source-list::-webkit-scrollbar-thumb,
-.source-form::-webkit-scrollbar-thumb {
-  border-radius: var(--radius-full);
-  background: var(--mint-200);
-}
-
-.model-dialog-body::-webkit-scrollbar-thumb:hover,
-.source-dialog-content::-webkit-scrollbar-thumb:hover,
-.source-list::-webkit-scrollbar-thumb:hover,
-.source-form::-webkit-scrollbar-thumb:hover {
-  background: var(--mint-300);
+/* 设置面板与其内部滚动区只统一外观，不改变各自的滚动边界。 */
+@media not (forced-colors: active) {
+  :is(.model-dialog-body, .settings-panel, .settings-panel *, .composer textarea) {
+    scrollbar-width: thin;
+    scrollbar-color: var(--mint-200) transparent;
+  }
+  /* Chromium 的非 auto 标准属性会盖掉圆角伪元素。 */
+  @supports selector(::-webkit-scrollbar) {
+    :is(.model-dialog-body, .settings-panel, .settings-panel *, .composer textarea) {
+      scrollbar-width: auto;
+      scrollbar-color: auto;
+    }
+    :is(.model-dialog-body, .settings-panel, .settings-panel *, .composer textarea)::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+    :is(.model-dialog-body, .settings-panel, .settings-panel *, .composer textarea)::-webkit-scrollbar-thumb {
+      border-radius: var(--radius-full);
+      background: var(--mint-200);
+    }
+    :is(.model-dialog-body, .settings-panel, .settings-panel *, .composer textarea)::-webkit-scrollbar-thumb:hover {
+      background: var(--mint-300);
+    }
+    :is(.model-dialog-body, .settings-panel, .settings-panel *, .composer textarea)::-webkit-scrollbar-button {
+      display: none;
+    }
+  }
 }
 
 .model-table {
@@ -6681,11 +6678,25 @@ button {
   max-height: 55%;
   overflow-y: auto;
 }
-.plan-login summary { cursor: pointer; font-weight: 600; }
-.plan-login p, .plan-login div { margin-top: .45rem; overflow-wrap: anywhere; }
-.plan-login label { display: block; margin-top: .35rem; }
-.plan-login input:not([type=checkbox]) { width: 60%; padding: .2rem; }
-.plan-login div { display: flex; flex-wrap: wrap; gap: .35rem; }
+.plan-login summary { cursor: pointer; font-weight: 600; color: var(--brown-700); }
+.plan-login p, .plan-login div { margin-top: .55rem; overflow-wrap: anywhere; }
+.plan-login p { color: var(--brown-600); line-height: 1.6; font-size: .74rem; }
+.plan-login label { display: flex; align-items: center; gap: .5rem; margin-top: .55rem; font-size: .74rem; }
+.plan-login #planProfile { flex: 1; min-width: 0; }
+.plan-login input[type=checkbox] { accent-color: var(--mint-500); margin: 0; }
+.plan-login div { display: flex; flex-wrap: wrap; gap: .4rem; }
+.plan-login [data-plan=login] { background: var(--mint-100); border-color: var(--mint-300); font-weight: 600; }
+.plan-login [data-plan=login]:hover:not(:disabled) { background: var(--mint-200); }
+.plan-login a, .source-group-meta a {
+  color: var(--mint-500);
+  text-decoration: underline;
+  text-decoration-color: var(--mint-300);
+  text-underline-offset: .2em;
+  border-radius: .2rem;
+}
+.source-group-meta a { align-self: center; padding: .18rem .3rem; font-size: .66rem; }
+:is(.plan-login, .source-group-meta) a:hover { text-decoration-color: currentColor; background: var(--mint-50); }
+:is(.plan-login, .source-group-meta) a:focus-visible { outline: 2px solid var(--mint-400); outline-offset: 2px; }
 .source-group-meta code { overflow-wrap: anywhere; }
 
 .source-group-heading { min-width: 0; }
@@ -6858,7 +6869,6 @@ button {
 .source-model-row + .source-model-row { border-top: 1px solid var(--cream-200); }
 .source-model-row-info { min-width: 0; }
 
-.source-model-row-info strong,
 .source-model-row-info span {
   display: block;
   overflow: hidden;
@@ -6867,6 +6877,8 @@ button {
 }
 
 .source-model-row-info strong {
+  display: block;
+  overflow-wrap: anywhere;
   color: var(--brown-700);
   font-size: 0.72rem;
   font-weight: 600;
@@ -6934,6 +6946,7 @@ button {
 .source-field-wide { grid-column: 1 / -1; }
 .source-field small { color: var(--brown-400); font-weight: 400; }
 
+.plan-login #planProfile,
 .source-field input,
 .source-field select {
   width: 100%;
@@ -6950,6 +6963,7 @@ button {
   transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
 }
 
+.plan-login #planProfile:focus,
 .source-field input:focus,
 .source-field select:focus,
 .source-card-action:focus-visible,
@@ -7936,11 +7950,7 @@ mark.kw {
   max-height: 600px;
   overflow-y: auto;
   padding-right: 0.25rem;
-  scrollbar-width: thin;
-  scrollbar-color: var(--mint-200) transparent;
 }
-.roles-list::-webkit-scrollbar { width: 8px; }
-.roles-list::-webkit-scrollbar-thumb { border-radius: var(--radius-full); background: var(--mint-200); }
 
 .role-item {
   display: grid;

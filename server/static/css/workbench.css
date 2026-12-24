@@ -1620,11 +1620,11 @@
 }
 
 /* ---------- 7. 子代理卡片头 ---------- */
+.subagent-head { flex-wrap: wrap; }
 .subagent-model,
 .subagent-effort {
   flex: none;
-  max-width: 9rem;
-  overflow: hidden;
+  max-width: 100%;
   padding: 0.02rem 0.42rem;
   border: 1px solid rgba(126, 200, 184, 0.45);
   border-radius: var(--radius-full);
@@ -1633,8 +1633,8 @@
   font-family: var(--font-mono);
   font-size: 0.62rem;
   line-height: 1.6;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .subagent-effort {

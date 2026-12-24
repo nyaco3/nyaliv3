@@ -65,7 +65,7 @@
 #auth-security-panel .auth-note { font-size: .72rem; line-height: 1.55; color: var(--brown-400, #b8a99a); margin: 4px 0 8px; }
 #auth-security-panel .auth-hint { font-size: .68rem; color: var(--brown-400, #b8a99a); }
 #auth-security-panel .auth-message { font-size: .74rem; margin: 0 0 .6rem; }
-#auth-security-panel .auth-callout { margin: 0 0 .9rem; padding: .6rem .85rem; border: 1px dashed var(--yellow-200, #ffd699); border-radius: 16px; background: var(--yellow-50, #fff8e7); color: #866321; font-size: .74rem; line-height: 1.6; }
+#auth-security-panel .auth-callout { margin: 0 0 .9rem; padding: .6rem .85rem; border: 1px dashed var(--yellow-200, #ffd699); border-radius: 16px; background: var(--yellow-50, #fff8e7); color: var(--brown-700, #866321); font-size: .74rem; line-height: 1.6; }
 #auth-security-panel .auth-section { margin-top: 1.3rem; padding-top: 1.1rem; border-top: 1px dashed var(--cream-300, #f0e6d6); }
 #auth-security-panel .auth-section-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; align-items: center; margin-bottom: .75rem; }
 #auth-security-panel .auth-section-head h5 { grid-column: 1; margin: 0; color: var(--brown-700, #5d4e37); font-size: .86rem; font-weight: 600; }
