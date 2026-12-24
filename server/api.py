@@ -44,7 +44,9 @@
 
 from __future__ import annotations
 
+import base64
 import json
+from .role_cards import MAX_CARD_BYTES
 import os
 import threading
 import time
@@ -674,7 +676,55 @@ def uninstall_skill(name: str):
 
 @bp.get('/settings/roles')
 def get_role_settings():
-    return jsonify(current_app.config['PROMPT_REGISTRY'].role_settings())
+    reg = current_app.config['PROMPT_REGISTRY']
+    result = reg.role_settings()
+    if getattr(reg, 'cards_enabled', False):
+        result['cards_enabled'] = True
+    return jsonify(result)
+
+
+@bp.get('/settings/roles/<key>/export')
+def export_role_card(key: str):
+    reg = current_app.config['PROMPT_REGISTRY']
+    if not getattr(reg, 'cards_enabled', False):
+        return jsonify(error='未启用文件角色库'), 404
+    try:
+        data = reg.export_card(key)
+    except KeyError:
+        return jsonify(error='角色不存在或不可导出'), 404
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(card=base64.b64encode(data).decode('ascii')), 200, {'Cache-Control': 'no-store'}
+
+
+@bp.post('/settings/role-cards/preview', defaults={'confirm': False})
+@bp.post('/settings/role-cards/import', defaults={'confirm': True})
+def receive_role_card(confirm: bool):
+    origin_error = _same_origin_write()
+    if origin_error:
+        return jsonify(error=origin_error), 403
+    reg = current_app.config['PROMPT_REGISTRY']
+    if not getattr(reg, 'cards_enabled', False):
+        return jsonify(error='未启用文件角色库'), 404
+    request.max_content_length = 4 * ((MAX_CARD_BYTES + 2) // 3) + 1024
+    try:
+        body = request.get_json(silent=True)
+    except RecursionError:
+        body = None
+    if not isinstance(body, dict) or set(body) != {'card'} or not isinstance(body['card'], str):
+        return jsonify(error='请提供 Base64 格式的角色卡'), 400
+    try:
+        data = base64.b64decode(body['card'], validate=True)
+    except ValueError:
+        return jsonify(error='角色卡编码无效'), 400
+    if len(data) > MAX_CARD_BYTES:
+        return jsonify(error='角色卡不得超过 1 MiB'), 413
+    try:
+        if confirm:
+            return jsonify(key=reg.import_card(data)), 201
+        return jsonify(role=reg.preview_card(data)), 200, {'Cache-Control': 'no-store'}
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
 
 
 @bp.post('/settings/roles')

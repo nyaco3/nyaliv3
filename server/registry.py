@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import copy
 import json
+from contextlib import contextmanager
 from pathlib import Path
+import re
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Callable
 from uuid import uuid4
 
 from prompt.base_prompt import ScenarioPrompt
 from prompt.role_tools import ROLE_TOOLS
+
+from . import role_cards
 
 if TYPE_CHECKING:
     from .settings import SettingsStore
@@ -105,6 +109,7 @@ class PromptRegistry:
         self._settings_store = settings_store
         self._role_defaults = role_defaults if role_defaults is not None else {}
         self._memory_overrides: dict[str, dict[str, Any]] = {}
+        self._asset_root = getattr(settings_store, 'asset_root', None)
 
     def register(
         self,
@@ -151,7 +156,61 @@ class PromptRegistry:
         with _ROLE_WRITE_LOCK:
             self._items.pop(key, None)
 
+    @property
+    def cards_enabled(self) -> bool:
+        return self._asset_root is not None
+
+    def _require_cards(self) -> None:
+        if not self.cards_enabled:
+            raise ValueError('未启用文件角色库')
+
+    def export_card(self, key: str) -> bytes:
+        self._require_cards()
+        overrides = self._read_overrides()
+        self._editable_builtin(key, overrides)
+        role = self._role(key, overrides)
+        return role_cards.pack_card({k: role[k] for k in _USER_FIELDS})
+
+    def preview_card(self, data: bytes) -> dict[str, Any]:
+        self._require_cards()
+        fields = _validate_fields(role_cards.unpack_card(data), require_name=True)
+        if fields.get('flags', {}).keys() != _DEFAULT_FLAGS.keys():
+            raise ValueError('角色卡缺少必要开关')
+        return fields
+
+    def import_card(self, data: bytes) -> str:
+        return self.create_role(self.preview_card(data))
+
+    @contextmanager
+    def _locked_overrides(self):
+        with _ROLE_WRITE_LOCK:
+            if not self.cards_enabled:
+                yield self._read_overrides()
+                return
+            from .config_store import asset_lock
+            with asset_lock(self._asset_root):
+                overrides = role_cards.read_roles(self._asset_root)
+                for key, patch in overrides.items():
+                    custom = key not in self._role_defaults
+                    if key in RETIRED_ROLES or (custom and not re.fullmatch('custom_[0-9a-f]{32}', key)):
+                        raise ValueError(f'未知的角色目录：{key}')
+                    archived = patch.pop('archived', False)
+                    if archived and self._role_defaults.get(key, {}).get('builtin'):
+                        raise ValueError('内置角色不可归档')
+                    # 旧快照允许已下架工具；新请求和卡片仍严格校验。
+                    tools = patch.get('tools')
+                    if isinstance(tools, list) and all(isinstance(t, str) for t in tools):
+                        patch['tools'] = [t for t in tools if t in ROLE_TOOLS]
+                    validated = _validate_fields(patch, require_name=custom)
+                    if archived:
+                        validated['archived'] = True
+                    overrides[key] = validated
+                yield overrides
+
     def _read_overrides(self) -> dict[str, dict[str, Any]]:
+        if self.cards_enabled:
+            with self._locked_overrides() as overrides:
+                return overrides
         if self._settings_store is None:
             return self._memory_overrides
         return self._settings_store.get(_ROLES_NAMESPACE, _OVERRIDES_KEY, default={})
@@ -162,6 +221,9 @@ class PromptRegistry:
         key: str,
         patch: dict[str, Any],
     ) -> None:
+        if self.cards_enabled:
+            role_cards.write_role(self._asset_root, key, patch)
+            return
         # 调用方持有写锁；原地修改不得影响已经取得快照的读者。
         updated = overrides.copy()
         if patch:
@@ -277,8 +339,7 @@ class PromptRegistry:
 
     def create_role(self, payload: Any) -> str:
         changes = _validate_fields(payload, require_name=True)
-        with _ROLE_WRITE_LOCK:
-            overrides = self._read_overrides()
+        with self._locked_overrides() as overrides:
             key = f'custom_{uuid4().hex}'
             while key in self._items or key in self._role_defaults or key in overrides:
                 key = f'custom_{uuid4().hex}'
@@ -286,8 +347,7 @@ class PromptRegistry:
         return key
 
     def update_role(self, key: str, payload: Any) -> None:
-        with _ROLE_WRITE_LOCK:
-            overrides = self._read_overrides()
+        with self._locked_overrides() as overrides:
             self._editable_builtin(key, overrides)
             changes = _validate_fields(payload)
             if not changes:
@@ -298,8 +358,7 @@ class PromptRegistry:
             self._write_override(overrides, key, {**previous, **changes})
 
     def _set_archived(self, key: str, archived: bool) -> None:
-        with _ROLE_WRITE_LOCK:
-            overrides = self._read_overrides()
+        with self._locked_overrides() as overrides:
             if self._editable_builtin(key, overrides):
                 raise ValueError('内置角色不可归档或恢复')
             patch = overrides.get(key, {}).copy()
@@ -318,8 +377,7 @@ class PromptRegistry:
         self._set_archived(key, False)
 
     def reset_role(self, key: str) -> None:
-        with _ROLE_WRITE_LOCK:
-            overrides = self._read_overrides()
+        with self._locked_overrides() as overrides:
             if not self._editable_builtin(key, overrides):
                 raise ValueError('仅内置角色可重置')
             if key in overrides:

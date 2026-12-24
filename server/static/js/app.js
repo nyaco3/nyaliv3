@@ -2782,6 +2782,150 @@
   let roleEditorKey = null;    // 正在编辑的角色 key；null = 新建
   let rolesBusy = false;       // 角色写入进行中（防重复提交）
 
+  const ROLE_CARD_LIMIT = 1024 * 1024;
+  const cardFile = el("input");
+  cardFile.type = "file";
+  cardFile.accept = ".nyrole";
+  cardFile.hidden = true;
+  const cardOpen = el("button", "hl-add", "导入 .nyrole");
+  const cardExport = el("button", "source-edit source-edit-group", "导出已保存版本 .nyrole");
+  const cardPanel = el("section", "roles-editor");
+  const cardContent = el("div");
+  const cardStatus = el("div", "source-form-status");
+  cardStatus.setAttribute("role", "status");
+  const cardActions = el("div", "role-editor-actions");
+  const cardConfirm = el("button", "source-submit", "确认导入为新角色");
+  const cardCancel = el("button", "source-edit source-edit-group", "取消导入");
+  for (const button of [cardOpen, cardExport, cardConfirm, cardCancel]) button.type = "button";
+  cardOpen.hidden = cardExport.hidden = cardPanel.hidden = true;
+  rolesUI.create.after(cardOpen, cardFile);
+  rolesUI.reset.after(cardExport);
+  cardActions.append(cardConfirm, cardCancel);
+  cardPanel.append(cardContent, cardStatus, cardActions);
+  rolesUI.form.after(cardPanel);
+  let previewCard = null;
+  let catalogVersion = 0;
+
+  function closeCardPreview() {
+    previewCard = null;
+    cardContent.replaceChildren();
+    cardStatus.textContent = "";
+    cardPanel.hidden = true;
+    rolesUI.form.hidden = false;
+  }
+
+  function showCardPreview(role, card) {
+    const title = el("h4", "", "导入预览（只读）");
+    title.tabIndex = -1;
+    cardContent.replaceChildren(title, el("p", "role-editor-note",
+      "请核对来源、提示词及工具权限。确认后生成新 ID，不覆盖已有角色；当前未保存的编辑将丢失。"));
+    const section = (label, value) => {
+      const box = el("fieldset", "role-fieldset");
+      const text = el("div", "", value || "（空）");
+      text.style.whiteSpace = "pre-wrap";
+      text.style.overflowWrap = "anywhere";
+      box.append(el("legend", "", label), text);
+      cardContent.appendChild(box);
+    };
+    section("显示名称", role.display_name);
+    section("描述", role.description);
+    section("授权工具", role.tools.map((id) => {
+      const tool = rolesCatalog.tools.find((item) => item.id === id);
+      return tool ? `${tool.display_name || tool.name || id} · ${id}` : `${id}（当前不可用）`;
+    }).join("\n") || "无");
+    section("功能开关", Object.entries(role.flags).map(([key, on]) =>
+      `${ROLE_FLAG_LABELS[key]?.name || key} (${key})：${on ? "开" : "关"}`).join("\n"));
+    for (const field of ROLE_PROMPT_FIELDS) section(field.label, role[field.key]);
+    previewCard = card;
+    rolesUI.form.hidden = true;
+    cardPanel.hidden = false;
+    title.focus();
+  }
+
+  function postRoleCard(action, card) {
+    return sourceRequest("/api/settings/role-cards/" + action, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ card }),
+    });
+  }
+
+  async function runCardAction(action) {
+    if (rolesBusy || !rolesCatalog.cards_enabled) return;
+    rolesBusy = true;
+    const controls = [cardOpen, cardExport, cardCancel, cardConfirm, rolesUI.create];
+    controls.forEach((button) => { button.disabled = true; });
+    try {
+      await action();
+    } catch (error) {
+      if (previewCard) cardStatus.textContent = "导入未确认成功，请先检查角色列表：" + error.message;
+      else setRoleStatus("角色卡操作失败：" + error.message, "error");
+    } finally {
+      rolesBusy = false;
+      controls.forEach((button) => { button.disabled = false; });
+    }
+  }
+
+  cardOpen.addEventListener("click", () => {
+    if (!rolesBusy && rolesCatalog.cards_enabled) cardFile.click();
+  });
+  cardFile.addEventListener("change", () => {
+    const file = cardFile.files[0];
+    cardFile.value = "";
+    if (!file) return;
+    return runCardAction(async () => {
+      closeCardPreview();
+      if (!/\.nyrole$/i.test(file.name) || !file.size || file.size > ROLE_CARD_LIMIT)
+        throw new Error("请选择非空且不超过 1 MiB 的 .nyrole 文件。");
+      setRoleStatus("正在校验角色卡…", "loading");
+      const card = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result.split(",")[1]);
+        reader.onerror = reader.onabort = () => reject(new Error("文件读取失败。"));
+        reader.readAsDataURL(file);
+      });
+      const { role } = await postRoleCard("preview", card);
+      setRoleStatus("");
+      showCardPreview(role, card);
+    });
+  });
+  cardCancel.addEventListener("click", () => {
+    if (rolesBusy) return;
+    closeCardPreview();
+    cardOpen.focus();
+  });
+  cardConfirm.addEventListener("click", () => {
+    if (!previewCard) return;
+    return runCardAction(async () => {
+      cardStatus.textContent = "正在导入…";
+      const { key } = await postRoleCard("import", previewCard);
+      closeCardPreview();
+      try {
+        await refreshRolesAfterWrite(key);
+        setRoleStatus("已导入为新的自定义角色。", "success");
+        announce("角色已导入");
+      } catch (error) {
+        setRoleStatus("角色已导入，请重新打开角色管理刷新列表，勿重复导入：" + error.message, "error");
+      }
+    });
+  });
+  cardExport.addEventListener("click", () => {
+    const key = roleEditorKey;
+    if (!key || previewCard) return;
+    return runCardAction(async () => {
+      setRoleStatus("正在导出…", "loading");
+      const { card } = await sourceRequest("/api/settings/roles/" + encodeURIComponent(key) + "/export");
+      if (!card || typeof card !== "string" || card.length > Math.ceil(ROLE_CARD_LIMIT / 3) * 4)
+        throw new Error("导出数据无效或过大。");
+      const raw = atob(card);
+      if (!raw.length || raw.length > ROLE_CARD_LIMIT) throw new Error("导出文件为空或超过 1 MiB。");
+      const bytes = Uint8Array.from(raw, (c) => c.charCodeAt(0));
+      const link = el("a");
+      link.download = key.replace(/[^a-zA-Z0-9_-]/g, "_") + ".nyrole";
+      link.href = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+      try { link.click(); } finally { setTimeout(() => URL.revokeObjectURL(link.href), 30000); }
+      setRoleStatus("已发起角色卡下载。", "success");
+    });
+  });
   function setRoleStatus(message, stateName = "") {
     rolesUI.status.classList.toggle("is-ok", stateName === "success");
     rolesUI.status.classList.toggle("is-loading", stateName === "loading");
@@ -2925,6 +3069,8 @@
   /* 按角色状态同步操作按钮与只读态：归档只读（仅可恢复）；内置不可归档；
      重置仅对已覆盖的内置角色开放。 */
   function syncRoleEditorActions(role) {
+    closeCardPreview();
+    cardExport.hidden = !rolesCatalog.cards_enabled || !role;
     const creating = roleEditorKey === null;
     const archived = !!(role && role.archived);
     const builtin = !!(role && role.builtin);
@@ -2982,17 +3128,25 @@
   }
 
   async function loadRoleCatalog(showLoading = false) {
+    if (showLoading && rolesBusy) return rolesCatalog;
+    const version = ++catalogVersion;
+    rolesCatalog.cards_enabled = false;
+    cardOpen.hidden = cardExport.hidden = true;
+    closeCardPreview();
     if (showLoading) {
       rolesUI.badge.textContent = "读取中…";
       rolesUI.list.replaceChildren(el("div", "source-list-empty is-loading", "正在读取角色列表…"));
     }
     try {
       const data = await sourceRequest("/api/settings/roles");
+      if (version !== catalogVersion) return rolesCatalog;
       rolesCatalog = {
+        cards_enabled: data?.cards_enabled === true,
         roles: (data && data.roles) || [],
         tools: (data && data.tools) || [],
         default_flags: (data && data.default_flags) || {},
       };
+      cardOpen.hidden = !rolesCatalog.cards_enabled;
       renderRoleList();
       // 保留当前编辑 / 选中项；失效时退回第一个角色
       const keep = (roleEditorKey && findCatalogRole(roleEditorKey)) ? roleEditorKey
@@ -3002,6 +3156,7 @@
       else startRoleCreate();
       return rolesCatalog;
     } catch (error) {
+      if (version !== catalogVersion) return rolesCatalog;
       rolesUI.badge.textContent = "读取失败";
       rolesUI.list.replaceChildren(el("div", "source-list-empty is-error", "无法读取角色列表：" + error.message));
       setRoleStatus("无法读取角色列表：" + error.message, "error");
@@ -3043,7 +3198,7 @@
 
   async function submitRoleEditor(event) {
     event.preventDefault();
-    if (rolesBusy) return;
+    if (rolesBusy || previewCard) return;
     const editing = roleEditorKey !== null ? findCatalogRole(roleEditorKey) : null;
     if (roleEditorKey !== null && (!editing || editing.archived)) return;
     if (!rolesUI.form.reportValidity()) return;

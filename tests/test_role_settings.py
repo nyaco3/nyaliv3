@@ -31,8 +31,9 @@ REMOVED_TOOLS = {
 
 
 @pytest.fixture
-def env(tmp_path):
-    settings = SettingsStore(tmp_path / 'settings.sqlite3')
+def env(tmp_path, request):
+    root = tmp_path / 'assets' if getattr(request, 'param', False) else None
+    settings = SettingsStore(tmp_path / 'settings.sqlite3', asset_root=root)
     conversations = ConversationStore(tmp_path / 'conversations.sqlite3')
     models = ModelSourceStore(tmp_path / 'models.sqlite3')
     models.create({'id': 'offline', 'api_model': 'offline', 'display_name': '离线模型',
@@ -263,3 +264,36 @@ def test_role_settings_auth_and_cross_origin_writes(env):
         assert response.status_code == 403
         assert 'Access-Control-Allow-Origin' not in response.headers
     assert roles(request, token) == before
+
+
+@pytest.mark.parametrize('env', [False, True], indirect=True)
+def test_card_http_roundtrip(env):
+    app, call, token, settings, _ = env
+    prefix = '/api/settings/role-cards/'
+    enabled = settings.asset_root is not None
+    assert call('GET', URL, token=token).get_json().get('cards_enabled', False) is enabled
+    key = call('POST', URL, token=token, json={'display_name': 'A', 'behavior': '测试'}).get_json()['key']
+    export = f'{URL}/{key}/export'
+    assert call('GET', export).status_code == 401
+    response = call('GET', export, token=token)
+    before = roles(call, token)
+    for action in ('preview', 'import'):
+        path = prefix + action
+        assert call('POST', path, json={}).status_code == 401
+        assert call('POST', path, token=token, json={'card': '!'}).status_code == (400 if enabled else 404)
+    if not enabled:
+        assert response.status_code == 404
+        return
+    assert response.status_code == 200
+    payload = response.get_json()
+    for action in ('preview', 'import'):
+        assert app.test_client().post(prefix + action, base_url=ORIGIN, json=payload,
+            headers={'Origin': 'https://evil.test', 'Authorization': 'Bearer ' + token}).status_code == 403
+    assert call('POST', prefix + 'import', token=token, json={'card': 'A' * 1500000}).status_code == 413
+    preview = call('POST', prefix + 'preview', token=token, json=payload)
+    assert preview.get_json()['role']['behavior'] == '测试'
+    assert roles(call, token) == before
+    result = call('POST', prefix + 'import', token=token, json=payload)
+    assert result.status_code == 201
+    new_key = result.get_json()['key']
+    assert new_key not in before and roles(call, token)[new_key]['behavior'] == '测试'
