@@ -13,6 +13,10 @@ venv/
 .env
 .env.*
 !.env.example
+/config.py
+/server/config.py
+*.pem
+*.key
 .nyaliv3/
 .*v3/
 /server/static/fonts/
