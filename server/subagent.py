@@ -43,10 +43,11 @@ from __future__ import annotations
 
 import copy as _copy
 import json
+from collections import Counter
 from copy import copy
 from typing import Any
 
-from client import model_config
+from client import is_chatgpt, model_config
 from message import MessageSeq
 from observability import emit
 from prompt.base_prompt import ScenarioPrompt
@@ -296,12 +297,13 @@ def create_subagent_seq(prompt: ScenarioPrompt, task: str) -> MessageSeq:
 def load_subagent_models(raw: list[dict] | None = None) -> list[dict[str, Any]]:
     """读取用户配置的子代理模型列表，过滤掉当前不可用（模型源已删除）的条目。
 
-    返回 ``[{'model', 'note', 'effort', 'display_name'}]``，顺序与设置一致。
+    model 始终为原 ID；OAuth 候选可附加仅在本次快照有效的 alias。
     任何读取失败都降级为空列表：最坏情况只是子代理只能沿用主模型。
     """
     if raw is None:
         raw = current_subagent_models()
     result: list[dict[str, Any]] = []
+    oauth: dict[str, tuple[str, str]] = {}
     for item in raw or []:
         model = item.get('model') if isinstance(item, dict) else None
         if not isinstance(model, str) or not model:
@@ -310,13 +312,36 @@ def load_subagent_models(raw: list[dict] | None = None) -> list[dict[str, Any]]:
             cfg = model_config(model)
         except Exception:
             continue
+        if is_chatgpt(cfg):
+            slug = cfg.get('api_model')
+            profile = cfg['provider'].split(':', 2)[1].strip()
+            if isinstance(slug, str) and slug.strip():
+                oauth[model] = (profile, slug.strip())
         result.append({
             'model': model,
             'note': str(item.get('note') or '').strip(),
             'effort': item.get('effort') or None,
             'display_name': str(cfg.get('display_name') or '').strip(),
         })
+    # 先保留所有真实 ID，再整批消歧，避免候选顺序决定归属。
+    ids = {item['model'] for item in result}
+    counts = Counter(slug for _, slug in oauth.values())
+    proposed = {}
+    for model, (profile, slug) in oauth.items():
+        if counts[slug] == 1 and slug not in ids:
+            proposed[model] = slug
+        elif profile:
+            proposed[model] = f'{profile}:{slug}'
+    uses = Counter(proposed.values())
+    for item in result:
+        alias = proposed.get(item['model'])
+        if alias and alias not in ids and uses[alias] == 1:
+            item['alias'] = alias
     return result
+
+
+def _call_name(item: dict[str, Any]) -> str:
+    return item.get('alias') or item['model']
 
 
 def render_subagent_guide(models: list[dict[str, Any]]) -> str:
@@ -335,16 +360,16 @@ def render_subagent_guide(models: list[dict[str, Any]]) -> str:
     else:
         lines.append(
             '为 read / work 子代理按任务性质与难度从下表选择 `model`'
-            '（填写反引号内的模型 ID）；每条说明由开发者撰写，是你选择的依据：'
+            '（填写反引号内的调用名）；每条说明由开发者撰写，是你选择的依据：'
         )
         for item in models:
             extras = []
             display = item.get('display_name') or ''
-            if display and display != item['model']:
+            if display and display not in (item['model'], _call_name(item)):
                 extras.append(display)
             if item.get('effort'):
                 extras.append(f'推理强度 {item["effort"]}')
-            head = f'`{item["model"]}`' + (f'（{" · ".join(extras)}）' if extras else '')
+            head = f'`{_call_name(item)}`' + (f'（{" · ".join(extras)}）' if extras else '')
             lines.append(f'- {head}：{item.get("note") or "（无说明）"}')
         lines.append('`model` 留空只是没有合适选项时的最后回退，不要把它当作默认选择。')
     lines.append(
@@ -414,9 +439,19 @@ def resolve_subagent_call(
 
     selected = requested or parent_model
     entry = next((m for m in models if m.get('model') == selected), None)
+    if entry is None and requested:
+        matches = [m for m in models if m.get('alias') == selected]
+        if matches and selected == parent_model:
+            raise SubagentCallError(
+                f'调用名 {requested!r} 与主模型 ID 冲突，请用完整 ID {matches[0]["model"]!r}，'
+                '或留空沿用主模型。'
+            )
+        if len(matches) == 1:
+            entry = matches[0]
+            selected = entry['model']
     if entry is None and selected != parent_model:
         if models:
-            choices = '、'.join(f'`{m["model"]}`' for m in models)
+            choices = '、'.join(f'`{_call_name(m)}`' for m in models)
             raise SubagentCallError(
                 f'模型 {requested!r} 不在子代理模型列表中。可选：{choices}；'
                 '留空则沿用你自己的模型。'
