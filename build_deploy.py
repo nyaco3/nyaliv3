@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parent
 # 相对项目根目录的 glob；fnmatch 的 '*' 可跨越 '/'，故 'tests/*' 匹配整个子树。
 DEFAULT_EXCLUDES = [
     # 开发 / 测试 / 文档
-    'tests/*', 'docs/*', 'requirements-test.txt',
+    'tests/*', 'docs/*', 'requirements-test.txt', 'server/static/fonts/*',
     # 运行期私有数据与本机配置
     '.nyaliv3/*', '.*v3/*', 'tools/user_memory/data/*',
     'config.py', 'server/config.py', '.env', '.env.*',

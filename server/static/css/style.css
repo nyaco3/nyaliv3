@@ -7,8 +7,6 @@
    云端，结束后装订成可收起的私语；工具调用以终端日志落款。
    ============================================================ */
 
-
-
 /* ---------- 1. Tokens ---------- */
 :root {
   --cream-50: #fffcf7;
@@ -72,9 +70,10 @@
   --radius-xl: 40px;
   --radius-full: 9999px;
 
-  --font-display: "ZCOOL KuaiLe", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
-  --font-body: "LXGW ZhenKai", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
+  /* 系统字族优先；具名字体只从设备已安装的字体中匹配。 */
+  --font-display: system-ui, "ZCOOL KuaiLe", "站酷快乐体", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-body: system-ui, "LXGW ZhenKai", "霞鹜臻楷", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Code", Consolas, "JetBrains Mono", monospace;
 
   --thread-w: min(860px, 100% - 2.5rem);
 }
@@ -691,7 +690,7 @@ button {
   margin-bottom: 0.55rem;
 }
 
-/* 新建对话：贴图按钮（new_conv.png 为皮肤，happy 快乐体文字）
+/* 新建对话：贴图按钮（new_conv.png 为皮肤，使用展示字体）
    图片 223×86 等比缩放：aspect-ratio 锁定比例，background 全铺；
    阴影用 filter: drop-shadow 跟随图片 alpha 边缘（四角透明），
    且只挂在 ::before 上 —— 文字不参与投影，避免白色文字带脏影 */
@@ -708,7 +707,7 @@ button {
   border: none;
   border-radius: 0;
   color: var(--white);
-  font-family: "ZCOOL KuaiLe", var(--font-body);
+  font-family: var(--font-display);
   font-size: 1.05rem;
   font-weight: 400;
   letter-spacing: 0.05em;
@@ -1709,7 +1708,7 @@ button {
 }
 
 .state-block-title {
-  font-family: var(--font-body); /* xyzk 霞鹜臻楷 */
+  font-family: var(--font-body);
   font-size: 0.8rem;             /* 较正文略放大 */
   font-weight: 500;
   letter-spacing: 0.08em;
@@ -2929,7 +2928,7 @@ button {
   padding: 0.7rem 1rem;
   color: var(--brown-700);
   font-size: 0.96rem;
-  line-height: 1.7;
+  line-height: var(--ny-line-height, 1.7);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -3093,7 +3092,7 @@ button {
 
 .content {
   font-size: 0.98rem;
-  line-height: 1.72;
+  line-height: var(--ny-line-height, 1.72);
   /* 流式期间正文是裸文本节点（textContent 追加），必须 pre-wrap 才能实时
      显示换行。幽灵行盒（marked 块级元素之间的换行文本节点）由 JS 的
      stripWhitespaceNodes() 在最终渲染时移除，不再依赖 white-space 规避 */
@@ -8316,5 +8315,183 @@ mark.kw {
   .role-switch,
   .pick-manage,
   .role-prompt-input { transition: none; }
+}
+
+/* 个性化：仅增强后的表单增加一行，标签栏和保存区不随内容滚动。 */
+.source-dialog-panel:has(.personalization-panel:not([hidden]) .ny-pref-tabs) {
+  height: min(860px, calc(100dvh - 2rem));
+}
+#personalizationForm:has(> .ny-pref-tabs) {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: .65rem;
+  min-width: 0;
+}
+.ny-pref-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: .25rem;
+  padding: .25rem;
+  border: 1px solid var(--cream-300);
+  border-radius: var(--radius-md);
+  background: var(--cream-50);
+}
+.ny-pref-tabs > button {
+  min-width: 0;
+  min-height: 44px;
+  padding: .35rem .15rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--brown-600);
+  font: 500 .84rem/1.35 var(--font-body);
+  text-wrap: balance;
+  cursor: pointer;
+}
+.ny-pref-tabs > button:hover { color: var(--brown-800); background: var(--card-bg); }
+.ny-pref-tabs > button[aria-selected="true"] {
+  border-color: var(--mint-300);
+  color: var(--brown-800);
+  background: var(--mint-100);
+  box-shadow: var(--shadow-soft);
+  font-weight: 700;
+}
+.ny-pref-tabs > button:focus-visible,
+.ny-fonts :is(button, input, select):focus-visible {
+  outline: 2px solid var(--mint-500);
+  outline-offset: 2px;
+}
+#personalizationForm .ny-pref-scroll {
+  container: pref / size;
+  display: block;
+  min-width: 0;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.ny-pref-page[hidden] { display: none; }
+.ny-pref-page:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 1rem;
+}
+.ny-pref-page > fieldset { grid-column: 1 / -1; }
+.ny-pref-page .personalization-themes {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 7rem), 1fr));
+  gap: .6rem;
+}
+.ny-pref-page .personalization-theme-overview { height: 76px; padding: .5rem; gap: .4rem; }
+.ny-pref-page .personalization-theme-card input { margin-left: .45rem; }
+.ny-pref-page .personalization-theme-name { padding: .55rem .2rem .55rem 0; font-size: .78rem; }
+.ny-pref-controls, .ny-pref-sample {
+  display: grid;
+  align-content: start;
+  gap: .85rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--brown-700);
+}
+.ny-pref-controls .source-field { min-width: 0; }
+.ny-pref-controls :is(input, select, textarea) { min-width: 0; max-width: 100%; }
+.ny-pref-page .personalization-preview-card { box-shadow: var(--shadow-soft); }
+.ny-pref-sample :is(.personalization-preview-user, .personalization-preview-copy,
+                    .personalization-preview-list, .personalization-preview-result) {
+  line-height: var(--ny-line-height, 1.65);
+}
+.ny-pref-sample .ny-brand-title { color: var(--brown-800); font: 600 1.3rem/1.4 var(--font-display); }
+.ny-pref-sample .ny-brand-sub { color: var(--brown-600); font: .76rem/1.6 var(--font-mono); }
+.ny-pref-sample :is(.ny-code-demo, .ny-dir-demo, pre, code) {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: .8rem/1.6 var(--font-mono);
+}
+.ny-pref-sample :is(.ny-code-demo, .ny-dir-demo) {
+  margin: .75rem 0 0;
+  padding: .7rem .85rem;
+  border-inline-start: 3px solid var(--mint-400);
+  border-radius: var(--radius-sm);
+  background: var(--card-bg);
+}
+.ny-pref-sample .ny-label-demo {
+  width: fit-content;
+  max-width: 100%;
+  padding: .4rem .7rem;
+  border-radius: var(--radius-sm);
+  background: var(--mint-100);
+  color: var(--brown-800);
+  font-size: .8rem;
+}
+.ny-font-row:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .35rem .65rem;
+  align-items: center;
+  margin-bottom: .55rem;
+  font-size: .82rem;
+}
+.ny-font-row label { min-width: 0; color: var(--brown-700); }
+.ny-font-row :is(select, input:not([type="file"])) {
+  width: 100%;
+  min-height: 44px;
+  padding: .45rem .6rem;
+  background: var(--card-bg);
+  color: var(--brown-800);
+  border: 1px solid var(--cream-300);
+  border-radius: var(--radius-sm);
+  font: .84rem var(--font-body);
+}
+.ny-font-library:not([hidden]) { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem; }
+.ny-font-library label { font-size: .8rem; color: var(--brown-700); }
+.ny-font-library select { flex: 1 1 8rem; min-width: 0; min-height: 44px; border: 1px solid var(--cream-300); border-radius: var(--radius-sm); background: var(--card-bg); color: var(--brown-800); padding: .35rem; font: .78rem var(--font-body); }
+.ny-font-help { color: var(--brown-600); margin-top: .5rem; font-size: .74rem; line-height: 1.6; }
+.ny-font-row input:not([hidden]) { grid-column: 1 / -1; }
+.ny-font-row [hidden] { display: none; }
+.ny-font-library button {
+  min-height: 44px;
+  padding: .4rem .75rem;
+  border: 1px solid var(--mint-300);
+  border-radius: var(--radius-sm);
+  background: var(--card-bg);
+  color: var(--brown-700);
+  font: 500 .8rem var(--font-body);
+  cursor: pointer;
+}
+.ny-font-library button:enabled:hover { background: var(--mint-100); }
+.ny-font-library button:disabled { opacity: .6; cursor: not-allowed; }
+.ny-font-status { margin-top: .35rem; color: var(--brown-600); font-size: .76rem; line-height: 1.55; }
+.ny-font-status:empty { margin: 0; }
+
+/* 按面板实际可用宽度分栏，低高度窗口允许预览随页面滚动。 */
+@container pref (min-width: 41rem) {
+  .ny-pref-page:not([hidden]) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr);
+    column-gap: clamp(1rem, 3cqw, 2rem);
+  }
+  .ny-pref-page .personalization-themes { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .ny-font-row:not([hidden]) { grid-template-columns: minmax(5em, auto) minmax(0, 1fr); }
+  .ny-font-row > :only-child { grid-column: 1 / -1; }
+  .ny-font-row > input:nth-child(n+3) { grid-column: 2; }
+}
+@container pref (min-width: 41rem) and (min-height: 18rem) {
+  .ny-pref-sample {
+    position: sticky;
+    top: 0;
+    max-height: 100cqh;
+    overflow: auto;
+    padding: .25rem;
+    scrollbar-width: thin;
+  }
+}
+@media (max-width: 560px), (max-height: 600px) {
+  #personalizationForm:has(> .ny-pref-tabs) { gap: .4rem; }
+  .ny-pref-tabs { gap: .12rem; padding: .15rem; }
+  .ny-pref-tabs > button { font-size: .76rem; }
+  .ny-pref-tabs ~ .personalization-footer { gap: .35rem; padding-top: .4rem; }
+  .ny-pref-tabs ~ .personalization-footer .personalization-actions > button { padding-inline: .45rem; }
+}
+@media (max-height: 480px) {
+  #personalizationForm:has(> .ny-pref-tabs) { display: block; overflow-y: auto; }
+  #personalizationForm .ny-pref-scroll { container-type: inline-size; overflow: visible; margin-block: .65rem; }
 }
 
