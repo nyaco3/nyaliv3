@@ -7929,11 +7929,11 @@ mark.kw {
 .roles-toolbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.8rem;
+  flex-wrap: wrap;
+  gap: 0.6rem;
   margin-bottom: 0.8rem;
 }
-.roles-toolbar-hint { color: var(--brown-400); font-size: 0.68rem; }
+.roles-toolbar-hint { margin-inline-start: auto; color: var(--brown-400); font-size: 0.68rem; }
 
 .roles-layout {
   display: grid;
@@ -8127,6 +8127,7 @@ mark.kw {
   .roles-settings-panel { padding: 0.9rem 0.85rem 1rem; }
   .roles-toolbar { flex-direction: column; align-items: stretch; }
   .roles-toolbar .hl-add { width: 100%; }
+  .roles-toolbar-hint { margin-inline-start: 0; }
   .role-basic-grid { grid-template-columns: 1fr; }
   .role-switch-grid { grid-template-columns: 1fr; }
   .role-editor-actions { flex-direction: column; align-items: stretch; }
