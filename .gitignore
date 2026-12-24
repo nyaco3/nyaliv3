@@ -15,6 +15,9 @@ venv/
 !.env.example
 /config.py
 /server/config.py
+/config/
+/roles/
+.assets.lock
 *.pem
 *.key
 .nyaliv3/

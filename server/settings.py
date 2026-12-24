@@ -17,7 +17,8 @@
     auto      —— 自动批准：交由用户选定的审批模型结构化裁决 allow / deny，
                  审批失败（未配置 / 网络 / 解析异常）则**降级为 ask**。
 
-存储位置与会话库同文件（`server/conversations.db`，SQLite + WAL），表结构见
+显式传入 asset_root 时，个性化、高亮、子代理改用独立 JSON，不导入旧库。
+其余设置默认与会话库同文件（`server/conversations.db`，SQLite + WAL），表结构见
 `server/db.py::AppSetting`。本存储自建 engine，不依赖 Flask 上下文，因此引擎
 （`server/engine.py`）可在工具执行时刻直接读取最新设置——用户改完立即生效，
 无需重开会话，也不需要把模式写进挂起状态。
@@ -43,6 +44,7 @@ from sqlalchemy.orm import sessionmaker
 from client import NATIVE_EFFORTS
 from data_dir import DEFAULT_DATA_DIR, is_valid_data_dir
 
+from .config_store import ConfigError, asset_lock, read_config, write_config
 from .db import AppSetting, StorageTransaction, db, storage_event, storage_init
 
 # ── 权限授予机制 ────────────────────────────────────────────
@@ -246,17 +248,41 @@ def normalize_subagent_models(models: Any) -> list[dict[str, Any]]:
     return result
 
 
+_FILE_NAMESPACES = (PERSONALIZATION_NAMESPACE, HIGHLIGHT_NAMESPACE, SUBAGENT_NAMESPACE)
+
+
+def _validate_config(namespace: str, data: dict[str, Any]) -> None:
+    if namespace == PERSONALIZATION_NAMESPACE:
+        for key, value in data.items():
+            if key not in DEFAULT_PERSONALIZATION or not _valid_preference(key, value):
+                raise ConfigError('个性化配置字段无效')
+    else:
+        key, normalize, fields = (
+            ('rules', normalize_highlight_rules, {'color', 'keywords'})
+            if namespace == HIGHLIGHT_NAMESPACE else
+            (SUBAGENT_MODELS_KEY, normalize_subagent_models, {'model', 'note', 'effort'})
+        )
+        if set(data) != {key}:
+            raise ConfigError('配置字段无效')
+        normalize(data[key])
+        if any(set(item) - fields for item in data[key]):
+            raise ConfigError('配置含未知字段')
+
+
 class SettingsStore:
-    """全局设置存储（SQLite，线程安全，WAL 模式 + 行级事务）。"""
+    """SQLite 设置库，可显式指定三类非权限设置的文件资产根目录。"""
 
     @storage_init('settings')
-    def __init__(self, path: str | os.PathLike | None = None) -> None:
+    def __init__(self, path: str | os.PathLike | None = None, *,
+                 asset_root: str | os.PathLike | None = None) -> None:
         """创建存储。
 
         Args:
             path: SQLite 数据库文件路径；None 时与会话库同文件
                 （`server/conversations.db`，与本模块同目录）。
+            asset_root: 显式启用文件配置；None 时仍全部使用 SQLite。
         """
+        self.asset_root = Path(asset_root).resolve() if asset_root is not None else None
         self._path = Path(path) if path else Path(__file__).resolve().parent / 'conversations.db'
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._engine = create_engine(
@@ -281,10 +307,39 @@ class SettingsStore:
         self._Session = sessionmaker(bind=self._engine, expire_on_commit=False)
         self._lock = threading.Lock()
 
+    def _file_read(self, namespace: str) -> dict[str, Any]:
+        assert self.asset_root is not None
+        try:
+            with asset_lock(self.asset_root):
+                return read_config(self.asset_root, namespace)
+        except (ConfigError, OSError) as exc:
+            _fallback(namespace, 'read_failed', exc=exc)
+            return {}
+
+    def _file_patch(self, namespace: str, changes: dict[str, Any]) -> dict[str, Any]:
+        assert self.asset_root is not None
+        with asset_lock(self.asset_root):
+            try:
+                data = read_config(self.asset_root, namespace)
+                if data:
+                    _validate_config(namespace, data)
+            except ValueError as exc:
+                # 复用各设置路由已有的异常边界，不把损坏的文件内容回显给客户端。
+                error = {PERSONALIZATION_NAMESPACE: PersonalizationError,
+                         HIGHLIGHT_NAMESPACE: HighlightError,
+                         SUBAGENT_NAMESPACE: SubagentSettingsError}[namespace]
+                raise error(f'{namespace} 配置损坏或版本不兼容，拒绝覆盖') from exc
+            data.update(changes)
+            _validate_config(namespace, data)
+            write_config(self.asset_root, namespace, data)
+            return data
+
     # ---------- 通用 KV ----------
 
     def get(self, namespace: str, key: str = '', default: Any = None) -> Any:
         """读取一条设置（反序列化后的 JSON）；不存在返回 default。"""
+        if self.asset_root is not None and namespace in _FILE_NAMESPACES:
+            return self._file_read(namespace).get(key, default)
         with StorageTransaction('settings_get'), self._Session() as s:
             row = s.execute(
                 select(AppSetting).where(
@@ -307,6 +362,9 @@ class SettingsStore:
         except (TypeError, ValueError) as exc:
             storage_event('storage.settings.skipped', level='WARNING', reason='serialization_failed', exc=exc)
             return
+        if self.asset_root is not None and namespace in _FILE_NAMESPACES:
+            self._file_patch(namespace, {key: json.loads(raw)})
+            return
         with StorageTransaction('settings_set') as tx, self._lock, self._Session() as s:
             row = s.execute(
                 select(AppSetting).where(
@@ -326,6 +384,9 @@ class SettingsStore:
 
     def get_personalization(self) -> dict[str, Any]:
         """一次查询完整集合；缺失、损坏或非法值逐字段回退默认。"""
+        if self.asset_root is not None:
+            data = self._file_read(PERSONALIZATION_NAMESPACE)
+            return _personalization_from_rows((k, json.dumps(v)) for k, v in data.items())
         with StorageTransaction('personalization_get'), self._engine.connect() as conn:
             rows = conn.execute(
                 select(AppSetting.key, AppSetting.value).where(
@@ -345,6 +406,12 @@ class SettingsStore:
                 raise PersonalizationError(f'字段 "{key}" 的值无效')
         if not changes:
             return self.get_personalization()
+        if self.asset_root is not None:
+            patch = dict(changes)
+            if 'brand_name' in patch:
+                patch['brand_name'] = patch['brand_name'].strip()
+            data = self._file_patch(PERSONALIZATION_NAMESPACE, patch)
+            return _personalization_from_rows((k, json.dumps(v)) for k, v in data.items())
         now = time.time()
         with StorageTransaction('personalization_patch'), self._engine.begin() as conn:
             for key, value in changes.items():

@@ -34,6 +34,7 @@ DEFAULT_EXCLUDES = [
     # 运行期私有数据与本机配置
     '.nyaliv3/*', '.*v3/*', 'tools/user_memory/data/*',
     'config.py', 'server/config.py', '.env', '.env.*',
+    'config/*', 'roles/*', '.assets.lock', '*/.assets.lock',
     '*.db', '*.db-*', '*.sqlite', '*.sqlite-*', '*.sqlite3', '*.sqlite3-*',
     '*.log', 'artifacts/*',
     *(prefix + filename + '.jsonl*' for prefix in ('', '*/') for filename in ('app', 'model', 'error')),
