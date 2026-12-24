@@ -65,7 +65,13 @@ def main(argv=None):
     emit('service.starting', mode=options.mode)
     try:
         from .app import create_app
-        app = create_app(auth_config=options.auth_config, runtime_v1_enabled=True,
+        from .migrate_assets import DATABASE, ROOT, prepare_assets
+        from .settings import SettingsStore
+        report = prepare_assets(DATABASE, ROOT)
+        activity = '迁移并校验' if report['migrated'] else '加载并校验'
+        print(f"用户资产已{activity}：{report['configs']} 组配置，{report['roles']} 个角色。", flush=True)
+        settings = SettingsStore(DATABASE, asset_root=ROOT)
+        app = create_app(settings_store=settings, auth_config=options.auth_config, runtime_v1_enabled=True,
                          start_runtime=True, bind_process_defaults=True)
         emit('service.initialized', mode=options.mode)
         app.run(host=options.host, port=options.port, threaded=True, use_reloader=False)

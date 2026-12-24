@@ -190,9 +190,15 @@ class PromptRegistry:
             from .config_store import asset_lock
             with asset_lock(self._asset_root):
                 overrides = role_cards.read_roles(self._asset_root)
+                marker = self._asset_root / 'migration.json'
+                legacy = set()
+                if marker.is_file() and not marker.is_symlink():
+                    info = json.loads(marker.read_text(encoding='utf-8'))
+                    if info.get('version') == 1:
+                        legacy = set(info.get('legacy_ids', []))
                 for key, patch in overrides.items():
                     custom = key not in self._role_defaults
-                    if key in RETIRED_ROLES or (custom and not re.fullmatch('custom_[0-9a-f]{32}', key)):
+                    if key in RETIRED_ROLES or (custom and key not in legacy and not re.fullmatch('custom_[0-9a-f]{32}', key)):
                         raise ValueError(f'未知的角色目录：{key}')
                     archived = patch.pop('archived', False)
                     if archived and self._role_defaults.get(key, {}).get('builtin'):
@@ -201,7 +207,7 @@ class PromptRegistry:
                     tools = patch.get('tools')
                     if isinstance(tools, list) and all(isinstance(t, str) for t in tools):
                         patch['tools'] = [t for t in tools if t in ROLE_TOOLS]
-                    validated = _validate_fields(patch, require_name=custom)
+                    validated = _validate_fields(patch, require_name=custom and key not in legacy)
                     if archived:
                         validated['archived'] = True
                     overrides[key] = validated

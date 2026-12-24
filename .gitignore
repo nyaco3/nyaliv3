@@ -17,6 +17,8 @@ venv/
 /server/config.py
 /config/
 /roles/
+/user-assets/
+/.user-assets-state/
 .assets.lock
 *.pem
 *.key
