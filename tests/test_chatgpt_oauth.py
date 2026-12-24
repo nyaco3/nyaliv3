@@ -166,6 +166,25 @@ class Integration(unittest.TestCase):
         with self.assertRaises(auth.OAuthError):
             auth.access_token(provider)
 
+    def test_catalog_display_names_and_resync(self):
+        self.configure()
+        old_id = self.model
+        old_source = self.cfg['source_id']
+        self.catalog = [
+            dict(visibility='list', slug='visible', display_name='GPT-6.3-Astra'),
+            dict(visibility='list', slug='gpt-6.3-astra'),
+            dict(visibility='list', slug='other', display_name='Other-Model v2'),
+            dict(visibility='list', slug='gpt-5.1-mini', display_name='GPT-5.1-mini'),
+        ]
+        models = auth.sync_models('demo', self.store)
+        self.assertEqual([model['display_name'] for model in models],
+                         ['GPT 6.3 Astra', 'GPT 6.3 Astra', 'Other-Model v2', 'GPT 5.1 Mini'])
+        self.assertEqual([model['api_model'] for model in models],
+                         ['visible', 'gpt-6.3-astra', 'other', 'gpt-5.1-mini'])
+        self.assertEqual(models[0]['id'], old_id)
+        self.assertEqual(self.store.require(old_id)['display_name'], 'GPT 6.3 Astra')
+        self.assertEqual(self.store.require(old_id)['source_id'], old_source)
+
     def test_catalog_and_public_api(self):
         self.configure()
         auth.sync_models('demo', self.store)

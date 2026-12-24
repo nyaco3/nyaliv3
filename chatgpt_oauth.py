@@ -527,6 +527,14 @@ def logout(name):
     return True
 
 
+def _model_display_name(label):
+    if not re.match(r'^gpt(?=[\s\-\d])', label, re.IGNORECASE):
+        return label[:120]
+    parts = label.replace('-', ' ').split()
+    parts[0] = re.sub(r'^gpt', 'GPT', parts[0], flags=re.IGNORECASE)
+    return ' '.join(part.capitalize() if part.islower() else part for part in parts)[:120]
+
+
 @_observe_oauth('sync')
 def sync_models(name, store):
     path = _profile(name)
@@ -550,7 +558,7 @@ def sync_models(name, store):
         context = entry.get('context_window') or entry.get('context_length') or 128000
         digest = hashlib.sha256((provider + '/' + slug).encode()).hexdigest()[:20]
         models.append(dict(id=f'chatgpt:{name}:{digest}', api_model=slug,
-                           display_name=f'ChatGPT · {name} · {label}'[:120], context=context,
+                           display_name=_model_display_name(label), context=context,
                            supports_vision='image' in (entry.get('input_modalities') or [])))
     if not models:
         raise OAuthError('此工作区未返回可见模型，原目录未变更')
