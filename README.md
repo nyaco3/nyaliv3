@@ -1,36 +1,70 @@
 # nyaliv3
 
-本地优先的 Web Agent 工作台。通过浏览器管理模型、切换角色、查看流式回复，并在确认后让 Agent 操作文件、运行命令或使用浏览器。
+**在浏览器里和 Agent 一起读代码、查资料、跑任务。** 你选择模型和工作目录，在对话旁边查看工具调用、调整可用工具、跟踪后台进度。工作台运行在你自己的电脑或受信任的服务器上。
+
+[本地启动](#本地启动) · [第一次对话](#第一次对话) · [用户手册](docs/workbench.md) · [部署与备份](docs/operations.md) · [开发指南](docs/development.md)
+
+![nyaliv3 工作台：左侧是历史会话，中央是项目阅读示例，右侧只启用了列出目录工具](docs/images/workbench.png)
+
+*真实界面，示例数据。图中 Agent 只根据用户提供的文件名给出阅读建议，没有读取文件。*
+
+## 从一个目录开始
+
+接手陌生项目时，你可以先让 Agent 列出目录，再决定要不要让它读文件、运行测试或直接改代码。
+
+- **给这次任务选工具。** 右栏的工具开关只影响当前会话及其子代理。遇到需要批准的操作，在对话里检查参数，选择允许或拒绝。
+- **把工作方式保存成角色。** 将代码审查标准、输出格式和工具选择保存为 `.nyrole` 角色卡。别人可以预览后导入，不必复制你的会话或审批策略。
+- **把长任务拆开。** 让只读子代理分别梳理入口和测试，在工作台查看进度、上下文用量和工具结果。网络中断后，可重新连接同一服务进程中的任务。
+
+> **先了解权限边界。** 工作目录不是沙箱，写入和编辑文件并不一定弹出确认。模型请求可能包含历史消息、文件内容和工具结果。请用低权限账号运行，从不含敏感信息的测试目录开始。[工具与审批说明](docs/workbench.md#工作目录与权限)
 
 ## 本地启动
 
-在项目根目录创建并激活 Python 虚拟环境，然后运行：
+准备 Python 3.12（推荐）和一个可用的模型来源。下载源码后，在包含 `requirements.txt` 的项目根目录执行对应平台的命令。已有实例请先看[升级与备份](docs/operations.md)，新版首次启动可能迁移数据。
 
-```sh
-python -m pip install -r requirements.txt
-python -m server --mode local --port 5002
+**Windows · PowerShell**
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m server --mode local --port 5002
 ```
 
-访问 <http://127.0.0.1:5002>，在设置中添加模型源并选择模型。Windows 的 `run.bat` 默认使用 5001 端口。可选浏览器能力另见 `requirements-browser.txt`。
-
-本地模式免认证，不要将其转发到公网。远程部署请使用认证模式和 HTTPS，参阅[服务说明](server/readme.md)。Agent 以服务进程的权限运行；请选择可信工作目录，审阅每次授权。模型请求可能将对话和工具返回内容发送至所选提供商。
-
-## 用户资产
-
-- `user-assets/config/` 保存个性化、高亮方案和子代理配置。
-- `user-assets/roles/` 保存角色定义。`.nyrole` 支持预览和导入；分享前检查提示词中的私人信息。
-- 会话和本机权限保存在 SQLite。备份时请同时保留用户资产、迁移状态和数据库一致性快照，不要将运行目录提交到 Git。
-
-详见[用户资产与迁移](docs/user-assets.md)。
-
-## 开发验证
+**macOS / Linux**
 
 ```sh
-python -m pip install -r requirements-test.txt
-python -m pytest tests -q
-node --test tests/test_cache_ui.cjs tests/test_role_ui.cjs
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m server --mode local --port 5002
 ```
 
+浏览器打开 **<http://127.0.0.1:5002>**。以上命令只监听本机，免登录。若改用 Windows 的 `run.bat`，请先激活虚拟环境，默认端口为 `5001`。
+
+**不要把本地模式通过代理或端口转发分享出去。** 在手机或其他电脑上使用，请按[部署指南](docs/operations.md)配置认证和 HTTPS。
+
+## 第一次对话
+
+1. **连接模型。** 打开左下角「设置 → 模型源管理」。按提供商文档选 `Responses` 或 `Chat Completions`，填写 Endpoint 和所需的 API Key，添加并保存模型卡片。也可在符合授权条件的个人电脑上使用 [ChatGPT 套餐登录](ChatGPT-OAuth.md)。[逐项填写示例](docs/workbench.md#配置模型源)
+2. **先试一句话。** 新建对话，选择模型和 `Nyaliv3 Code`，打开一个只放了 `hello.txt` 的测试目录。在右栏「工具」里只保留「列出目录」。发送「不要调用工具，只回复连接成功。」这一步用于确认模型能正常回复。
+3. **再试一次工具。** 使用支持工具调用的模型，发送下面这条消息：
+
+   > 只用 list_dir 列出当前工作目录第一层的文件名。不要读取文件内容，也不要修改任何文件。
+
+   展开工具调用，核对请求路径和结果中是否有 `hello.txt`。如果只有文字回复，先检查模型是否支持工具调用，以及当前角色和会话是否启用了 `list_dir`。看不到调用记录时，检查「个性化 → 对话展示」的详情级别。
+
+## 接下来做什么
+
+| 我想…… | 从这里开始 |
+| --- | --- |
+| 设计角色、导入或分享角色卡 | [角色与角色卡](docs/workbench.md#角色与角色卡) · [文件格式](docs/user-assets.md) |
+| 管理长会话、分支和附件 | [会话管理](docs/workbench.md#管理会话) · [文件与附件](docs/workbench.md#文件与附件) |
+| 使用 Skill、子代理或浏览器 | [任务分工](docs/workbench.md#技能与子代理) · [浏览器与可视化](docs/workbench.md#浏览器与可视化) |
+| 更换主题、字体和阅读布局 | [个性化](docs/workbench.md#个性化) |
+| 换机、升级或恢复备份 | [部署与恢复](docs/operations.md) · [用户资产](docs/user-assets.md) |
+| 调试工具调用或追踪流式响应 | [开发指南](docs/development.md) · [服务接口](server/readme.md) · [日志](docs/observability.md) |
+| 排查连接或权限问题 | [常见问题](docs/workbench.md#常见问题) |
+
+> 部署 ZIP 不包含 `docs/`、测试或本文配图。离线查阅完整手册请使用源码仓库。不要把部署 ZIP 当作用户数据备份。
 ## 许可
 
 Copyright (c) 2026 nyaco3

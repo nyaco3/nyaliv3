@@ -1,29 +1,23 @@
 # server —— nyaliv3 Agent HTTP 服务
 
-基于 Flask 的 Agent 后端，通过一个 POST 请求驱动整个 Agent 框架
-（`client.stream_completions` + 本地工具循环，逻辑与 `cli_test.py` 一致）。
+基于 Flask 的 Agent 后端。已保存会话由后台 `RunManager` 驱动模型与工具循环，HTTP 接口提交操作、订阅事件并投递回答。对外使用自定义请求体和 NDJSON 事件，不是 OpenAI 接口。
 
-**自定义请求/响应格式，不采用 OpenAI 格式。**
-
-推理状态兼容组、模型故障人工挂起与恢复的行为、迁移及验证见
-[推理回放与重试说明](../docs/reasoning-replay-and-retry.md)。
+第一次跟踪请求见[开发上手](../docs/development.md)。推理状态兼容与模型重试分别见 [reasoning_state.py](../reasoning_state.py) 和 [model_retry.py](model_retry.py)。
 
 ## 蓝图结构（前后端分离）
 
 | 蓝图 | 文件 | 路由 | 职责 |
 | ---- | ---- | ---- | ---- |
 | `web`（前端） | `server/web.py` | `/`、`/static/*` | Agent 控制台：对话控制台（`templates/`、`static/`） |
-| `api`（后端） | `server/api.py` | `/api/roles`、`/api/models`、`/api/conversations`（CRUD）、`/api/chat` | 场景列表、模型列表、历史会话数据库与 NDJSON 流式对话 |
+| `api`（后端） | `server/api.py` | `/api/roles`、`/api/models`、`/api/conversations`、`/api/chat`、`/api/answer` 等 | 角色、模型、会话、运行控制与流式对话 |
+| `auth`（认证） | `server/auth/http.py` | `/api/auth/*` | 登录、会话与凭据管理；应用级钩子检查请求来源与访问权限 |
 
-历史会话数据库：`server/conversations.py`（`ConversationStore`，SQLite 持久化到
-`server/conversations.db`，WAL 模式 + 行级事务）。每次 `/api/chat` / `/api/answer`
-结束时，服务端自动把**完整消息历史**（含工具消息）写回对应会话；
-前端左侧展示会话列表，点击即可回放并继续对话。
+`ConversationStore`（[conversations.py](conversations.py)）默认使用 `server/conversations.db`（SQLite WAL）。引擎在执行过程中及收尾时提交非 system 消息历史，`save_messages` 在 `BEGIN IMMEDIATE` 事务中比对，只重写首个差异及之后的行。HTTP 订阅结束不等于后台执行或写库结束。
 
 > 旧版单文件 JSON（`server/conversations.json`）可通过
 > `python -m server.migrate_json_to_db` 一次性导入 SQLite。
 
-`create_app()` 依次注册两个蓝图；前端页面由 web 蓝图自己托管，后端不参与页面渲染。
+`create_app()` 注册页面与业务 API 蓝图，再通过 `install_auth` 安装认证蓝图和请求检查。直接调用工厂不执行 `python -m server` 的[用户资产迁移](../docs/user-assets.md)。
 
 ## 部署 ZIP
 
@@ -36,13 +30,10 @@ python build_deploy.py                     # 输出 dist/nyaliv3-deploy.zip
 
 支持 `-o 路径.zip` 指定输出、`-x GLOB` 追加排除规则。包内文件以项目根目录为基准，
 可直接解压到部署目录。包含后端、前端静态资源、角色及工具资源；不包含本机
-`config.py`、数据库及其旁文件、用户记忆、`.nyaliv3/`、虚拟环境、测试和旧 ZIP。
+`config.py`、数据库及其旁文件、用户记忆、`.nyaliv3/`、`user-assets/`、`.user-assets-state/`、虚拟环境、测试和旧 ZIP。
 
 首次部署安装依赖并按下节启动，无需准备 `config.py`。模型连接和 API Key 在网页的
-模型源设置中配置；已有部署应保留数据库。Linux 使用 `run.sh` 前需先创建 `.venv`
-并在其中安装依赖。
-
-会话默认标题取第一条非空用户消息的前 28 个字符，支持手动改名；不会为标题请求模型。
+模型源设置中配置。升级已有部署时保留数据库、用户资产和迁移状态，备份要求见[用户资产与迁移](../docs/user-assets.md)。Linux 使用 `run.sh` 前需先创建 `.venv` 并在其中安装依赖。
 
 ## 启动
 
@@ -79,7 +70,7 @@ location / {
 检查实际运行的启动参数，以及代理是否把 `Host` 改成了后端地址。若公开入口使用非默认端口（如 `8443`），
 `--origin` 也必须带该端口（如 `https://agent.example.com:8443`），而不是后端监听端口 `5002`。
 生效后可访问 `https://agent.example.com/api/auth/status` 确认不再返回 `host_forbidden`。
-认证登记与恢复见 [认证使用指南](../docs/authentication-usage.md)（完整版仓库）。
+认证边界和首次引导见[认证核心说明](auth/README.md)，服务端公钥管理见 [auth_keys.py](auth_keys.py)。
 
 也可作为模块集成到其他 Flask 应用：
 
@@ -90,9 +81,11 @@ app = create_app()
 
 ## 接口
 
+两种模式都校验 Host。浏览器写请求需携带同源 `Origin`、CSRF Cookie 及 `X-CSRF-Token`（取自 `GET /api/auth/status` 的 `csrf_token`）。非浏览器客户端显式发送 `X-Nyaliv3-Client: native`，不能混用 Cookie、Origin 或 `Sec-Fetch-*`。认证模式下业务接口还需有效登录会话（浏览器 Cookie 或原生 Bearer）。
+
 ### `GET /api/roles`
 
-列出所有已注册场景（角色）：
+列出新会话可选角色（下面节选一个角色和部分工具）：
 
 ```json
 {
@@ -100,7 +93,8 @@ app = create_app()
     "nyaliv3_code": {
       "display_name": "Nyaliv3 Code",
       "name": "Nyaliv3 Code",
-      "description": "编程助手",
+      "description": "代码助手：理解、分析、修改、重构、优化代码",
+      "needs_cwd": true,
       "tools": ["read_file", "write_file"],
       "tool_display_names": {"read_file": "读取文件", "write_file": "写入文件"}
     }
@@ -110,7 +104,8 @@ app = create_app()
 
 - `display_name` —— 前端展示名（取自 `ScenarioPrompt.display_name`，未设置时回退为注册名/类名）
 - `name` —— 兼容旧字段，与 `display_name` 相同
-- `tools` —— 工具注册名（函数名）列表
+- `needs_cwd` —— 是否由用户选择工作目录
+- `tools` —— 工具注册名（函数名）列表；实际会话还受模型能力和会话工具策略限制
 - `tool_display_names` —— 工具注册名 → 前端展示名映射（`Tool.display_name`）
 
 ### `GET /api/cwd-options`
@@ -145,23 +140,15 @@ app = create_app()
 }
 ```
 
-带 `Origin` 的浏览器请求必须与当前服务同源；无 `Origin` 的本机 CLI/测试客户端可用。
+该接口同样受应用级来源与认证检查保护。
 
 ### 模型源 API
 
-运行时配置来自 `server/model_sources.db`，由根目录 `model_sources.py` 读写。数据库
-schema v7 使用两级结构：`model_connections` 保存连接名称、endpoint、协议、provider
-与 API Key，`models` 保存模型参数并通过 `connection_id` 外键关联连接源（删除连接源时
-数据库执行 `ON DELETE CASCADE`）。`models.supports_vision` 标记模型是否支持图片视觉，
-`models.supports_image_generation` 标记 Responses 模型是否支持原生图片生成。
-v7 新增三个模型级布尔字段：`supports_file_api`、`supports_audio`、`supports_video`，旧模型和新模型均默认关闭。仅 Responses 可开启，视频必须同时启用 File API；音频允许独立开启。
-所有连接均启用 `PRAGMA foreign_keys=ON`，`PRAGMA user_version=7`。
+运行时配置来自 `server/model_sources.db`，由 [model_sources.py](../model_sources.py) 管理。当前 schema v8 使用两级结构：`model_connections` 保存连接名、基础地址、协议、provider、API Key 和缓存键偏好，`models` 通过 `connection_id` 关联连接；删除连接行会级联删除模型。初始化时在事务内迁移支持的旧库，失败回滚。
 
-首次打开旧版 `model_sources` 单表数据库时，会在单事务内按
-`endpoint + api_type + api_key + provider` 自动分组迁移；v2 两级数据库则原地增加
-`supports_vision` 列，v3 数据库再原地增加 `supports_image_generation`。迁移时 DeepSeek V4 Flash
-（含 Zen 免费版）与 Pro 设为不支持视觉，其他已有模型设为支持；图片生成默认关闭，仅为已验证的
-`gpt-5.6-luna` 回填开启。任一步失败均回滚。空库经同一初始化事务建立 v7 schema。
+- `endpoint` 推荐填写基础地址，如 `https://example.com/v1`。兼容旧的 `/responses` 或 `/chat/completions` 后缀，运行时按 `api_type` 拼接。
+- 连接级 `cache_key_override` 默认关闭，即不采纳上游返回的缓存键。
+- 模型级 `supports_vision` 控制图片输入。图片生成、File API、音频、视频开关仅适用于 Responses；视频还需开启 File API。
 
 所有公开响应都不会返回 `api_key`，仅提供 `has_api_key`。
 
@@ -175,8 +162,9 @@ v7 新增三个模型级布尔字段：`supports_file_api`、`supports_audio`、
     "id": 1,
     "name": "主连接",
     "provider": "custom",
-    "endpoint": "https://example.com/v1/responses",
+    "endpoint": "https://example.com/v1",
     "api_type": "responses",
+    "cache_key_override": false,
     "has_api_key": true,
     "models": [{
       "id": "my-gpt",
@@ -200,7 +188,7 @@ v7 新增三个模型级布尔字段：`supports_file_api`、`supports_audio`、
 {
   "name": "主连接",
   "provider": "custom",
-  "endpoint": "https://example.com/v1/responses",
+  "endpoint": "https://example.com/v1",
   "api_type": "responses",
   "api_key": "sk-...",
   "models": [{
@@ -223,12 +211,10 @@ v7 新增三个模型级布尔字段：`supports_file_api`、`supports_audio`、
 
 #### `PATCH /api/model-sources/<id>`
 
-部分更新连接源，可改 `name` / `endpoint` / `api_type` / `api_key`；`provider` 不可改
-（浏览器写入统一为 `custom`，避免伪造内部类别影响运行时分支）。成功返回
-`200 {"source": group}`。
+普通连接可部分更新 `name` / `endpoint` / `api_type` / `api_key` / `cache_key_override`；`provider` 不可改。ChatGPT 托管连接在此接口只能单独修改 `cache_key_override`。成功返回 `200 {"source": group}`。
 
 ```json
-{"name": "主连接（备用）", "endpoint": "https://example.com/v1/responses",
+{"name": "主连接（备用）", "endpoint": "https://example.com/v1",
  "api_type": "responses", "api_key": "sk-新值", "clear_api_key": false}
 ```
 
@@ -251,7 +237,7 @@ v7 新增三个模型级布尔字段：`supports_file_api`、`supports_audio`、
 - `POST /api/models`：保留旧扁平创建契约，并精确复用
   `endpoint + api_type + api_key + provider` 相同的连接；缺少连接名称时按 endpoint host 推导。
 - `PATCH /api/models/<id>`：部分更新单个模型，可改 `display_name` / `api_model` /
-  `context` / `supports_vision` / `supports_image_generation` / `supports_file_api` / `supports_audio` / `supports_video` / `max_output_tokens` / `price`
+  `context` / `supports_vision` / `supports_image_generation` / `supports_file_api` / `supports_audio` / `supports_video` / `max_output_tokens` / `reasoning_compatibility_group` / `price`
   （`price` 传 `null` 清空定价；`max_output_tokens` 为 1~1000000 的整数，传 `null` 表示不显式下发，
   沿用上游/代理默认值；responses 协议下发 `max_output_tokens`，completion 协议下发 `max_tokens`。
   该上限包含思考 token，Claude max 档建议显式调高）。
@@ -260,17 +246,19 @@ v7 新增三个模型级布尔字段：`supports_file_api`、`supports_audio`、
   `reasoning_profile` 不随编辑改写。
 - `DELETE /api/models/<id>`：仅删除模型，保留空连接源。
 
-浏览器写请求必须同源；无 `Origin` 的本地 CLI 调用允许。旧版内置模型迁移脚本仍可使用：
+如需导入旧版内置模型，可在项目根目录运行：
 
 ```powershell
 python server/migrate_builtin_models.py
 ```
 
-脚本不再从 `config.py` 读取任何模型 API Key；DeepSeek / Zen 内置连接会以空凭据创建，首次使用前请通过模型源管理界面或 `POST /api/model-sources` 填入 Key。兼容 `create()` 会让六个模型按连接配置自然分成三个连接源。
+脚本跳过已有模型 ID，不读取 `config.py`。导入的 DeepSeek / Zen 连接凭据为空，使用前请在模型源管理界面或通过 `PATCH /api/model-sources/<id>` 配置。
 
 ## 历史会话数据库
 
-场景（ScenarioPrompt）**只能在新建对话时选择**；历史会话回到创建时固定的场景继续聊。
+会话创建后不能更换角色 key。继续对话时使用该角色的当前配置，已退役角色的旧会话只读。
+
+空标题先取第一条非空用户消息的前 28 个字符。新会话还可能在后台请求模型生成标题（发送首条用户消息的前 2000 个字符，可能计费）；`GET / PUT /api/settings/title` 查看或指定标题模型，未指定时使用会话模型。后台结果不会覆盖手动改名。
 
 每个会话可绑定自己的**工作目录**（`cwd` 列）：该会话内 `shell_exec` /
 `glob` 等工具的参数缺省时，默认在该目录下执行；
@@ -283,6 +271,7 @@ system prompt 的「环境信息 · 工作目录」行，随挂起恢复（`/api
 
 - `page` —— 页码（可选，默认 1，从 1 开始）
 - `page_size` —— 每页条数（可选，默认 50，最大 200）
+- `group` —— `all`（默认）、`none`（未分组）或已有分组 ID
 
 ```json
 {
@@ -290,10 +279,11 @@ system prompt 的「环境信息 · 工作目录」行，随挂起恢复（`/api
     {"id": "...", "title": "调整设置页面", "role": "nyaliv3_code",
      "model": "deepseek-v4-flash", "effort": "high", "thinking": true,
      "created_at": 1754450000.0, "updated_at": 1754450123.0,
-     "message_count": 4, "last_message": "抱抱你 (´▽｀)ノ"}
+     "message_count": 4, "last_message": "已更新设置页面。"}
   ],
   "page": 1,
   "page_size": 50,
+  "group": "all",
   "has_more": true
 }
 ```
@@ -302,20 +292,20 @@ system prompt 的「环境信息 · 工作目录」行，随挂起恢复（`/api
 
 ### `POST /api/conversations`
 
-新建会话（**只有此时可以选择场景**）：
+新建会话。`role` 和 `model` 必填，分别取自 `GET /api/roles` 的键和 `GET /api/models` 的本地 `id`；示例中的模型需已配置。
 
 ```json
 {"role": "nyaliv3_code", "model": "deepseek-v4-flash", "effort": "high", "thinking": true, "cwd": "Y:\\MyFolder"}
 ```
 
-- `cwd` —— 会话工作目录（可选）；非空时必须为**已存在的目录**，否则 400；
-  省略或空串表示未设置（引擎回退 `os.getcwd()`）
+- `needs_cwd=true` 时，`cwd` 可省略或留空（回退到进程当前目录）；非空时必须是已存在的目录，否则 400。
+- `needs_cwd=false` 时，创建会话固定使用服务账户的 `~/Desktop`，忽略传入的 `cwd`，不检查桌面是否存在。
 
-返回 `{"conversation": {...}}`（含 `id`、`cwd` 与空的 `messages`）。
+返回 `{"conversation": {...}}`（含 `id`、`cwd`、`history_revision` 与空的 `messages`）。
 
 ### `GET /api/conversations/<id>`
 
-读取某会话的完整记录（含 `messages` 消息历史，与 `MessageSeq.to_list()` 兼容）。
+读取会话及公开消息历史。`history_revision` 与消息来自同一快照；不返回仅供模型回放的 `response_items`。
 不存在返回 404。
 
 ### `GET /api/conversations/<id>/history`（Web 历史窗口）
@@ -334,7 +324,7 @@ Web 分支使用 `POST /api/conversations/<id>/branch?window=1`，提交 `messag
 
 ### `PATCH /api/conversations/<id>`
 
-更新会话设置：`title` / `model` / `effort` / `thinking`（可选字段，缺省不改）。
+可更新 `title` / `model` / `effort` / `thinking` / `cwd` / `group_id` / `temperature` / `top_p` / `service_tier`，不能更换角色。`needs_cwd=false` 时忽略 `cwd` 修改。
 
 ### `DELETE /api/conversations/<id>`
 
@@ -352,7 +342,7 @@ Web 分支使用 `POST /api/conversations/<id>/branch?window=1`，提交 `messag
 | `tool_calls` 参数 | **按值折叠**：递归把 > 200 字符的字符串值缩成「开头 100 字符 + `…[已折叠，原 N 字符]`」，`path` 等小参数保留，整体仍是合法 JSON，重复折叠幂等；半截 / 非法 JSON 原样不动 |
 | `reasoning_content` / `reasoning_summary` / `response_items` | 仅在**最近一条 user 消息之前**的轮里移除（`content` 与 `tool_calls` 保留，Responses 路径走「content + tool_calls 重建」分支） |
 
-**数据库里的消息原文、前端回放永远不变**——`_persist_conversation` 每轮全量覆盖消息，所以折叠绝不能
+**折叠不改变数据库里的消息原文和前端回放**——`_persist_conversation` 提交完整非 system 历史，所以折叠不能
 原地改 seq。折叠线存会话 KV（namespace `compaction`，key `state`），不改表；
 `MessageSeq.to_list()` 是完整原文（落库口径），`MessageSeq.to_model_list()` 是折叠视图
 （`client.py` 两条请求路径使用）。
@@ -422,8 +412,7 @@ user 消息之后的回合（思考保留）。`stale=true` 表示库里有折�
 #### 模型工具 `fold_context`（需用户批准）
 
 角色开关 `enable_context_fold = True` 时，`prepare_prompt` 注入工具与一段 System 使用说明
-（默认 `False`；目前开启：`test` / `nyaliv3_code` / `backend_designer` / `frontend_designer` /
-`nyaliv3_frontend_designer` / `one_shot_builder`）。工具参数：`question`（必填，向用户说明为何折叠，
+（开关默认 `False`；当前 [预置角色](../prompt/roles.json) 中由 `test`、`nyaliv3_code`、`backend_designer` 开启，实例设置可覆盖）。工具参数：`question`（必填，向用户说明为何折叠，
 展示在批准卡片上）与 `keep_rounds`（1–200，默认 6，最后一轮算 1）。它是 `confirm_interactive`
 工具：引擎产出 `confirm` 段并挂起，卡片显示「保留最近 N 轮不折叠」；用户（或全局权限策略：完全放行 /
 审批模型）点「允许」后由 `resume_execute` 折叠，**下一轮请求即生效**；拒绝则历史不变，并向模型返回
@@ -444,12 +433,12 @@ user 消息之后的回合（思考保留）。`stale=true` 表示库里有折�
 在后台线程承担，HTTP 请求只负责**提交命令**与**订阅事件**：
 
 ```text
-POST /chat  ──提交──▶ RunManager worker ──▶ run_agent()
+POST /api/chat ──提交──▶ RunManager worker ──▶ run_agent()
                           │ append(event, seq++)
                           ▼
                     会话事件缓冲（内存环形）
                           │ fan-out
-   订阅 ◀── GET /conversations/<id>/events?since=N
+   订阅 ◀── GET /api/conversations/<id>/events?since=N
 ```
 
 - **浏览器断开 / 刷新不再中断执行**；重新打开会话按事件游标续看。
@@ -458,9 +447,7 @@ POST /chat  ──提交──▶ RunManager worker ──▶ run_agent()
 - 计划任务（cron）与 HTTP 回合共用同一执行入口，其过程同样进入事件流。
 - **「停止」必须显式调用取消接口**，断开连接只是不再接收。
 
-**已知边界**：事件缓冲与挂起状态都在内存，**服务重启会中断活跃 Run**
-（已落库的整轮不受影响）；缓冲被挤出或重启后，订阅端会先收到 `reset` 段，
-客户端应回落到全量拉取会话消息。
+**已知边界**：事件缓冲和待答检查点在进程内，重启会中断活跃 Run，已落库历史仍可查看。收到 `reset` 时先用 `GET /api/conversations/<id>/run?replay=1` 重新取状态；有 `run.recovery` 时按其 `messages`、`events` 重建并从 `cursor` 续订。若已无活跃回合，重新读取会话历史。
 
 ### `GET /api/conversations/<id>/run`
 
@@ -484,13 +471,11 @@ POST /chat  ──提交──▶ RunManager worker ──▶ run_agent()
 进入 `waiting_input` 时**不结束**，用户回答后的恢复段继续推给同一订阅。
 
 除引擎事件外，额外包含控制段：`run_start`、`run_wait`、`run_end`、
-`reset`（游标越界，需全量对齐）、`ping`（保活）。
+`reset`（游标越界，重新获取快照）、`ping`（保活）。
 
 ### `POST /api/conversations/<id>/cancel`
 
-协作取消当前 Run：置取消标志，worker 在下一个事件到达时关闭引擎链
-（与断开连接同一条收尾路径，关闭模型流并把已产出内容写回会话库）。
-没有正在执行的对话时返回 409。
+协作取消当前 Run，成功受理返回 202。执行中的 worker 在取消检查点停止，关闭上游流并保存已产生的内容；没有可取消的 Run 时返回 409。断开订阅不会触发取消。
 
 ### `POST /api/chat`
 
@@ -527,7 +512,7 @@ POST /chat  ──提交──▶ RunManager worker ──▶ run_agent()
 
 #### 响应（application/x-ndjson 流式）
 
-每行一个 JSON 对象，**与 `client.stream_completions` 的 yield 格式完全一致**：
+每行一个 JSON 对象。除模型增量外还包含引擎事件；后台 Run 会为缓冲事件分配 `seq`，`follow: true` 时还会发送运行控制段。常见事件如下：
 
 | 段类型      | 字段 |
 | ----------- | ---- |
@@ -535,13 +520,14 @@ POST /chat  ──提交──▶ RunManager worker ──▶ run_agent()
 | `content`   | `content` |
 | `tool`      | `id`、`index`、`name`、`content`、`new` |
 | `image` | `image`：已落盘图片引用（`id`、`filename`、`mime_type`、`dimensions`、`url` 等，不含 Base64） |
-| `tool_result` | `content`、`ok`：工具执行的友好提示；`tool_call_id`：精确归属调用；`raw_json`：工具原始结果（`finish: tool_calls` 后产出） |
-| `finish`    | `content`：`stop`（对话结束）或 `tool_calls`（工具调用完成，服务端已自动继续） |
-| `error`     | `content`：服务端异常信息（仅出错时出现） |
+| `tool_result` | `content`、`ok`：执行提示；有 `tool_call_id` 时用它归属调用，`raw_json` 可选 |
+| `finish` | `content`：如 `stop`、`tool_calls`，表示一次模型请求结束；`tool_calls` 后还要执行工具 |
+| `question` / `confirm` | `id`、`question`、`tool`；带 `auto` 的确认仅展示，不需回答 |
+| `question_answered` | 后台恢复段的 `id` 和 `answer` |
+| `error` | `content`：流内错误；即使 HTTP 状态为 200 也要处理 |
 
 ```text
-{"type":"reasoning","content":"用户今天心情有点低落，先温柔回应……"}
-{"type":"content","content":"抱抱你 (´▽｀)ノ 今天发生什么了吗？"}
+{"type":"content","content":"已完成检查。"}
 {"type":"finish","content":"stop"}
 ```
 
@@ -550,18 +536,19 @@ POST /chat  ──提交──▶ RunManager worker ──▶ run_agent()
 
 ## 角色配置与注册
 
-`prompt/roles.json` 保存预置角色，只有 `nyaliv3_code` 和 `test` 是内置角色；其余预置项是可编辑、归档的自定义角色。角色标识与旧版本相同。
+[roles.json](../prompt/roles.json) 包含两个内置角色 `nyaliv3_code`、`test`，以及可归档的预置角色 `scenario_designer`、`backend_designer`、`minecraft_player`。`GET /api/settings/roles` 返回可管理的角色和工具目录，和新建会话用的 `GET /api/roles` 不同。
 
-在「设置 → 角色管理」或「新建对话 → 管理角色」可修改提示词、工具和功能开关。网页改动保存在实例设置库，不修改配置文件。内置角色可恢复默认；归档的自定义角色不出现在新建列表，但已有会话仍可继续。编辑角色影响后续请求，已有会话的工作目录不变。
+通过角色管理修改提示词、工具和开关。`python -m server` 启动时使用 `user-assets/roles/<key>/` 保存实例定义或预置角色差异，不修改出厂文件；未配置 `asset_root` 的 `SettingsStore` 仍用 SQLite。导入导出见[用户资产与迁移](../docs/user-assets.md)。内置角色可重置；归档角色不再供新建选择，但已有会话仍可继续；[退役角色](registry.py)的旧会话只读。
 
 自定义工具必须由服务端提供：配置只接受 `prompt/role_tools.py` 中的工具 ID。需要用 Python 扩展引擎时，仍可通过 `PromptRegistry.register()` 注册程序化角色：
 
 ```python
 from prompt import ScenarioPrompt
 from server import PromptRegistry, create_app
+from tools import ReadFileTool
 
 class MyProductionPrompt(ScenarioPrompt):
-    tools = [MyWebTool()]   # 注意：交互式工具请标记 interactive = True
+    tools = [ReadFileTool()]
 
 reg = PromptRegistry()
 reg.register('my_role', MyProductionPrompt, name='我的角色', description='生产环境角色')
@@ -572,7 +559,7 @@ app.run(port=5002)
 
 ### 安全阀与连接断开
 
-`create_app(max_rounds=None)`（默认）与 `cli_test.py` 行为完全一致，不限工具调用轮数；
+`create_app(max_rounds=None)`（默认）不限制工具调用轮数；
 如需防止模型反复请求工具导致死循环，可设为有限值（如 `16`）。
 
 **无会话且本地访问的独立请求**仍随 HTTP 连接执行：连接断开会关闭引擎和上游模型流。
@@ -582,7 +569,7 @@ app.run(port=5002)
 ### 交互式工具说明
 
 CLI 专用的交互式工具（如 `simple_question`，其 `execute()` 会调用 `input()`
-阻塞等待终端输入）在基类 `Tool` 上标记了 `interactive = True`。
+阻塞等待终端输入）在具体工具类上标记 `interactive = True`。
 Web 服务（`server/engine.prepare_prompt`）不会直接过滤这类工具，而是通过
 `tools.to_web_tool()` 把能翻译的（如 `CliSimpleQuestionTool`）替换为
 Web 挂起版 `WebSimpleQuestionTool`（`web_interactive = True`）。
@@ -590,33 +577,30 @@ Web 挂起版 `WebSimpleQuestionTool`（`web_interactive = True`）。
 Web 挂起版工具不会同步执行 `execute()`，而是：
 
 1. 产出 `{"type": "question", "id": ..., "question": ..., "tool": ...}` 流段
-2. 挂起当前对话（HTTP 流正常结束），状态存入 `server/pending.py`（不设超时，直至用户回答）
+2. 将检查点存入 [pending.py](pending.py)，结束当前引擎执行段。后台 Run 进入 `waiting_input`，不占用执行线程；`follow` 或 `/events` 订阅保持打开。检查点无 TTL，但不会跨进程重启保留。
 3. 前端展示问题输入框，用户回答后 `POST /api/answer` 恢复对话
 4. 回答以 tool 消息写回历史，Agent 继续流式输出（支持链式多次提问）
 
 `POST /api/answer` 请求体：`{"question_id": str, "answer": str, "stream"?: bool}`。
-Runtime v1 下传 `"stream": false` 表示**只投递答案**（返回 202 JSON），恢复段的事件
-仍从既有的 `follow` 流或 `/events` 订阅推送——否则同一事件会被两条流重复接收。
-缺省 `stream` 时返回 NDJSON 流（与改造前一致）。
+后台 Run 传 `"stream": false` 表示**只投递答案**（返回 202 JSON），从既有的 `follow` 或 `/events` 订阅接收后续事件；缺省时另开 NDJSON 流。本地无会话直连路径始终返回流。问题不存在或已消费时返回 409；若 `tool` 为 `__model_retry__`，`answer` 必须取当前 `retry_actions` 中的 `value`，无效动作返回 400。
 
-**确认类工具**（`confirm_interactive = True`，如 `shell_exec` 的 Web 确认版、
-`delete_file`）不走 question 输入框，而是产出专用确认段：
+**确认类工具**（同时设置 `web_interactive = True` 和 `confirm_interactive = True`，如 `shell_exec`、`delete_file`）不走 question 输入框，而是产出专用确认段：
 
 1. 产出 `{"type": "confirm", "id": ..., "question": ..., "tool": ...}` 流段
-2. 前端渲染「允许 / 拒绝」确认卡片（无自由输入框）；后端若透传
-   `cmd`（待执行命令）或 `path`（删除目标，带 `cmd_label`）则以代码框展示；
+2. 前端渲染「允许 / 拒绝」确认卡片（无自由输入框）；后端通过 `cmd` 展示待执行命令或目标路径（路径另带 `cmd_label`）；
    工具可通过 `confirm_payload(t_args)` 追加附加信息（如命中危险黑名单时
    带 `danger: True` 与 `danger_reason`，前端据此渲染红色危险提示横幅）
 3. 用户点击后 `answer` 为 `"允许"` 或 `"拒绝"`，由工具覆写的
    `resume_execute(answer, ...)` 自行判断放行或拒绝
-4. 该机制与具体工具解耦：任何需要人工允许/拒绝的场景（删除、命令执行、
-   破坏性 git/docker 操作等）只需标记 `confirm_interactive = True` 即可复用
+4. 权限策略已自动决策时，`confirm.auto` 携带结论，卡片只读，不挂起也不调用 `/api/answer`。
+
+`GET / PUT /api/conversations/<id>/tools` 查看或更新当前会话禁用列表（请求体如 `{"disabled":["shell_exec"]}`，名称须来自可选工具）。禁用在执行及恢复时拦截，不改写已构造的 system 或工具 schema；子代理共享根会话策略。
 
 其他无法翻译的交互式工具仍会被过滤，避免请求阻塞。
 
 ### 图片视觉工具
 
-所有场景默认注入 `read_image(url)`。Web/计划任务在构造 Prompt 时读取当前模型的
+角色默认开启 `enable_read_image`，可单独关闭。Web/计划任务在构造 Prompt 时读取当前模型的
 `supports_vision`：值为 `false` 时同时从 system 工具说明与 function schema 中移除该工具，
 执行层仍会二次校验。工具把本地文件、data URL 或下载后的 HTTP(S) 图片统一保存到当前
 会话的 `<cwd>/<数据目录>/pics/`（数据目录默认 `.nyaliv3`，可在「设置 → 个性化 → 运行数据目录名」改为任意以 `.` 开头的单层目录名，对应个性化字段 `data_dir`；图片、附件、截图、超长结果与 `~/<数据目录>/skills` 同步使用该名称，已有文件不自动迁移），按 SHA-256 内容哈希命名并在 tool 消息中持久化 Artifact
@@ -650,7 +634,7 @@ Artifact：Responses 使用 `input_text` / `input_image`，Chat Completions 使�
 
 ### 子代理：类型、模型选择与挂起恢复
 
-工具签名：`subagent(task*, type*, model?, system?, cwd?)`（`*` 为必填；schema 与描述
+工具签名：`subagent(task*, type*, model?, effort?, parallel?, system?, cwd?)`（`*` 为必填；schema 与描述
 刻意保持静态，工具列表位于缓存前缀最前端）。核心实现见 `server/subagent.py`。
 
 #### 三种类型（`type`）
@@ -659,7 +643,7 @@ Artifact：Responses 使用 `input_text` / `input_image`，Chat Completions 使�
 |------|--------|--------|-----------------|
 | `read` | 独立（system + 任务 user 消息） | 只有 `read_only=True` 的工具 | 按「子代理模型列表」选择 |
 | `work` | 独立 | 子代理可用的完整工具集（历史默认行为） | 按「子代理模型列表」选择 |
-| `fork` | 深拷贝主代理历史，尾部追加 user 分叉指令后续写 | 与主代理**逐字节相同**的 schema | 固定沿用主代理（忽略 `model`） |
+| `fork` | 深拷贝主代理历史，尾部追加 user 分叉指令后续写 | 与主代理相同的 schema | 固定沿用主模型（忽略 `model`），默认继承强度，可显式覆盖 `effort` |
 
 - **只读白名单**：`Tool.read_only` 默认 `False`，新工具默认不进 read。当前白名单：
   read_file / list_dir / glob / grep / file_info / convert_to_markdown / read_image /
@@ -676,7 +660,7 @@ Artifact：Responses 使用 `input_text` / `input_image`，Chat Completions 使�
 #### fork：前缀缓存继承
 
 fork 的首次请求 = 主代理上一次请求的完整输入 + 本轮 assistant + 同轮已执行的工具结果 +
-分叉点。为保证前缀逐字节一致，fork 继承：system 原文、tools、模型、推理强度、Prompt Cache
+分叉点。fork 继承 system 原文、tools、主模型、默认推理强度、Prompt Cache
 路由键、上下文折叠线（`compaction`）和附件快照。图片回放档位由折叠线直接决定，无需单独持久化。
 
 ```
@@ -708,15 +692,14 @@ tool(同轮已执行的调用)                    ══  逐字节相同
 
 #### 子代理模型列表（设置页 → 子代理）
 
-`GET / PUT /api/settings/subagent`，存于 `app_settings`（namespace `subagent`，key `models`）：
+`GET / PUT /api/settings/subagent`。`python -m server` 使用 `user-assets/config/subagents.json`；未配置 `asset_root` 的 `SettingsStore` 使用 `app_settings`（namespace `subagent`，key `models`）：
 
 ```json
 {"models": [{"model": "deepseek-v4-flash", "note": "当仅为简单的探索任务，使用此模型", "effort": "low"}]}
 ```
 
 - `note` 必填（主模型选择的依据），最长 500 字，内部空白折叠为单行；最多 12 个模型，不可重复；
-- `effort` 显式设置时可选 `none … max`；`null` = 沿用主代理强度（包括 `ultra`）；fork 永远沿用主代理强度
-  （部分供应商把推理强度纳入缓存键）；显式子代理选择与预设仍按原规则生效；
+- 设置中的 `effort` 可选原生强度档位，`null` 表示继承主代理（包括 `ultra`）。工具调用显式传入的 `effort`（`low` / `medium` / `high` / `xhigh` / `max`）优先于模型预设和继承值；fork 不使用子模型预设，显式改强度可能降低缓存命中率；
 - `prepare_prompt` 每次请求对设置做一次快照：渲染进主代理 system 的「# 子代理模型」块
   （仅 `enable_subagent=True` 的角色），并作为调用时 `model` 校验的依据；模型源已删除的条目
   自动不展示。`model` 留空 = 沿用主模型，system 中注明这只是最后回退。
@@ -798,5 +781,4 @@ recovery 快照（`runtime/manager.py::_RootSnapshot`）按**来源**压缩：�
 （主回合 / 各子代理）的最后一条合并。并行子代理的增量段交错到达时若只看全局上一条将
 几乎无法合并，长时间运行会顶到条数上限并截掉最早事件。
 
-回归测试：`tests/test_workbench_tools_subagent.py`、`tests/test_workbench_runtime_control.py`、
-`tests/test_model_retry_pending.py`。
+相关离线测试：[引擎与工具事件](../tests/test_engine_logging.py)、[运行时与挂起恢复](../tests/test_runtime_logging.py)、[子代理模型设置](../tests/test_subagent_models.py)。
