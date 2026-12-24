@@ -17,8 +17,8 @@ test('role cards: capability, preview, cancel, import once and binary export', a
   function el(tag, cls, textContent) {
     return { tag, textContent, children: [], dataset: {}, style: {}, classList: {toggle() {}},
       append(...nodes) { this.children.push(...nodes); }, appendChild(n) { this.append(n); },
-      replaceChildren(...nodes) { this.children = nodes; }, after() {}, focus() {}, setAttribute() {},
-      querySelectorAll() { return []; }, addEventListener(k, fn) { this[k] = fn; },
+      replaceChildren(...nodes) { this.children = nodes; }, after() {}, focus() {}, setCustomValidity() {}, setAttribute() {},
+      querySelector() { return null; }, querySelectorAll() { return []; }, addEventListener(k, fn) { this[k] = fn; },
       click() { if (tag === 'a') download = this.download; },
     };
   }

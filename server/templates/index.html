@@ -829,10 +829,8 @@
           <span class="roles-toolbar-hint">在左侧选择角色查看详情或编辑</span>
         </div>
         <div class="roles-layout">
-          <section class="roles-list-section" aria-labelledby="rolesListTitle">
-            <div class="source-section-title">
-              <h4 id="rolesListTitle">角色列表</h4>
-            </div>
+          <section class="roles-list-section" aria-label="角色列表">
+            <input id="roleSearch" type="search" class="role-search" placeholder="搜索名称、描述或 ID" aria-label="搜索角色" autocomplete="off">
             <div class="roles-list" id="rolesList" aria-live="polite">
               <div class="source-list-empty is-loading" role="status">打开设置后读取角色…</div>
             </div>
@@ -845,6 +843,8 @@
               </div>
               <span class="role-editor-badges" id="roleEditorBadges"></span>
             </div>
+            <div id="roleTabs" class="role-tabs" role="tablist" aria-label="角色编辑"></div>
+            <div id="roleBasicPane" class="role-pane">
             <p class="role-editor-note" id="roleEditorNote"></p>
             <div class="role-basic-grid">
               <label class="source-field">
@@ -854,27 +854,35 @@
               </label>
               <label class="source-field">
                 <span>描述 <small>展示在新对话卡片上</small></span>
-                <input name="description" id="roleDescription" maxlength="300"
-                       placeholder="一句话介绍这个角色" autocomplete="off">
+                <textarea name="description" id="roleDescription" maxlength="300" rows="4"
+                          placeholder="一句话介绍这个角色"></textarea>
               </label>
             </div>
-            <div class="role-prompt-sections" id="rolePromptSections"></div>
-            <fieldset class="role-fieldset">
-              <legend>可用工具</legend>
-              <p class="role-fieldset-hint">勾选的工具会提供给模型；已有角色的勾选顺序保持不变。</p>
+            </div>
+            <div class="role-pane role-prompt-sections" id="rolePromptSections"></div>
+            <div id="roleToolPane" class="role-pane">
+              <div class="role-filters">
+                <input type="search" id="roleToolSearch" class="role-search" placeholder="搜索工具名或调用名" aria-label="搜索工具">
+                <select id="roleToolFilter" aria-label="工具状态"><option value="all">全部工具</option><option value="on">已启用</option><option value="off">未启用</option></select>
+                <select id="roleToolCategory" aria-label="工具分类"></select>
+                <span id="roleToolCount" role="status"></span>
+              </div>
+              <p id="roleToolEmpty" class="role-fieldset-hint" hidden>没有匹配的工具</p>
               <div class="role-switch-grid" id="roleToolsBox"></div>
-            </fieldset>
-            <fieldset class="role-fieldset">
-              <legend>功能开关</legend>
+            </div>
+            <div id="roleFlagPane" class="role-pane">
               <div class="role-switch-grid" id="roleFlagsBox"></div>
-            </fieldset>
+            </div>
             <div class="source-form-status" id="roleFormStatus" role="status" aria-live="polite" aria-atomic="true"></div>
             <footer class="role-editor-actions">
               <button type="submit" class="source-submit" id="roleSaveBtn">保存角色</button>
               <button type="button" class="source-edit source-edit-group" id="roleCancelBtn">取消更改</button>
-              <button type="button" class="source-edit source-edit-group role-danger" id="roleArchiveBtn" hidden>归档角色</button>
+              <span id="roleDirty" class="role-dirty" role="status"></span>
               <button type="button" class="source-edit source-edit-group" id="roleRestoreBtn" hidden>恢复角色</button>
+              <details class="role-more" id="roleMore" hidden><summary>更多</summary><div>
+              <button type="button" class="source-edit source-edit-group role-danger" id="roleArchiveBtn" hidden>归档角色</button>
               <button type="button" class="source-edit source-edit-group" id="roleResetBtn" hidden>重置为出厂设定</button>
+              </div></details>
             </footer>
           </form>
         </div>

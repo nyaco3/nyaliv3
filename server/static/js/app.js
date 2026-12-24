@@ -2756,6 +2756,56 @@
     enable_browser: { name: "浏览器", desc: "允许浏览器自动化操作" },
     enable_subagent: { name: "子代理", desc: "允许委派子代理执行任务" },
   };
+  // A running Flask worker can serve its cached pre-tabs template alongside new static assets.
+  // Upgrade only that markup, retaining existing controls and their ids.
+  if (!$('#roleTabs') && $('#rolesListTitle')) {
+    const make = (tag, cls, id) => {
+      const node = el(tag, cls);
+      node.id = id;
+      return node;
+    };
+    const search = (id, text) => {
+      const node = make('input', 'role-search', id);
+      node.type = 'search';
+      node.placeholder = text;
+      node.setAttribute('aria-label', text);
+      return node;
+    };
+    const heading = $('#rolesListTitle').parentElement;
+    heading.parentElement.removeAttribute('aria-labelledby');
+    heading.parentElement.setAttribute('aria-label', '角色列表');
+    heading.replaceWith(search('roleSearch', '搜索名称、描述或 ID'));
+    const tabs = make('div', 'role-tabs', 'roleTabs');
+    tabs.setAttribute('role', 'tablist');
+    tabs.setAttribute('aria-label', '角色编辑');
+    const basic = make('div', 'role-pane', 'roleBasicPane');
+    const note = $('#roleEditorNote');
+    note.before(tabs, basic);
+    basic.append(note, $('#roleDisplayName').closest('.role-basic-grid'));
+    $('#rolePromptSections').classList.add('role-pane');
+    const tools = make('div', 'role-pane', 'roleToolPane');
+    const flags = make('div', 'role-pane', 'roleFlagPane');
+    const filters = el('div', 'role-filters');
+    const stateSelect = make('select', '', 'roleToolFilter');
+    stateSelect.setAttribute('aria-label', '工具状态');
+    stateSelect.append(new Option('全部工具', 'all'), new Option('已启用', 'on'), new Option('未启用', 'off'));
+    const category = make('select', '', 'roleToolCategory');
+    category.setAttribute('aria-label', '工具分类');
+    const empty = make('p', 'role-fieldset-hint', 'roleToolEmpty');
+    empty.textContent = '没有匹配的工具';
+    filters.append(search('roleToolSearch', '搜索工具名或调用名'), stateSelect, category, make('span', '', 'roleToolCount'));
+    const toolGrid = $('#roleToolsBox'), flagGrid = $('#roleFlagsBox');
+    toolGrid.closest('fieldset').replaceWith(tools);
+    flagGrid.closest('fieldset').replaceWith(flags);
+    tools.append(filters, empty, toolGrid);
+    flags.append(flagGrid);
+    const more = make('details', 'role-more', 'roleMore');
+    const actions = el('div');
+    actions.append($('#roleArchiveBtn'), $('#roleResetBtn'));
+    more.append(el('summary', '', '更多'), actions);
+    $('#roleCancelBtn').after(make('span', 'role-dirty', 'roleDirty'));
+    $('#roleRestoreBtn').after(more);
+  }
   const rolesUI = {
     badge: $("#rolesCountBadge"),
     list: $("#rolesList"),
@@ -2788,9 +2838,10 @@
   cardFile.accept = ".nyrole";
   cardFile.hidden = true;
   const cardOpen = el("button", "hl-add", "导入 .nyrole");
-  const cardExport = el("button", "source-edit source-edit-group", "导出已保存版本 .nyrole");
+  const cardExport = el('button', 'source-edit source-edit-group role-export', '导出 .nyrole');
+  cardExport.title = '仅导出已保存的版本';
   const cardPanel = el("section", "roles-editor");
-  const cardContent = el("div");
+  const cardContent = el('div', 'role-card-content');
   const cardStatus = el("div", "source-form-status");
   cardStatus.setAttribute("role", "status");
   const cardActions = el("div", "role-editor-actions");
@@ -2799,7 +2850,7 @@
   for (const button of [cardOpen, cardExport, cardConfirm, cardCancel]) button.type = "button";
   cardOpen.hidden = cardExport.hidden = cardPanel.hidden = true;
   rolesUI.create.after(cardOpen, cardFile);
-  rolesUI.reset.after(cardExport);
+  $('#roleDirty').after(cardExport);
   cardActions.append(cardConfirm, cardCancel);
   cardPanel.append(cardContent, cardStatus, cardActions);
   rolesUI.form.after(cardPanel);
@@ -2956,7 +3007,13 @@
     roleBadges(role).forEach((b) => container.appendChild(el("span", "role-badge " + b.cls, b.text)));
   }
 
+  const roleSearch = $('#roleSearch'), toolSearch = $('#roleToolSearch');
+  const toolFilter = $('#roleToolFilter'), moreActions = $('#roleMore');
+  roleSearch.addEventListener('input', renderRoleList);
   function renderRoleList() {
+    const query = (roleSearch.value || '').trim().toLowerCase();
+    const group = el('details', 'role-archives');
+    group.open = !!query || !!rolesUI.list.querySelector('details[open]');
     rolesUI.list.textContent = "";
     const roles = sortedCatalogRoles();
     const archived = roles.filter((r) => r.archived).length;
@@ -2965,7 +3022,11 @@
       rolesUI.list.appendChild(el("div", "source-list-empty", "还没有角色，点上方「新建角色」开始。"));
       return;
     }
-    roles.forEach((role) => {
+    const matches = roles.filter(r => [r.display_name, r.key, r.description].join(' ').toLowerCase().includes(query));
+    if (!matches.length) rolesUI.list.appendChild(el('p', 'source-list-empty', '没有匹配的角色'));
+    const past = matches.filter(r => r.archived).length;
+    if (past) group.appendChild(el('summary', '', `已归档 · ${past}`));
+    matches.forEach((role) => {
       const active = role.key === rolesSelectedKey;
       const item = el("button", "role-item" + (role.archived ? " is-archived" : "") + (active ? " is-active" : ""));
       item.type = "button";
@@ -2976,10 +3037,14 @@
       roleBadges(role).forEach((b) => head.appendChild(el("span", "role-badge " + b.cls, b.text)));
       item.appendChild(head);
       if (role.description) item.appendChild(el("span", "role-item-desc", role.description));
-      item.appendChild(el("span", "role-item-key", role.key));
-      item.addEventListener("click", () => { if (!rolesBusy) openRoleEditor(role.key); });
-      rolesUI.list.appendChild(item);
+      item.title = role.key;
+      item.addEventListener('click', () => {
+        if (rolesBusy || (role.key === rolesSelectedKey && !previewCard)) return;
+        if (allowRoleSwitch()) openRoleEditor(role.key);
+      });
+      (role.archived ? group : rolesUI.list).appendChild(item);
     });
+    if (past) rolesUI.list.appendChild(group);
   }
 
   /* 选中态只改类名与 aria，不重建列表（避免 aria-live 重复播报整列） */
@@ -2991,33 +3056,139 @@
     });
   }
 
-  /* 六段提示词：可折叠 details，首段默认展开 */
+  // Both tab levels keep their panels mounted, including selection and unsaved inputs.
+  function roleTabSet(bar, names, panels) {
+    function select(index, focus = false) {
+      panels.forEach((pane, i) => {
+        pane.hidden = index !== i;
+        buttons[i].tabIndex = pane.hidden ? -1 : 0;
+        buttons[i].setAttribute('aria-selected', String(!pane.hidden));
+      });
+      if (focus) buttons[index].focus();
+    }
+    const buttons = names.map((name, i) => {
+      const button = el('button', '', name);
+      button.type = 'button';
+      button.id = panels[i].id + 'Tab';
+      button.setAttribute('role', 'tab');
+      button.setAttribute('aria-controls', panels[i].id);
+      panels[i].setAttribute('role', 'tabpanel');
+      panels[i].setAttribute('aria-labelledby', button.id);
+      button.addEventListener('click', () => select(i));
+      button.addEventListener('keydown', e => {
+        const n = names.length;
+        const next = {Home: 0, End: n - 1, ArrowLeft: (i + n - 1) % n, ArrowRight: (i + 1) % n}[e.key];
+        if (!Number.isInteger(next)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        select(next, true);
+      });
+      bar.appendChild(button);
+      return button;
+    });
+    select(0);
+    return {select, buttons};
+  }
+  const editorTabs = roleTabSet($('#roleTabs'), ['基本信息', '提示词', '可用工具', '功能开关'],
+    [$('#roleBasicPane'), rolesUI.prompts, $('#roleToolPane'), $('#roleFlagPane')]);
+  const dirtyHint = $('#roleDirty');
+  let initialRoleDraft = '';
+  function allowRoleSwitch() {
+    return !dirtyHint.textContent || window.confirm('放弃当前角色未保存的更改？');
+  }
+  function resetEditorView() {
+    editorTabs.select(0);
+    rolesUI.form.querySelectorAll('.role-pane').forEach(pane => { pane.scrollTop = 0; });
+    dirtyHint.textContent = '';
+    initialRoleDraft = JSON.stringify(collectRolePayload());
+  }
+  rolesUI.form.addEventListener('input', event => {
+    if (!event.target.name) return;
+    dirtyHint.textContent = initialRoleDraft !== JSON.stringify(collectRolePayload()) ? '未保存' : '';
+    setRoleStatus('');
+  });
+  rolesUI.displayName.addEventListener('invalid', () => editorTabs.select(0));
+  moreActions.addEventListener('focusout', e => {
+    if (!moreActions.contains(e.relatedTarget)) moreActions.open = false;
+  });
+  moreActions.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    e.stopPropagation();
+    moreActions.open = false;
+    moreActions.querySelector('summary').focus();
+  });
   function buildRolePromptSections(role) {
-    rolesUI.prompts.textContent = "";
+    const bar = el('div', 'role-segments');
+    bar.setAttribute('role', 'tablist');
+    bar.setAttribute('aria-label', '提示词分段');
+    rolesUI.prompts.replaceChildren(bar);
+    const bodies = ROLE_PROMPT_FIELDS.map(field => {
+      const body = el('div', 'role-prompt-body');
+      body.id = 'rolePrompt_' + field.key;
+      rolesUI.prompts.appendChild(body);
+      return body;
+    });
+    const segments = roleTabSet(bar, ROLE_PROMPT_FIELDS.map(f => f.label), bodies);
     ROLE_PROMPT_FIELDS.forEach((field, index) => {
-      const details = el("details", "role-prompt-section");
-      if (index === 0) details.open = true;
-      const summary = el("summary", "role-prompt-summary");
-      summary.appendChild(el("span", "role-prompt-label", field.label));
-      summary.appendChild(el("span", "role-prompt-hint", field.hint));
-      summary.appendChild(el("code", "role-prompt-key", field.key));
-      details.appendChild(summary);
-      const body = el("div", "role-prompt-body");
+      const meta = el('div', 'role-prompt-meta');
+      const counter = el('span');
+      meta.append(el('span', '', field.hint), counter);
       const ta = el("textarea", "role-prompt-input");
       ta.name = field.key;
       ta.rows = 6;
       ta.value = (role && role[field.key]) || "";
       ta.placeholder = `填写角色的${field.label}设定…`;
       ta.setAttribute("aria-label", field.label + "提示词");
-      body.appendChild(ta);
-      details.appendChild(body);
-      rolesUI.prompts.appendChild(details);
+      const original = ta.value;
+      ta.addEventListener('invalid', () => {
+        editorTabs.select(1);
+        segments.select(index);
+      });
+      function update() {
+        const size = Array.from(ta.value).length;
+        ta.setCustomValidity(size > 24000 ? '本段提示词不能超过 24000 字。' : '');
+        counter.textContent = `${size} / 24000`;
+        segments.buttons[index].classList.toggle('is-dirty', original !== ta.value);
+      }
+      update();
+      ta.addEventListener('input', update);
+      bodies[index].append(meta, ta);
     });
   }
 
   /* 工具开关：已有角色按 role.tools 原顺序渲染已选项（写回时保持选择与顺序），
      未选项目录顺序追加；目录中已不存在的已选工具保留占位，避免静默丢配置。 */
+  const toolCategory = $('#roleToolCategory');
+  function categoryOf(id) {
+    if (/^(read_file|list_dir|glob|grep|file_info|write_file|edit_file|create_dir|copy_file|move_file|delete_file)$/.test(id)) return '文件操作';
+    if (/^(shell_|http_|browser_)/.test(id)) return '终端与网络';
+    if (/^(todo|schedule|simple_question|subagent|fold_context)$/.test(id)) return '协作与任务';
+    if (/^(read_image|convert_to_markdown|visualize)$/.test(id)) return '内容处理';
+    return '扩展与其他';
+  }
+  function filterRoleTools() {
+    const query = (toolSearch.value || '').trim().toLowerCase();
+    const labels = rolesUI.tools.querySelectorAll('label');
+    let checked = 0, visible = 0;
+    labels.forEach(label => {
+      const on = label.querySelector('input').checked;
+      if (on) checked++;
+      label.hidden = !label.dataset.search.includes(query)
+        || (!!toolCategory.value && label.dataset.category !== toolCategory.value)
+        || (toolFilter.value === 'on' && !on) || (toolFilter.value === 'off' && on);
+      if (!label.hidden) visible++;
+    });
+    $('#roleToolCount').textContent = `已选 ${checked} / ${labels.length}`;
+    $('#roleToolEmpty').hidden = !!visible;
+  }
+  toolSearch.addEventListener('input', filterRoleTools);
+  toolSearch.addEventListener('keydown', e => { if (e.key === 'Enter') e.preventDefault(); });
+  toolFilter.addEventListener('change', filterRoleTools);
+  toolCategory.addEventListener('change', filterRoleTools);
+  rolesUI.tools.addEventListener('change', filterRoleTools);
   function buildRoleToolSwitches(role) {
+    toolSearch.value = '';
+    toolFilter.value = 'all';
     rolesUI.tools.textContent = "";
     const catalog = rolesCatalog.tools || [];
     const selected = (role && Array.isArray(role.tools)) ? role.tools : [];
@@ -3030,7 +3201,9 @@
     catalog.forEach((tool) => { if (!ordered.includes(tool)) ordered.push(tool); });
     ordered.forEach((tool) => {
       const label = el("label", "role-switch");
-      const input = el("input");
+      label.dataset.search = [tool.display_name, tool.id, tool.name].join(' ').toLowerCase();
+      label.dataset.category = categoryOf(tool.id);
+      const input = el('input');
       input.type = "checkbox";
       input.name = "tools";
       input.value = tool.id;
@@ -3042,7 +3215,13 @@
       label.appendChild(body);
       rolesUI.tools.appendChild(label);
     });
-    if (!ordered.length) rolesUI.tools.appendChild(el("p", "role-fieldset-hint", "暂无可选工具。"));
+    const categories = new Set(ordered.map(tool => categoryOf(tool.id)));
+    toolCategory.replaceChildren(...['', ...categories].map(value => {
+      const option = el('option', '', value || '全部分类');
+      option.value = value;
+      return option;
+    }));
+    filterRoleTools();
   }
 
   function buildRoleFlagSwitches(role) {
@@ -3054,7 +3233,8 @@
       const label = el("label", "role-switch");
       const input = el("input");
       input.type = "checkbox";
-      input.name = "flags";
+      input.setAttribute('role', 'switch');
+      input.name = 'flags';
       input.value = key;
       input.checked = values[key] !== undefined ? !!values[key] : !!defaults[key];
       label.appendChild(input);
@@ -3080,7 +3260,9 @@
     rolesUI.archive.hidden = creating || !role || builtin || archived;
     rolesUI.restore.hidden = !archived;
     rolesUI.reset.hidden = creating || !builtin || !(role && role.overridden);
-    rolesUI.form.querySelectorAll("input, textarea").forEach((node) => { node.disabled = archived; });
+    moreActions.open = false;
+    moreActions.hidden = rolesUI.archive.hidden && rolesUI.reset.hidden;
+    rolesUI.form.querySelectorAll('input[name], textarea').forEach(node => { node.disabled = archived; });
     rolesUI.save.disabled = archived;
     rolesUI.cancel.disabled = archived;
   }
@@ -3090,7 +3272,7 @@
     if (!role) return;
     rolesSelectedKey = key;
     roleEditorKey = key;
-    rolesUI.title.textContent = "编辑角色";
+    rolesUI.title.textContent = role.display_name || role.key;
     rolesUI.keyBadge.textContent = role.key;
     renderRoleBadges(rolesUI.badges, role);
     rolesUI.note.textContent = role.archived
@@ -3106,7 +3288,8 @@
     buildRoleToolSwitches(role);
     buildRoleFlagSwitches(role);
     syncRoleEditorActions(role);
-    setRoleStatus("");
+    resetEditorView();
+    setRoleStatus('');
     syncRoleListSelection();
   }
 
@@ -3123,7 +3306,8 @@
     buildRoleToolSwitches(null);
     buildRoleFlagSwitches(null);
     syncRoleEditorActions(null);
-    setRoleStatus("");
+    resetEditorView();
+    setRoleStatus('');
     syncRoleListSelection();
   }
 
@@ -3205,6 +3389,7 @@
     const payload = collectRolePayload();
     if (!payload.display_name) {
       setRoleStatus("请填写角色显示名称。", "error");
+      editorTabs.select(0);
       rolesUI.displayName.focus();
       return;
     }
@@ -5074,7 +5259,7 @@
   titleUI.select.addEventListener("change", () => setTitleStatus(""));
   rolesUI.form.addEventListener("submit", submitRoleEditor);
   rolesUI.create.addEventListener("click", () => {
-    if (rolesBusy) return;
+    if (rolesBusy || !allowRoleSwitch()) return;
     startRoleCreate();
     rolesUI.displayName.focus();
   });
