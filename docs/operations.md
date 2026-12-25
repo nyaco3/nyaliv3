@@ -99,7 +99,7 @@ python -m server.auth_keys --file .nyaliv3/authorized_keys.json list
 | 位置 | 需要保留的内容 |
 | --- | --- |
 | `server/conversations.db` | 会话历史、工具消息、本机权限等。 |
-| `server/model_sources.db` | 模型源、模型 ID 和 API Key。按密钥文件保护。 |
+| `server/model_sources.db` | 模型源、模型 ID、API Key 和可能含凭据的代理 URL。按密钥文件保护。 |
 | `user-assets/` 与 `.user-assets-state/` | 整体保存配置、角色、`migration.json` 和发布回执。不要只导出角色卡。 |
 | `.nyaliv3/authorized_keys.json` 与 `.nyaliv3/auth.sqlite3` | 受信公钥名单及认证状态、会话等。按实际启动参数成对保存，核实首次授信是否已完成。 |
 | 各会话工作目录及其中的 `.nyaliv3/` | 项目文件、附件、图片、生成图片、浏览器截图、工具落盘结果等。数据库不能替代这些文件。 |

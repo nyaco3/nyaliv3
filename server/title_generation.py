@@ -6,6 +6,7 @@ import time
 import uuid
 
 import requests
+from model_proxy import proxy_errors, proxy_kwargs
 from model_sources import build_endpoint
 from client import _auth_headers, _responses_usage, normalize_chat_usage
 from observability import bind, emit, network_call
@@ -32,9 +33,11 @@ def request_title(cfg, user_text):
         payload.update(messages=messages, max_tokens=128)
     # 非流生成，流式读取 HTTP 正文以实施 64KiB 响应体硬上限。
     deadline = time.monotonic() + 25
-    with network_call('title.generate', requests.post, build_endpoint(cfg['endpoint'], cfg['api_type']),
-                      headers=_auth_headers(cfg, 'application/json'), json=payload,
-                      timeout=(5, 20), stream=True) as response:
+    with proxy_errors(cfg), network_call('title.generate', requests.post,
+        build_endpoint(cfg['endpoint'], cfg['api_type']),
+        headers=_auth_headers(cfg, 'application/json'), json=payload,
+        timeout=(5, 20), stream=True, **proxy_kwargs(cfg),
+    ) as response:
         response.raise_for_status()
         chunks, size = [], 0
         for chunk in response.iter_content(8192):

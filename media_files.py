@@ -11,6 +11,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
+from model_proxy import proxy_errors, proxy_kwargs
 from model_sources import strip_endpoint_suffix
 from observability import emit, network_call
 
@@ -28,15 +29,16 @@ def video_enabled(cfg):
                 and cfg.get('supports_video'))
 
 
-def _upload(url, key, data, mime, filename):
+def _upload(url, key, data, mime, filename, *, cfg):
     headers = {'Accept': 'application/json'}
     if key:
         headers['Authorization'] = 'Bearer ' + key
     # 不跟随重定向，避免由 307/308 把附件转发给另一主机。
     try:
-        with network_call('media.upload', requests.post, url, data={'purpose': 'user_data'},
-                          headers=headers, files={'file': (filename, data, mime)},
-                          timeout=(15, 300), allow_redirects=False) as resp:
+        with proxy_errors(cfg), network_call('media.upload', requests.post, url,
+            data={'purpose': 'user_data'}, headers=headers, files={'file': (filename, data, mime)},
+            timeout=(15, 300), allow_redirects=False, **proxy_kwargs(cfg),
+        ) as resp:
             if not 200 <= resp.status_code < 300:
                 raise RuntimeError(f'Files API 上传失败（HTTP {resp.status_code}），请检查模型连接和文件大小')
             result = resp.json()
@@ -80,7 +82,7 @@ def file_id(cfg, data, mime, filename):
         emit('media.upload.skipped', level='DEBUG', reason='in_flight')
         return future.result(timeout=330)
     try:
-        fid, ttl = _upload(url, key, data, mime, filename)
+        fid, ttl = _upload(url, key, data, mime, filename, cfg=cfg)
         if ttl > 0:
             with _lock:
                 _cache[scope] = (fid, time.monotonic() + ttl)

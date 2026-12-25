@@ -2531,6 +2531,7 @@
     formTitle: $("#sourceFormTitle"),
     formHint: $("#sourceFormHint"),
     createFields: $("#sourceCreateFields"),
+    connectionFields: $("#sourceConnectionFields"),
     apiKeyHint: $("#sourceApiKeyHint"),
     clearKeyField: $("#sourceClearKeyField"),
     appendSummary: $("#sourceAppendSummary"),
@@ -2578,7 +2579,7 @@
   let activeSettingsTab = "models";
   let selectedManualSkill = null; // 本次草稿的 Skill：切换会话即清除，不跨会话保留
   const MAX_SOURCE_MODELS = 50;
-  // type: create（新建连接源）| append（追加模型）| edit-source（改连接）| edit-model（改单个模型）
+  // type: create（新建连接源）| append（追加模型）| edit-source（改连接）| edit-proxy（仅网络）| edit-model（改单个模型）
   const sourceMode = { type: "create", sourceId: null, modelId: null };
   let sourceCloseTimer = null;
   let sourceLastFocus = null;
@@ -4412,6 +4413,7 @@
   }
 
   function renderSourceList() {
+    const proxyLabels = { system: "跟随环境", direct: "强制直连", custom: "指定代理" };
     sourceUI.list.textContent = "";
     const totalModels = state.sources.reduce(
       (sum, source) => sum + (Array.isArray(source.models) ? source.models.length : 0),
@@ -4435,22 +4437,23 @@
       head.appendChild(heading);
 
       const groupActions = el("div", "source-group-actions");
-      const editSource = el("button", "source-edit source-edit-group", "编辑");
+      const plan = source.provider?.startsWith("chatgpt:");
+      const editSource = el("button", "source-edit source-edit-group", plan ? "网络设置" : "编辑");
       editSource.type = "button";
-      editSource.setAttribute("aria-label", "编辑连接源 " + (source.name || source.id));
+      editSource.setAttribute("aria-label", (plan ? "网络设置 " : "编辑连接源 ") + (source.name || source.id));
       editSource.addEventListener("click", () => setEditSourceMode(source, true));
       const removeSource = el("button", "source-delete source-delete-group", "删除源");
       removeSource.type = "button";
       removeSource.setAttribute("aria-label", "删除连接源 " + (source.name || source.id));
       removeSource.addEventListener("click", () => deleteModelSource(source, removeSource));
-      const plan = source.provider?.startsWith("chatgpt:");
-      if (!plan) groupActions.appendChild(editSource);
+      groupActions.appendChild(editSource);
       groupActions.appendChild(removeSource);
       head.appendChild(groupActions);
       group.appendChild(head);
 
       const meta = el("div", "source-group-meta");
       meta.appendChild(el("span", null, sourceProtocolLabel(source.api_type)));
+      meta.appendChild(el("span", null, "网络 · " + (proxyLabels[source.proxy_mode] || proxyLabels.system)));
       if (plan) {
         meta.appendChild(el("span", null, "ChatGPT · " + source.plan_status));
         const usage = source.plan_usage;
@@ -4625,7 +4628,8 @@
     sourceUI.addModel.hidden = editingModel;
     sourceUI.fetchModels.hidden = editingModel;
     sourceUI.addModel.disabled = cards.length >= MAX_SOURCE_MODELS;
-    if (sourceMode.type === "edit-source") sourceUI.submit.textContent = "保存连接源";
+    if (sourceMode.type === "edit-proxy") sourceUI.submit.textContent = "保存网络设置";
+    else if (sourceMode.type === "edit-source") sourceUI.submit.textContent = "保存连接源";
     else if (editingModel) sourceUI.submit.textContent = "保存模型";
     else sourceUI.submit.textContent = `添加 ${cards.length} 个模型`;
   }
@@ -4778,12 +4782,63 @@
     addSourceModelCard({}, false);
   }
 
+  /* 只记录已保存的模式，不回填代理地址。登录面板的空选项表示完全省略代理字段。 */
+  function bindProxyFields(prefix, defaultMode) {
+    const mode = $("#" + prefix + "ProxyMode");
+    const url = $("#" + prefix + "ProxyUrl");
+    const field = $("#" + prefix + "ProxyUrlField");
+    let savedMode = defaultMode;
+
+    function clear() {
+      url.value = "";
+      url.setCustomValidity("");
+    }
+    function sync() {
+      const custom = mode.value === "custom";
+      field.hidden = !custom;
+      url.disabled = mode.disabled || !custom;
+      url.required = custom && savedMode !== "custom";
+      if (!custom) clear();
+      if (prefix === "source") {
+        $("#sourceProxyHint").textContent = savedMode === "custom"
+          ? "代理地址留空则保持不变；切换为其他模式并保存会清除已存地址"
+          : "跟随环境时使用服务端的代理环境变量";
+      }
+    }
+    function reset(value = defaultMode) {
+      savedMode = value;
+      mode.value = value;
+      clear();
+      sync();
+    }
+    function validate() {
+      if (mode.value !== "custom") return true;
+      const value = url.value.trim();
+      const valid = value ? /^(?:https?|socks5h?):\/\/\S+$/i.test(value) : !url.required;
+      url.setCustomValidity(valid ? "" : "请填写 http、https、socks5 或 socks5h 代理 URL");
+      return url.reportValidity();
+    }
+    function payload(onlyChanges = false) {
+      const proxy_mode = mode.value;
+      const proxy_url = proxy_mode === "custom" ? url.value.trim() : "";
+      if (!proxy_mode || (onlyChanges && proxy_mode === savedMode && !proxy_url)) return {};
+      return proxy_url ? { proxy_mode, proxy_url } : { proxy_mode };
+    }
+    mode.addEventListener("change", sync);
+    url.addEventListener("input", () => url.setCustomValidity(""));
+    reset();
+    return { mode, sync, clear, reset, validate, payload };
+  }
+  const sourceProxy = bindProxyFields("source", "system");
+  const planProxy = bindProxyFields("plan", "");
+
   /* 拉取上游 /models 并自动批量填入模型卡片（不直接入库，检查后再点提交）。
-     新建模式用表单里的 Endpoint / API Key；追加模式用该连接源已保存的 Key。
+     新建模式用表单里的 Endpoint / API Key / 网络设置；追加模式使用已保存的连接。
      已存在于库里或已在卡片中的 id 自动跳过；每批最多 50 张卡片，超出部分
      提示「再次拉取」（已添加的会被跳过，因此重复拉取即可取到下一批）。 */
   async function fetchRemoteModels() {
-    if (sourceUI.fetchModels.disabled) return;
+    if (sourceUI.fetchModels.disabled || sourceUI.modelEditor.hidden || sourceMode.type === "edit-model") return;
+    const { type, sourceId } = sourceMode;
     const body = {};
     if (sourceMode.type === "append") {
       body.source_id = sourceMode.sourceId;
@@ -4795,6 +4850,8 @@
         endpointInput.focus();
         return;
       }
+      if (!sourceProxy.validate()) return;
+      Object.assign(body, sourceProxy.payload());
       body.endpoint = endpoint;
       body.api_key = sourceUI.form.elements.namedItem("api_key").value || "";
     }
@@ -4806,6 +4863,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
+      if (sourceMode.type !== type || sourceMode.sourceId !== sourceId) return;
       const remote = Array.isArray(data.models) ? data.models : [];
       const existing = new Set(data.existing || []);
       let cards = Array.from(sourceUI.cards.querySelectorAll(".source-model-card"));
@@ -4844,11 +4902,24 @@
     }
   }
 
-  function setSharedFieldsDisabled(disabled) {
-    sourceUI.form.elements.namedItem("api_type").querySelector('option[value="completion"]').disabled = false;
-    sourceUI.createFields.querySelectorAll("input, select").forEach((control) => {
-      control.disabled = disabled;
+  function syncSharedFields() {
+    const hidden = sourceMode.type === "append" || sourceMode.type === "edit-model";
+    const proxyOnly = sourceMode.type === "edit-proxy";
+    sourceUI.createFields.hidden = hidden;
+    sourceUI.connectionFields.hidden = proxyOnly;
+    sourceUI.connectionFields.querySelectorAll("input, select").forEach((control) => {
+      control.disabled = hidden || proxyOnly;
     });
+    sourceProxy.mode.disabled = hidden;
+    sourceProxy.sync();
+  }
+
+  function resetSharedFields(proxyMode = "system") {
+    sourceUI.form.reset();
+    sourceUI.form.elements.namedItem("api_type").querySelector('option[value="completion"]').disabled = false;
+    sourceUI.clearKeyField.hidden = true;
+    sourceProxy.reset(proxyMode);
+    syncSharedFields();
   }
 
   /* 渲染「当前归属连接源」摘要（追加模型 / 编辑模型时展示） */
@@ -4872,10 +4943,7 @@
     sourceMode.type = "create";
     sourceMode.sourceId = null;
     sourceMode.modelId = null;
-    sourceUI.form.reset();
-    sourceUI.createFields.hidden = false;
-    setSharedFieldsDisabled(false);
-    sourceUI.clearKeyField.hidden = true;
+    resetSharedFields();
     sourceUI.apiKeyHint.textContent = "可留空；保存后不再回显";
     sourceUI.appendSummary.hidden = true;
     sourceUI.appendSummary.textContent = "";
@@ -4895,10 +4963,7 @@
     sourceMode.type = "append";
     sourceMode.sourceId = source.id;
     sourceMode.modelId = null;
-    sourceUI.form.reset();
-    sourceUI.createFields.hidden = true;
-    setSharedFieldsDisabled(true);
-    sourceUI.clearKeyField.hidden = true;
+    resetSharedFields();
     renderSourceSummary(source);
     sourceUI.modelEditor.hidden = false;
     sourceUI.newMode.hidden = false;
@@ -4912,41 +4977,43 @@
     }
   }
 
-  /* 编辑连接源：只暴露共享连接字段，模型区整体隐藏 */
+  /* 托管源只开放网络设置，隐藏并禁用通用连接字段。 */
   function setEditSourceMode(source, focus = true) {
-    sourceMode.type = "edit-source";
+    const proxyOnly = source.provider?.startsWith("chatgpt:");
+    sourceMode.type = proxyOnly ? "edit-proxy" : "edit-source";
     sourceMode.sourceId = source.id;
     sourceMode.modelId = null;
-    sourceUI.form.reset();
-    sourceUI.createFields.hidden = false;
-    setSharedFieldsDisabled(false);
+    resetSharedFields(source.proxy_mode || "system");
     const fields = sourceUI.form.elements;
-    fields.namedItem("name").value = source.name || "";
-    fields.namedItem("endpoint").value = source.endpoint || "";
-    fields.namedItem("api_type").value = source.api_type || "responses";
-    fields.namedItem("api_key").value = "";
-    fields.namedItem("clear_api_key").checked = false;
-    sourceUI.clearKeyField.hidden = !source.has_api_key;
-    sourceUI.apiKeyHint.textContent = source.has_api_key
-      ? "留空＝保持已保存的 Key 不变"
-      : "当前未保存 Key；可在此填入";
     sourceUI.appendSummary.hidden = true;
     sourceUI.appendSummary.textContent = "";
     sourceUI.modelEditor.hidden = true;
     sourceUI.newMode.hidden = false;
-    sourceUI.formTitle.textContent = "编辑连接源";
-    sourceUI.formHint.textContent = `#${source.id} · ${(source.models || []).length} 个模型共用此连接`;
-    if (source.api_type === "responses" && (source.models || []).some((model) =>
-      Object.keys(responsesCapabilities).some((key) => model[key] === true))) {
-      fields.namedItem("api_type").querySelector('option[value="completion"]').disabled = true;
-      sourceUI.formHint.textContent += " · 切换协议前请先关闭模型的图片生成、File API、音频和视频输入。";
+    if (proxyOnly) {
+      sourceUI.formTitle.textContent = "ChatGPT 网络设置";
+      sourceUI.formHint.textContent = `${source.name || source.id} · 仅修改账号网络，系统浏览器自行联网`;
+    } else {
+      fields.namedItem("name").value = source.name || "";
+      fields.namedItem("endpoint").value = source.endpoint || "";
+      fields.namedItem("api_type").value = source.api_type || "responses";
+      sourceUI.clearKeyField.hidden = !source.has_api_key;
+      sourceUI.apiKeyHint.textContent = source.has_api_key
+        ? "留空＝保持已保存的 Key 不变"
+        : "当前未保存 Key；可在此填入";
+      sourceUI.formTitle.textContent = "编辑连接源";
+      sourceUI.formHint.textContent = `#${source.id} · ${(source.models || []).length} 个模型共用此连接`;
+      if (source.api_type === "responses" && (source.models || []).some((model) =>
+        Object.keys(responsesCapabilities).some((key) => model[key] === true))) {
+        fields.namedItem("api_type").querySelector('option[value="completion"]').disabled = true;
+        sourceUI.formHint.textContent += " · 切换协议前请先关闭模型的图片生成、File API、音频和视频输入。";
+      }
     }
     // 清空模型卡片：隐藏的必填项仍参与约束校验，留着会让 reportValidity 静默失败
     sourceUI.cards.textContent = "";
     clearDuplicateIdValidity();
     updateSourceModelCards();
     setSourceStatus("", "");
-    if (focus) requestAnimationFrame(() => fields.namedItem("name").focus());
+    if (focus) requestAnimationFrame(() => (proxyOnly ? sourceProxy.mode : fields.namedItem("name")).focus());
   }
 
   /* 编辑单个模型：单卡片预填，本地 ID 只读（历史会话按此 ID 引用） */
@@ -4954,10 +5021,7 @@
     sourceMode.type = "edit-model";
     sourceMode.sourceId = source.id;
     sourceMode.modelId = model.id;
-    sourceUI.form.reset();
-    sourceUI.createFields.hidden = true;
-    setSharedFieldsDisabled(true);
-    sourceUI.clearKeyField.hidden = true;
+    resetSharedFields();
     renderSourceSummary(source);
     sourceUI.modelEditor.hidden = false;
     sourceUI.newMode.hidden = false;
@@ -5048,6 +5112,15 @@
   /* 按当前模式组装请求：create/append 走 POST，edit-* 走 PATCH 部分更新 */
   function sourceSubmitPlan() {
     const sharedFields = sourceUI.form.elements;
+    if (sourceMode.type === "edit-proxy") {
+      return {
+        url: "/api/model-sources/" + encodeURIComponent(sourceMode.sourceId),
+        method: "PATCH",
+        payload: sourceProxy.payload(),
+        pending: "正在保存网络设置…",
+        done: "已保存网络设置。",
+      };
+    }
     if (sourceMode.type === "edit-source") {
       const clearKey = sharedFields.namedItem("clear_api_key").checked;
       const apiKey = sharedFields.namedItem("api_key").value;
@@ -5056,6 +5129,7 @@
         endpoint: sharedFields.namedItem("endpoint").value.trim(),
         api_type: sharedFields.namedItem("api_type").value,
         clear_api_key: clearKey,
+        ...sourceProxy.payload(true),
       };
       if (!clearKey && apiKey) payload.api_key = apiKey;
       return {
@@ -5094,6 +5168,7 @@
         endpoint: sharedFields.namedItem("endpoint").value.trim(),
         api_type: sharedFields.namedItem("api_type").value,
         api_key: sharedFields.namedItem("api_key").value,
+        ...sourceProxy.payload(),
         models,
       },
       pending: `正在添加 ${models.length} 个模型…`,
@@ -5110,6 +5185,7 @@
       duplicate.reportValidity();
       return;
     }
+    if (!sourceUI.createFields.hidden && !sourceProxy.validate()) return;
     if (!sourceUI.form.reportValidity()) return;
 
     const plan = sourceSubmitPlan();
@@ -5127,6 +5203,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(plan.payload),
       });
+      sourceProxy.clear();
       await refreshSourceData();
       const updated = state.sources.find(
         (source) => String(source.id) === String(submittedSourceId),
@@ -5134,7 +5211,7 @@
       if (submittedMode === "append") {
         if (updated) setAppendSourceMode(updated, false);
         else setCreateSourceMode(false);
-      } else if (submittedMode === "edit-source") {
+      } else if (submittedMode === "edit-source" || submittedMode === "edit-proxy") {
         if (updated) setEditSourceMode(updated, false);
         else setCreateSourceMode(false);
       } else if (submittedMode === "edit-model") {
@@ -5154,7 +5231,7 @@
       busyControls.forEach((control) => {
         if (control.isConnected) control.disabled = false;
       });
-      setSharedFieldsDisabled(sourceMode.type === "append" || sourceMode.type === "edit-model");
+      syncSharedFields();
       sourceUI.form.removeAttribute("aria-busy");
       updateSourceModelCards();
     }
@@ -5199,6 +5276,8 @@
       }
       personalization.cancel();
     }
+    sourceProxy.clear();
+    planProxy.reset();
     window.NyaliAuth.stopCamera();
     sourceUI.dialog.classList.remove("show");
     if (prefersReducedMotion) {
@@ -5281,33 +5360,40 @@
   sourceUI.addModel.addEventListener("click", () => addSourceModelCard({}, true));
   sourceUI.fetchModels.addEventListener("click", () => { void fetchRemoteModels(); });
   const planPanel = $("#planLogin");
+  $("#planProfile").addEventListener("input", () => planProxy.reset());
   planPanel.addEventListener("click", async (event) => {
     const action = event.target.dataset.plan;
     if (!action) return;
     const profile = $("#planProfile").value.trim();
     const status = $("#planStatus");
     if (action === "logout" && !window.confirm("退出 ChatGPT 账号 " + profile + "？后续套餐请求将停止。")) return;
+    if (action === "login" && !planProxy.validate()) return;
     const cancel = planPanel.querySelector('[data-plan="cancel"]');
     const send = () => sourceRequest("/api/model-sources/chatgpt", {
       method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({action, profile, consent: $("#planConsent").checked}),
+      body: JSON.stringify(action === "login"
+        ? { action, profile, consent: $("#planConsent").checked, ...planProxy.payload() }
+        : { action, profile }),
     });
     if (action === "cancel") {
+      planProxy.reset();
       try { await send(); } catch (error) { status.textContent = error.message; }
       return;
     }
-    const fields = planPanel.querySelectorAll('input, button:not([data-plan="cancel"])');
+    const fields = planPanel.querySelectorAll('input, select, button:not([data-plan="cancel"])');
     fields.forEach((field) => { field.disabled = true; });
     cancel.hidden = action !== "login";
     status.textContent = action === "login" ? "请在系统浏览器中授权，5 分钟内有效。" : "正在处理…";
     try {
       const result = await send();
+      if (action === "login") planProxy.reset();
       await refreshSourceData();
       status.textContent = result.message;
     } catch (error) {
       status.textContent = error.message;
     } finally {
       fields.forEach((field) => { field.disabled = false; });
+      planProxy.sync();
       cancel.hidden = true;
       $("#planConsent").checked = false;
     }

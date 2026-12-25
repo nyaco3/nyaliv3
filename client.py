@@ -17,6 +17,7 @@ import media_files
 import chatgpt_plan
 from artifacts import original_image, replay_data_url
 from image_policy import KIND_DUP, TIER_THUMB, ReplayCursor
+from model_proxy import proxy_errors, proxy_kwargs
 from model_sources import build_endpoint, get_default_model_source_store
 from observability import bind, emit, network_call, snapshot
 from reasoning_state import compatible as reasoning_compatible, origin_for
@@ -237,14 +238,18 @@ _shared_pool: _KeepAliveAdapter | None = None
 _shared_pool_lock = threading.Lock()
 
 
-def _stream_session() -> requests.Session:
-    """一次性 Session + 进程级共享连接池（首次使用时惰性创建，导入期无副作用）。"""
+def _stream_session(*, shared=True) -> requests.Session:
+    """一次性 Session；仅系统默认路径复用进程级连接池。"""
     global _shared_pool
-    with _shared_pool_lock:
-        if _shared_pool is None:
-            # 并行子代理会同时向同一上游发流式请求，池容量按并发上限留足
-            _shared_pool = _KeepAliveAdapter(pool_maxsize=32)
-        adapter = _SharedPoolAdapter(_shared_pool)
+    if shared:
+        with _shared_pool_lock:
+            if _shared_pool is None:
+                # 并行子代理会同时向同一上游发流式请求，池容量按并发上限留足
+                _shared_pool = _KeepAliveAdapter(pool_maxsize=32)
+            adapter = _SharedPoolAdapter(_shared_pool)
+    else:
+        # HTTPAdapter.proxy_manager 以完整代理 URL 为键，不能让供应商凭据常驻共享池。
+        adapter = _KeepAliveAdapter()
     session = requests.Session()
     session.mount('http://', adapter)
     session.mount('https://', adapter)
@@ -320,38 +325,52 @@ def _post_cancellable(session, cancel_event, url, **kwargs):
     return resp
 
 
+def _check_proxy_auth(resp, cfg):
+    # 普通 HTTP 代理可能直接返回 407 而非抛 ProxyError；不要透传其认证页。
+    if resp.status_code == 407 and proxy_kwargs(cfg):
+        protocol = 'responses' if cfg.get('api_type') == 'responses' else 'chat'
+        raise ModelAPIError('代理认证失败（HTTP 407）', status=407, protocol=protocol)
+
+
 @contextlib.contextmanager
 def _open_stream(
     url: str, *, headers: dict, json=None, data=None, timeout, cancel_event=None, allow_redirects=True,
+    cfg=None,
 ):
-    """发起流式 POST 并在退出时关闭响应与会话（带 TCP keepalive，连接池跨请求复用）。
+    """发起流式 POST 并在退出时关闭响应与会话（带 TCP keepalive）。
 
     所有模型流式请求统一走这里；测试通过替换本函数注入假响应。
 
     传入 ``cancel_event`` 时，等待响应头的阶段也可被取消（抛 ``RunCancelled``）；
     不传则保持原有的同步阻塞行为。
     """
-    session = _stream_session()
-    if cancel_event is None:
+    if cfg is None:
+        cfg = {}
+    with proxy_errors(cfg):
+        transport = proxy_kwargs(cfg)
+        session = _stream_session(shared=False) if transport else _stream_session()
+        if cancel_event is None:
+            try:
+                with network_call('model.stream', session.post,
+                    url, json=json, data=data, headers=headers, stream=True, timeout=timeout,
+                    allow_redirects=allow_redirects, **transport,
+                ) as resp:
+                    _check_proxy_auth(resp, cfg)
+                    yield resp
+            finally:
+                session.close()
+            return
+        # 失败路径（取消 / 请求异常）的会话收尾由 _post_cancellable 负责
+        resp = _post_cancellable(
+            session, cancel_event, url, allow_redirects=allow_redirects,
+            json=json, data=data, headers=headers, timeout=timeout, **transport,
+        )
         try:
-            with network_call('model.stream', session.post,
-                url, json=json, data=data, headers=headers, stream=True, timeout=timeout,
-                allow_redirects=allow_redirects,
-            ) as resp:
+            with resp:
+                _check_proxy_auth(resp, cfg)
                 yield resp
         finally:
             session.close()
-        return
-    # 失败路径（取消 / 请求异常）的会话收尾由 _post_cancellable 负责
-    resp = _post_cancellable(
-        session, cancel_event, url, allow_redirects=allow_redirects,
-        json=json, data=data, headers=headers, timeout=timeout,
-    )
-    try:
-        with resp:
-            yield resp
-    finally:
-        session.close()
 
 
 def _stream_timeout(thinking: bool) -> tuple[float, float]:
@@ -727,7 +746,7 @@ def chatgpt_auxiliary(cfg, messages, text_format=None):
     headers = _auth_headers(cfg, 'text/event-stream')
     deadline = time.monotonic() + 25
     size = 0
-    with _open_stream(build_endpoint(cfg['endpoint'], 'responses'), headers=headers,
+    with _open_stream(build_endpoint(cfg['endpoint'], 'responses'), headers=headers, cfg=cfg,
                       json=_chatgpt_payload(payload), timeout=(5, 20), allow_redirects=False) as resp:
         _plan_observe(cfg, headers, headers=resp.headers)
         if resp.status_code != 200:
@@ -759,7 +778,7 @@ def _auth_headers(cfg: dict, accept: str) -> dict[str, str]:
                 or cfg.get('api_key') or accept != 'text/event-stream'):
             raise ValueError('ChatGPT 套餐仅允许官方流式 Responses 请求')
         try:
-            headers['Authorization'] = 'Bearer ' + access_token(cfg['provider'])
+            headers['Authorization'] = 'Bearer ' + access_token(cfg['provider'], cfg=cfg)
         except VerificationUnavailable as exc:
             raise ModelAPIError(str(exc), status=503, protocol='responses') from exc
         except OAuthError as exc:
@@ -769,9 +788,10 @@ def _auth_headers(cfg: dict, accept: str) -> dict[str, str]:
     return headers
 
 
-def endpoint_for(model: str) -> tuple[str, dict]:
+def endpoint_for(model: str, *, cfg=None) -> tuple[str, dict]:
     """按模型返回用户登记的完整 Chat Completions endpoint 与请求头。"""
-    cfg = model_config(model)
+    if cfg is None:
+        cfg = model_config(model)
     if cfg['api_type'] != 'completion':
         raise RuntimeError(f'模型 {model} 不是 completion 类型')
     return build_endpoint(cfg['endpoint'], 'completion'), _auth_headers(cfg, 'application/json')
@@ -782,9 +802,9 @@ def model_context(model: str) -> int:
     return int(model_config(model)['context'])
 
 
-def api_model_for(model: str) -> str:
+def api_model_for(model: str, *, cfg=None) -> str:
     """本地模型 ID → 发送给上游的真实模型名。"""
-    return model_config(model)['api_model']
+    return (model_config(model) if cfg is None else cfg)['api_model']
 
 _IMAGE_REPLAY_PROMPT = 'read_image 返回的图片，请直接查看并继续处理原工具调用请求。'
 _IMAGE_THUMB_PROMPT = (
@@ -927,12 +947,13 @@ def completions(message_seq, tools=None, model=None):
 	# 会话中断（挂起未答 / 工具执行 OOM、中断 / 客户端断开）时，历史中可能
 	# 残留未闭合的 tool_calls，直接请求模型 API 会返回 400：先补全响应再发送。
 	message_seq.repair_unanswered_tool_calls()
+	cfg = model_config(model)
 	payload = json.dumps({
 	  "messages": api_messages(
 		message_seq,
-		include_images=bool(model_config(model).get('supports_vision', True)),
+		include_images=bool(cfg.get('supports_vision', True)),
 	  ),
-	  "model": api_model_for(model),
+	  "model": cfg['api_model'],
 	  "thinking": {
 	    "type": "enabled"
 	  },
@@ -950,10 +971,12 @@ def completions(message_seq, tools=None, model=None):
 	  "logprobs": False,
 	  "top_logprobs": None
 	})
-	url, headers = endpoint_for(model)
-	resp = network_call('model.completion', requests.post, url, data=payload, headers=headers,
-	                    timeout=REQUEST_TIMEOUT)
-	return resp.json()
+	url, headers = endpoint_for(model, cfg=cfg)
+	with proxy_errors(cfg):
+		resp = network_call('model.completion', requests.post, url, data=payload, headers=headers,
+		                    timeout=REQUEST_TIMEOUT, **proxy_kwargs(cfg))
+		_check_proxy_auth(resp, cfg)
+		return resp.json()
 
 def normalize_chat_usage(raw: dict) -> dict:
     """Chat Completions usage → 带 Prompt Cache 细分的内部结构（幂等）。
@@ -1039,7 +1062,7 @@ def stream_chat_completions(
 		include_images=bool(cfg.get('supports_vision', True)),
 		ultra=ultra,
 	  ),
-	  "model": api_model_for(model),
+	  "model": cfg['api_model'],
 	  "response_format": {
 	    "type": "text"
 	  },
@@ -1066,7 +1089,7 @@ def stream_chat_completions(
 
 	# stream=True：流式读取响应体。生成器被关闭时（如客户端断开），
 	# 退出 with 块即关闭连接，上层服务端将停止生成、停止 token 消耗。
-	url, headers = endpoint_for(model)
+	url, headers = endpoint_for(model, cfg=cfg)
 	# 空闲看门狗的阶段判定：推理类模型在输出正文 / 工具参数之前允许更长静默
 	visible_started = False
 	reasoning_seen = False
@@ -1083,7 +1106,7 @@ def stream_chat_completions(
 
 	with _open_stream(
 		url, data=payload, headers=headers, timeout=_stream_timeout(bool(thinking)),
-		cancel_event=cancel_event,
+		cancel_event=cancel_event, cfg=cfg,
 	) as resp:
 		if resp.status_code != 200:
 			detail = resp.text[:1000]
@@ -1197,9 +1220,10 @@ def stream_chat_completions(
 
 # ── Responses API（Agent 主链：DeepSeek 官方 + 本地 GPT）────────────
 
-def responses_endpoint_for(model: str) -> tuple[str, dict]:
+def responses_endpoint_for(model: str, *, cfg=None) -> tuple[str, dict]:
     """按模型返回用户登记的完整 Responses API endpoint 与请求头。"""
-    cfg = model_config(model)
+    if cfg is None:
+        cfg = model_config(model)
     if cfg['api_type'] != 'responses':
         raise RuntimeError(f'模型 {model} 不是 responses 类型')
     return build_endpoint(cfg['endpoint'], 'responses'), _auth_headers(cfg, 'text/event-stream')
@@ -1430,12 +1454,13 @@ def generate_image(
         }],
         'tool_choice': 'auto',
     }
-    with network_call('model.image', requests.post,
+    with proxy_errors(cfg), network_call('model.image', requests.post,
         build_endpoint(cfg['endpoint'], 'responses'),
         json=payload,
         headers=_auth_headers(cfg, 'application/json'),
-        timeout=(10, 300),
+        timeout=(10, 300), **proxy_kwargs(cfg),
     ) as resp:
+        _check_proxy_auth(resp, cfg)
         if resp.status_code != 200:
             raise RuntimeError(
                 f'图片生成请求失败: {resp.status_code}: {resp.text[:1000]}'
@@ -1467,9 +1492,11 @@ def analyze_video(cfg, item, data, prompt):
             {'type': 'input_text', 'text': prompt + '\n请实际查看视频，给出关键证据的时间戳；无法确认的内容请明示。'},
         ]}],
     }
-    with network_call('model.video', requests.post, build_endpoint(cfg['endpoint'], 'responses'),
-                      json=payload, headers=_auth_headers(cfg, 'application/json'),
-                      timeout=REQUEST_TIMEOUT, allow_redirects=False) as resp:
+    with proxy_errors(cfg), network_call('model.video', requests.post,
+        build_endpoint(cfg['endpoint'], 'responses'), json=payload,
+        headers=_auth_headers(cfg, 'application/json'), timeout=REQUEST_TIMEOUT,
+        allow_redirects=False, **proxy_kwargs(cfg),
+    ) as resp:
         if resp.status_code != 200:
             raise RuntimeError(f'托管视频分析失败（HTTP {resp.status_code}）')
         response = resp.json()
@@ -1567,7 +1594,7 @@ def _stream_responses_once(
 
     with _open_stream(
         url, json=payload, headers=headers, timeout=_stream_timeout(bool(thinking)),
-        cancel_event=cancel_event, allow_redirects=not plan,
+        cancel_event=cancel_event, allow_redirects=not plan, cfg=cfg,
     ) as resp:
         if plan:
             _plan_observe(cfg, headers, headers=resp.headers)

@@ -144,13 +144,29 @@ app = create_app()
 
 ### 模型源 API
 
-运行时配置来自 `server/model_sources.db`，由 [model_sources.py](../model_sources.py) 管理。当前 schema v8 使用两级结构：`model_connections` 保存连接名、基础地址、协议、provider、API Key 和缓存键偏好，`models` 通过 `connection_id` 关联连接；删除连接行会级联删除模型。初始化时在事务内迁移支持的旧库，失败回滚。
+运行时配置来自 `server/model_sources.db`，由 [model_sources.py](../model_sources.py) 管理。当前 schema v9 使用两级结构：`model_connections` 保存连接名、基础地址、协议、provider、API Key、网络设置和缓存键偏好，`models` 通过 `connection_id` 关联连接；删除连接行会级联删除模型。初始化时在事务内迁移支持的旧库，失败回滚。旧连接默认跟随环境。
 
 - `endpoint` 推荐填写基础地址，如 `https://example.com/v1`。兼容旧的 `/responses` 或 `/chat/completions` 后缀，运行时按 `api_type` 拼接。
 - 连接级 `cache_key_override` 默认关闭，即不采纳上游返回的缓存键。
 - 模型级 `supports_vision` 控制图片输入。图片生成、File API、音频、视频开关仅适用于 Responses；视频还需开启 File API。
 
-所有公开响应都不会返回 `api_key`，仅提供 `has_api_key`。
+连接源的公开响应提供 `has_api_key` 和 `proxy_mode`，不返回 `api_key` 或 `proxy_url`。
+
+#### 连接源网络设置
+
+`POST /api/model-sources` 和 `PATCH /api/model-sources/<id>` 可带以下字段。`POST /api/model-sources/fetch-models` 也接受这两个字段，但仅用于本次拉取，不写库。
+
+```json
+{"proxy_mode":"custom", "proxy_url":"http://127.0.0.1:7890"}
+```
+
+- `system`（默认）：沿用 Requests 的环境代理行为。`direct`：忽略 HTTP、HTTPS 和 ALL 代理。保存这两种模式时不要传非空地址，已存地址会被清除。
+- `custom`：HTTP 和 HTTPS 目标共用指定代理，不受 `NO_PROXY` 影响，连接失败不回退。仅在原本就是 `custom` 时可省略地址或传空串以沿用旧值。
+- `proxy_url` 支持 `http://`、`https://`、`socks5://`（本地解析）和 `socks5h://`（代理解析）。SOCKS 必须带端口。可带 `用户名:密码@`，特殊字符须做 URL 编码；不接受非根路径、查询或片段。地址和 API Key 均明文保存在 SQLite 中，请保护数据库和备份。
+
+同一连接下所有模型共享网络设置。对话、子代理、审批、标题、媒体请求和模型列表按实际连接选路，不改变进程环境、浏览器或通用 HTTP 工具。切换网络不改变连接唯一键、模型 ID 或推理兼容标记。
+
+本机 `POST /api/model-sources/chatgpt` 的 `login` 操作支持相同字段，省略时沿用已注册账号的设置。授权成功后保存显式选择；若随后同步失败，可重试同步。换票、身份验证、刷新、同步和撤销使用账号网络设置，系统浏览器自行联网。
 
 #### `GET /api/model-sources`
 
@@ -166,6 +182,7 @@ app = create_app()
     "api_type": "responses",
     "cache_key_override": false,
     "has_api_key": true,
+    "proxy_mode": "system",
     "models": [{
       "id": "my-gpt",
       "api_model": "gpt-example",
@@ -211,7 +228,7 @@ app = create_app()
 
 #### `PATCH /api/model-sources/<id>`
 
-普通连接可部分更新 `name` / `endpoint` / `api_type` / `api_key` / `cache_key_override`；`provider` 不可改。ChatGPT 托管连接在此接口只能单独修改 `cache_key_override`。成功返回 `200 {"source": group}`。
+普通连接可部分更新 `name` / `endpoint` / `api_type` / `api_key` / `cache_key_override` / `proxy_mode` / `proxy_url`；`provider` 不可改。ChatGPT 托管连接只允许修改网络设置和 `cache_key_override`。成功返回 `200 {"source": group}`。
 
 ```json
 {"name": "主连接（备用）", "endpoint": "https://example.com/v1",

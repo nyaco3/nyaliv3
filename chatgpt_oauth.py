@@ -14,6 +14,7 @@ import time
 import uuid
 import webbrowser
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -24,6 +25,8 @@ import requests
 from filelock import FileLock
 
 import chatgpt_plan as plan
+from model_proxy import proxy_kwargs
+from model_sources import get_bound_model_source_store, get_default_model_source_store, validate_proxy
 from observability import emit, network_call
 
 ISSUER = 'https://auth.openai.com'
@@ -113,6 +116,19 @@ def host_id():
         return _load(path)['id']
 
 
+# OIDC 发现、JWKS、换票及刷新共用同一个操作快照，不在 profile JSON 复制代理凭据。
+_oauth_network = ContextVar('oauth_network', default=None)
+
+
+@contextmanager
+def _network(cfg):
+    token = _oauth_network.set(cfg)
+    try:
+        yield
+    finally:
+        _oauth_network.reset(token)
+
+
 def _request(url, *, form=None, bearer=None, revoke=False):
     headers = {'Authorization': 'Bearer ' + bearer} if bearer else {}
     if revoke:
@@ -125,7 +141,10 @@ def _request(url, *, form=None, bearer=None, revoke=False):
         operation = 'oauth.discovery' if url == ISSUER + '/.well-known/openid-configuration' else 'oauth.jwks'
     try:
         with network_call(operation, requests.request, 'POST' if form else 'GET', url,
-                          headers=headers, data=form, timeout=(8, 20), allow_redirects=False) as r:
+                          headers=headers, data=form, timeout=(8, 20), allow_redirects=False,
+                          **proxy_kwargs(_oauth_network.get())) as r:
+            if r.status_code == 407:
+                raise OAuthError('代理认证失败（HTTP 407）')
             if r.status_code == 200 and revoke:
                 return
             if r.status_code != 200:
@@ -316,15 +335,26 @@ def _profile(name):
     return ROOT / ('profile-' + name + '.json')
 
 
+def _saved_network(provider, store=None):
+    # Web/CLI 显式绑定模型库；独立的凭据操作不应为查代理而隐式迁移生产库。
+    store = store or get_bound_model_source_store()
+    return store.chatgpt_proxy(provider) if store and provider else None
+
+
 @_observe_oauth('login')
-def login(name, consent=False, cancel=None):
+def login(name, consent=False, cancel=None, *, proxy=None, store=None):
     path = _profile(name)
     with _lock(name):
         old = _load(path)
+    store = store or get_bound_model_source_store()
+    if proxy and store is None:
+        raise OAuthError('保存登录代理需要绑定模型仓库')
+    saved = _saved_network(old.get('provider'), store)
+    cfg = validate_proxy(proxy or {}, saved)
     client, nonce, grant = authorize(old.get('client'), consent, cancel)
     if cancel is not None and cancel.is_set():
         raise OAuthError('已取消登录')
-    with _lock(name):
+    with _lock(name), _network(cfg):
         if _load(path) != old:
             raise OAuthError('登录期间会话已变更，请重试')
         try:
@@ -341,6 +371,8 @@ def login(name, consent=False, cancel=None):
                        tokens=tokens)
         if cancel is not None and cancel.is_set():
             raise OAuthError('已取消登录')
+        if proxy:
+            store.save_chatgpt_proxy(name, profile['provider'], cfg)
         _atomic(path, profile)
         return profile['provider']
 
@@ -466,10 +498,12 @@ def _renew(path, profile):
         raise
 
 
-def access_token(provider):
+def access_token(provider, *, cfg=None):
     _, name, _ = provider.split(':')
     path = _profile(name)
-    with _observe_oauth('access') as event, _lock(name):
+    if cfg is None:
+        cfg = _saved_network(provider)
+    with _observe_oauth('access') as event, _lock(name), _network(cfg):
         profile = _load(path)
         if profile.get('provider') != provider:
             event['reason'] = 'registration_mismatch'
@@ -501,7 +535,7 @@ def access_token(provider):
 
 
 @_observe_oauth('logout')
-def logout(name):
+def logout(name, *, store=None):
     path = _profile(name)
     with _lock(name):
         profile = _load(path)
@@ -512,9 +546,11 @@ def logout(name):
         failure = None
         if tokens.get('refresh_token'):
             try:
-                _request(_endpoint('revocation_endpoint'), revoke=True, form={
-                    'client_id': profile['client'], 'token': tokens['refresh_token'],
-                    'token_type_hint': 'refresh_token'})
+                cfg = _saved_network(profile.get('provider'), store)
+                with _network(cfg):
+                    _request(_endpoint('revocation_endpoint'), revoke=True, form={
+                        'client_id': profile['client'], 'token': tokens['refresh_token'],
+                        'token_type_hint': 'refresh_token'})
             except OAuthError as exc:
                 failure = exc
     if failure is not None:
@@ -542,9 +578,11 @@ def sync_models(name, store):
     provider = profile.get('provider')
     if not provider:
         raise OAuthError('请先登录')
-    access = access_token(provider)
+    cfg = store.chatgpt_proxy(provider)
+    access = access_token(provider, cfg=cfg)
     try:
-        catalog = _request(RESOURCE + '/models', bearer=access)
+        with _network(cfg):
+            catalog = _request(RESOURCE + '/models', bearer=access)
     except RemoteError as exc:
         if exc.status == 401:
             note_access_error(provider, access, exc.code)
@@ -571,7 +609,6 @@ def sync_models(name, store):
 
 
 def main():
-    from model_sources import get_default_model_source_store
     parser = argparse.ArgumentParser(description='nyaliv3 · 本机 ChatGPT 套餐授权')
     parser.add_argument('command', choices=['login', 'sync', 'status', 'logout'])
     parser.add_argument('profile', nargs='?', default='personal', help='账号或工作区别名')
@@ -584,15 +621,16 @@ def main():
         status = account_status(profile['provider']) if profile.get('provider') else '未登录'
         print(name, profile.get('email', ''), status)
         return
+    store = get_default_model_source_store()
     if args.command == 'logout':
-        revoked = logout(name)
+        revoked = logout(name, store=store)
         print('已本地退出。', '远端撤销成功。' if revoked else '未确认远端撤销，请在 ChatGPT 设置中检查。')
         return
     if args.command == 'login':
         print('授权后，所选 ChatGPT 模型及其后台请求会使用该工作区的套餐或额度。', USAGE)
-        login(name, args.consent)
+        login(name, args.consent, store=store)
         print('身份验证成功。', _load(path).get('email', ''))
-    models = sync_models(name, get_default_model_source_store())
+    models = sync_models(name, store)
     print('请刷新 Nyaliv3 页面选择模型：')
     for model in models:
         print(model['display_name'], model['api_model'])

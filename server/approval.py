@@ -29,6 +29,7 @@ from typing import Any
 import requests
 
 from client import api_model_for, endpoint_for, model_config, responses_endpoint_for
+from model_proxy import proxy_errors, proxy_kwargs
 from observability import bind, emit, network_call
 
 # 单次审批请求超时（秒）：审批发生在对话流中途，必须快速给出结论
@@ -184,13 +185,15 @@ def _responses_text(body: dict) -> str:
     return ''.join(parts)
 
 
-def _post(url: str, headers: dict[str, str], payload: dict[str, Any]) -> requests.Response:
-    return network_call('approval.review', requests.post,
-        url,
-        data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
-        headers=headers,
-        timeout=REQUEST_TIMEOUT,
-    )
+def _post(url: str, headers: dict[str, str], payload: dict[str, Any], *, cfg: dict) -> requests.Response:
+    with proxy_errors(cfg):
+        return network_call('approval.review', requests.post,
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+            headers=headers,
+            timeout=REQUEST_TIMEOUT,
+            **proxy_kwargs(cfg),
+        )
 
 
 def _observe_review(review):
@@ -265,10 +268,10 @@ def review_permission(
         except Exception as exc:
             raise ApprovalError('ChatGPT 审批未完成，请人工确认') from exc
     if responses:
-        url, headers = responses_endpoint_for(model)
+        url, headers = responses_endpoint_for(model, cfg=cfg)
         headers = {**headers, 'Accept': 'application/json'}
         base: dict[str, Any] = {
-            'model': api_model_for(model),
+            'model': api_model_for(model, cfg=cfg),
             'input': messages,
             'stream': False,
             'store': False,
@@ -284,9 +287,9 @@ def review_permission(
             {**base, 'text': {'format': {'type': 'json_object'}}},
         ]
     else:
-        url, headers = endpoint_for(model)
+        url, headers = endpoint_for(model, cfg=cfg)
         base = {
-            'model': api_model_for(model),
+            'model': api_model_for(model, cfg=cfg),
             'messages': messages,
             'stream': False,
             'temperature': 0,
@@ -301,7 +304,7 @@ def review_permission(
         if attempt:
             emit('approval.format.fallback', reason='schema_rejected', status='json_object')
         try:
-            resp = _post(url, headers, payload)
+            resp = _post(url, headers, payload, cfg=cfg)
         except requests.RequestException as exc:
             raise ApprovalError(f'审批模型请求失败：{type(exc).__name__}: {exc}') from exc
         if resp.status_code == 200:
@@ -314,6 +317,8 @@ def review_permission(
             except (ValueError, KeyError, IndexError, TypeError) as exc:
                 raise ApprovalError(f'审批模型响应格式异常：{exc}') from exc
             return _parse_decision(content if isinstance(content, str) else str(content))
+        if resp.status_code == 407 and proxy_kwargs(cfg):
+            raise ApprovalError('审批模型调用失败（HTTP 407：代理认证失败）')
         last_error = f'HTTP {resp.status_code}: {resp.text[:200]}'
         if resp.status_code not in (400, 404, 415, 422):
             # 非「格式不支持」类错误（如 401/429/5xx）重试也无意义

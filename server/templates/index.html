@@ -733,6 +733,21 @@
             <p>仅供个人本机使用。所选模型和后台任务将使用该工作区的套餐或额度。
               <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">管理用量</a></p>
             <label>账号别名 <input id="planProfile" value="personal" maxlength="32" autocomplete="off"></label>
+            <label class="source-field">
+              <span>登录网络模式</span>
+              <select id="planProxyMode" aria-describedby="planProxyHint">
+                <option value="">沿用账号设置（首次跟随环境）</option>
+                <option value="system">跟随环境</option>
+                <option value="direct">强制直连</option>
+                <option value="custom">指定代理</option>
+              </select>
+            </label>
+            <label class="source-field" id="planProxyUrlField" hidden>
+              <span>代理 URL <small>支持 http、https、socks5、socks5h</small></span>
+              <input id="planProxyUrl" type="password" maxlength="2048" autocomplete="new-password" spellcheck="false"
+                     placeholder="http://127.0.0.1:7890" disabled>
+            </label>
+            <p id="planProxyHint">仅登录时提交，成功后保存到该账号。系统浏览器自行联网。</p>
             <label><input id="planConsent" type="checkbox"> 重新申请套餐权限</label>
             <div>
               <button type="button" class="source-mode-back" data-plan="login">Continue with ChatGPT</button>
@@ -756,8 +771,8 @@
             <button type="button" class="source-mode-back" id="sourceNewMode" hidden>返回新建连接源</button>
           </div>
 
-          <div class="source-shared-fields" id="sourceCreateFields">
-            <div class="source-form-grid">
+          <div class="source-shared-fields source-form-grid" id="sourceCreateFields">
+            <div class="source-form-grid source-field-wide" id="sourceConnectionFields">
               <label class="source-field">
                 <span>连接名称</span>
                 <input name="name" maxlength="120" required placeholder="例如：OpenAI 主连接" autocomplete="off">
@@ -779,10 +794,23 @@
                 <input name="api_key" type="password" maxlength="8192" autocomplete="new-password"
                        placeholder="sk-…">
               </label>
+              <label class="source-clear-key source-field-wide" id="sourceClearKeyField" hidden>
+                <input type="checkbox" name="clear_api_key">
+                <span>清空已保存的 API Key（勾选后将以空凭据请求上游）</span>
+              </label>
             </div>
-            <label class="source-clear-key" id="sourceClearKeyField" hidden>
-              <input type="checkbox" name="clear_api_key">
-              <span>清空已保存的 API Key（勾选后将以空凭据请求上游）</span>
+            <label class="source-field source-field-wide">
+              <span>网络模式 <small id="sourceProxyHint">跟随环境时使用服务端的代理环境变量</small></span>
+              <select id="sourceProxyMode" name="proxy_mode" aria-describedby="sourceProxyHint">
+                <option value="system">跟随环境</option>
+                <option value="direct">强制直连</option>
+                <option value="custom">指定代理</option>
+              </select>
+            </label>
+            <label class="source-field source-field-wide" id="sourceProxyUrlField" hidden>
+              <span>代理 URL <small>支持 http、https、socks5、socks5h；保存后不再回显</small></span>
+              <input id="sourceProxyUrl" name="proxy_url" type="password" maxlength="2048" autocomplete="new-password" spellcheck="false"
+                     aria-describedby="sourceProxyHint" placeholder="http://127.0.0.1:7890" disabled>
             </label>
           </div>
 
@@ -1174,7 +1202,7 @@
   <script src="{{ url_for('web.static', filename='js/wb/tool-output.js') }}?v=1" defer></script>
   <script src="{{ url_for('web.static', filename='js/fonts.js') }}?v=1" defer></script>
   <script src="{{ url_for('web.static', filename='js/personalization.js') }}?v=10" defer></script>
-  <script src="{{ url_for('web.static', filename='js/app.js') }}?v=88" defer></script>
+  <script src="{{ url_for('web.static', filename='js/app.js') }}?v=89" defer></script>
   <script src="{{ url_for('web.static', filename='js/mobile.js') }}?v=6" defer></script>
 </body>
 </html>

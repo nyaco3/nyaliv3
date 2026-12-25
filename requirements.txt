@@ -10,7 +10,7 @@ filelock>=3.16,<4
 qrcode>=8,<9
 
 # HTTP client and terminal output
-requests>=2.31,<3
+requests[socks]>=2.31,<3
 colorama>=0.4.6,<1
 
 # Image replay downscaling (read_image history); falls back to originals if missing

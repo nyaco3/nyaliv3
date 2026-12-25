@@ -1,6 +1,6 @@
 """用户可管理的连接源与模型存储。
 
-运行时配置使用 SQLite v7 两级结构：``model_connections`` 保存上游连接与凭据，
+运行时配置使用 SQLite v9 两级结构：``model_connections`` 保存上游连接、代理与凭据，
 ``models`` 保存模型及多模态能力。公开序列化保持旧版扁平模型契约，API Key 永不回显。
 每次查询使用独立连接，适配 Flask 多线程与 CLI；WAL + busy_timeout 降低读写争用。
 """
@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
+from model_proxy import normalize_proxy
 from observability import emit
 
 # 协议后缀：endpoint 现在只保存基础地址，完整请求地址由 api_type 推导。
@@ -32,7 +33,7 @@ VALID_REASONING_PROFILES = frozenset({'none', 'deepseek', 'openai'})
 MODEL_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$')
 PRICE_KEYS = ('hit', 'miss', 'out', 'write')
 ZERO_PRICE = {key: 0.0 for key in PRICE_KEYS}
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 INPUT_CAPABILITIES = ('supports_file_api', 'supports_audio', 'supports_video')
 MAX_BATCH_MODELS = 50
 MAX_OUTPUT_TOKENS_LIMIT = 1_000_000
@@ -73,6 +74,13 @@ def models_endpoint(endpoint: str) -> str:
 
 class ModelSourceError(ValueError):
     """模型或连接源字段、状态不合法。"""
+
+
+def validate_proxy(fields, saved=None):
+    try:
+        return normalize_proxy(fields, saved)
+    except ValueError as exc:
+        raise ModelSourceError(str(exc)) from None
 
 
 class ModelSourceExistsError(ModelSourceError):
@@ -467,13 +475,13 @@ class ModelSourceStore:
             conn = self._connect()
             try:
                 conn.execute('PRAGMA journal_mode=WAL')
+                conn.execute('BEGIN IMMEDIATE')
                 table_names = {
                     row['name'] for row in conn.execute('''
                         SELECT name FROM sqlite_master
                         WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
                     ''').fetchall()
                 }
-                conn.execute('BEGIN IMMEDIATE')
                 if not table_names:
                     self._create_v3_tables(conn)
                 elif table_names == {'model_sources'}:
@@ -492,6 +500,12 @@ class ModelSourceStore:
                 if 'cache_key_override' not in {r['name'] for r in conn.execute('PRAGMA table_info(model_connections)')}:
                     conn.execute('''ALTER TABLE model_connections ADD COLUMN
                         cache_key_override INTEGER NOT NULL DEFAULT 0 CHECK(cache_key_override IN (0,1))''')
+                columns = {r['name'] for r in conn.execute('PRAGMA table_info(model_connections)')}
+                if 'proxy_mode' not in columns:
+                    conn.execute('''ALTER TABLE model_connections ADD COLUMN proxy_mode TEXT
+                        NOT NULL DEFAULT 'system' CHECK(proxy_mode IN ('system','direct','custom'))''')
+                if 'proxy_url' not in columns:
+                    conn.execute("ALTER TABLE model_connections ADD COLUMN proxy_url TEXT NOT NULL DEFAULT ''")
                 # 每次启动都规整 endpoint（去协议后缀），幂等。
                 # 仅规范存储形式，不是上游有效变更，不轮换 reasoning_revision。
                 self._normalize_endpoints(conn)
@@ -697,6 +711,7 @@ class ModelSourceStore:
             'endpoint': row['endpoint'],
             'api_type': row['api_type'],
             'api_key': row['api_key'],
+            'proxy_mode': row['proxy_mode'], 'proxy_url': row['proxy_url'],
             'context': int(row['context']),
             'supports_vision': bool(row['supports_vision']),
             'supports_image_generation': bool(row['supports_image_generation']),
@@ -752,6 +767,7 @@ class ModelSourceStore:
             'api_type': source['api_type'],
             'cache_key_override': bool(source.get('cache_key_override', False)),
             'has_api_key': bool(source.get('api_key')),
+            'proxy_mode': source['proxy_mode'],
             'created_at': source['created_at'],
             'updated_at': source['updated_at'],
             'models': [ModelSourceStore.public(model) for model in source['models']],
@@ -761,7 +777,8 @@ class ModelSourceStore:
     def _model_select(where: str = '') -> str:
         return f'''
             SELECT m.*, c.id AS source_id, c.name AS source_name,
-                   c.provider, c.endpoint, c.api_type, c.api_key, c.reasoning_revision, c.cache_key_override
+                   c.provider, c.endpoint, c.api_type, c.api_key, c.reasoning_revision,
+                   c.cache_key_override, c.proxy_mode, c.proxy_url
             FROM models AS m
             JOIN model_connections AS c ON c.id = m.connection_id
             {where}
@@ -836,6 +853,8 @@ class ModelSourceStore:
     @_observe_change
     def create(self, source: dict[str, Any], *, migration: bool = False) -> dict[str, Any]:
         """兼容旧扁平创建；精确复用相同 endpoint/api_type/api_key/provider 连接。"""
+        if 'proxy_mode' in source or 'proxy_url' in source:
+            raise ModelSourceError('请通过连接源接口配置代理')
         item = self.validate(source, migration=migration)
         now = time.time()
         conn = self._connect()
@@ -890,6 +909,7 @@ class ModelSourceStore:
             'endpoint': row['endpoint'],
             'api_type': row['api_type'],
             'api_key': row['api_key'],
+            'proxy_mode': row['proxy_mode'], 'proxy_url': row['proxy_url'],
             'reasoning_revision': row['reasoning_revision'],
             'cache_key_override': bool(row['cache_key_override']),
             'created_at': float(row['created_at']),
@@ -897,6 +917,32 @@ class ModelSourceStore:
             'models': models_by_source.get(int(row['id']), []),
         } for row in connection_rows]
         return [self.public_source(source) for source in sources] if public else sources
+
+    def chatgpt_proxy(self, provider: str) -> dict:
+        """按完整注册标识查询，不能只按别名继承已失效注册的代理。"""
+        with self._connect() as conn:
+            row = conn.execute('SELECT proxy_mode, proxy_url FROM model_connections WHERE provider=?',
+                               (provider,)).fetchone()
+        return dict(row) if row else validate_proxy({})
+
+    def save_chatgpt_proxy(self, name: str, provider: str, proxy: dict) -> None:
+        """授权成功即保存网络策略，即使首次目录同步失败，重试也不会意外直连。"""
+        from chatgpt_oauth import RESOURCE
+        if not provider.startswith(f'chatgpt:{name}:'):
+            raise ModelSourceError('无效的 ChatGPT 连接')
+        cfg = validate_proxy(proxy)
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute('''
+                INSERT INTO model_connections
+                (name, endpoint, api_type, provider, reasoning_revision, created_at, updated_at,
+                 proxy_mode, proxy_url)
+                VALUES (?, ?, 'responses', ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(endpoint, api_type, api_key, provider) DO UPDATE SET
+                    proxy_mode=excluded.proxy_mode, proxy_url=excluded.proxy_url,
+                    updated_at=excluded.updated_at
+            ''', ('ChatGPT · ' + name, RESOURCE, provider, uuid.uuid4().hex, now, now,
+                  cfg['proxy_mode'], cfg['proxy_url']))
 
     @_observe_change
     def sync_chatgpt(self, name: str, provider: str, models: list[dict]) -> None:
@@ -933,6 +979,7 @@ class ModelSourceStore:
         # 避免伪造 local 等内部类别改变 prompt cache 等运行时分支。
         connection_input['provider'] = 'custom'
         connection = self._validate_connection(connection_input, require_name=True)
+        proxy = validate_proxy(source)
         items = self._validate_batch(source.get('models'), api_type=connection['api_type'])
         now = time.time()
         conn = self._connect()
@@ -949,11 +996,13 @@ class ModelSourceStore:
                 raise ModelSourceExistsError('相同连接配置的连接源已存在')
             cursor = conn.execute('''
                 INSERT INTO model_connections (
-                    name, endpoint, api_type, api_key, provider, created_at, updated_at, cache_key_override
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    name, endpoint, api_type, api_key, provider, created_at, updated_at, cache_key_override,
+                    proxy_mode, proxy_url
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 connection['name'], connection['endpoint'], connection['api_type'],
                 connection['api_key'], connection['provider'], now, now, connection['cache_key_override'],
+                proxy['proxy_mode'], proxy['proxy_url'],
             ))
             connection_id = int(cursor.lastrowid)
             for item in items:
@@ -1004,7 +1053,7 @@ class ModelSourceStore:
 
     @_observe_change
     def update_source(self, source_id: int, patch: Any) -> dict[str, Any]:
-        """部分更新连接源；ChatGPT 托管连接只能单独修改 cache_key_override。
+        """部分更新连接源；ChatGPT 托管连接只允许修改缓存键偏好与网络。
 
         ``api_key`` 缺省或为空表示保持原 Key；仅 ``clear_api_key=True`` 才清空。
         协议切换时同步刷新模型的默认 reasoning_profile（保留内置 deepseek 档）。
@@ -1020,8 +1069,10 @@ class ModelSourceStore:
             ).fetchone()
             if row is None:
                 raise UnknownModelSourceError(f'连接源不存在：{source_id}')
-            if row['provider'].startswith('chatgpt:') and set(patch) != {'cache_key_override'}:
+            if row['provider'].startswith('chatgpt:') and (
+                    not patch or set(patch) - {'cache_key_override', 'proxy_mode', 'proxy_url'}):
                 raise ModelSourceError('ChatGPT 连接由本机 chatgpt_oauth 管理')
+            proxy = validate_proxy(patch, dict(row))
             current = {
                 'name': row['name'],
                 'endpoint': row['endpoint'],
@@ -1083,11 +1134,12 @@ class ModelSourceStore:
             conn.execute('''
                 UPDATE model_connections
                 SET name = ?, endpoint = ?, api_type = ?, api_key = ?, updated_at = ?,
-                    reasoning_revision = ?, cache_key_override = ?
+                    reasoning_revision = ?, cache_key_override = ?, proxy_mode = ?, proxy_url = ?
                 WHERE id = ?
             ''', (
                 connection['name'], connection['endpoint'], connection['api_type'],
-                connection['api_key'], now, revision, connection['cache_key_override'], source_id,
+                connection['api_key'], now, revision, connection['cache_key_override'],
+                proxy['proxy_mode'], proxy['proxy_url'], source_id,
             ))
             conn.commit()
         except sqlite3.IntegrityError as exc:
@@ -1244,7 +1296,8 @@ def use_model_source_store(store: ModelSourceStore) -> Iterator[ModelSourceStore
         _context_store.reset(token)
 
 
-def get_default_model_source_store() -> ModelSourceStore:
+def get_bound_model_source_store() -> ModelSourceStore | None:
+    """只获取已绑定的仓库；单独调用凭据工具不能隐式创建或迁移项目库。"""
     contextual = _context_store.get()
     if contextual is not None:
         return contextual
@@ -1255,7 +1308,14 @@ def get_default_model_source_store() -> ModelSourceStore:
             return current_app.config['MODEL_SOURCE_STORE']
     except (ImportError, RuntimeError):
         pass
+    return _default_store
+
+
+def get_default_model_source_store() -> ModelSourceStore:
     global _default_store
+    bound = get_bound_model_source_store()
+    if bound is not None:
+        return bound
     if _default_store is None:
         with _default_store_lock:
             if _default_store is None:

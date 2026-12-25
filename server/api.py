@@ -76,7 +76,9 @@ import re
 import requests
 
 from media_files import audio_prefix, video_enabled
+from model_proxy import proxy_kwargs, proxy_errors
 from model_sources import (
+    validate_proxy,
     MODEL_ID_RE,
     ModelSourceError,
     ModelSourceExistsError,
@@ -356,10 +358,12 @@ def manage_chatgpt():
     try:
         _plan_cancel.clear()
         if action == 'logout':
-            revoked = logout(name)
+            revoked = logout(name, store=current_app.config['MODEL_SOURCE_STORE'])
             return jsonify(message='已退出并撤销授权' if revoked else '已本地退出，请在 ChatGPT 设置中检查远端授权')
         if action == 'login':
-            login(name, consent=data.get('consent') is True, cancel=_plan_cancel)
+            proxy = {k: data[k] for k in ('proxy_mode', 'proxy_url') if k in data}
+            login(name, consent=data.get('consent') is True, cancel=_plan_cancel,
+                  proxy=proxy, store=current_app.config['MODEL_SOURCE_STORE'])
         models = sync_models(name, current_app.config['MODEL_SOURCE_STORE'])
         return jsonify(message=f'{name} 已同步 {len(models)} 个模型，请在模型选择器中选择。')
     except (OAuthError, ModelSourceError) as exc:
@@ -443,6 +447,7 @@ def fetch_remote_models():
     if not isinstance(data, dict):
         return jsonify({'error': '请求体必须是 JSON 对象'}), 400
     store = current_app.config['MODEL_SOURCE_STORE']
+    source = None
     source_id = data.get('source_id')
     if source_id is not None:
         if isinstance(source_id, bool) or not isinstance(source_id, int):
@@ -461,6 +466,7 @@ def fetch_remote_models():
     else:
         endpoint, api_key = data.get('endpoint'), data.get('api_key') or ''
     try:
+        proxy = validate_proxy(data, source)
         endpoint = store._validate_connection(
             {'endpoint': endpoint, 'api_type': 'completion', 'api_key': api_key,
              'provider': 'custom'},
@@ -473,9 +479,13 @@ def fetch_remote_models():
     if api_key:
         headers['Authorization'] = 'Bearer ' + api_key
     try:
-        resp = network_call('model.list', requests.get, url, headers=headers, timeout=(10, 30))
+        with proxy_errors(proxy):
+            resp = network_call('model.list', requests.get, url, headers=headers, timeout=(10, 30),
+                                **proxy_kwargs(proxy))
     except requests.RequestException as exc:
-        return jsonify({'error': f'请求 {url} 失败：{type(exc).__name__}: {exc}'}), 502
+        return jsonify({'error': f'请求模型列表失败：{type(exc).__name__}，请检查网络及代理设置'}), 502
+    if resp.status_code == 407:
+        return jsonify({'error': '代理认证失败（HTTP 407）'}), 502
     if resp.status_code != 200:
         return jsonify({
             'error': f'上游返回 HTTP {resp.status_code}：{resp.text[:300]}',
@@ -532,7 +542,7 @@ def add_source_models(source_id: int):
 
 @bp.patch('/model-sources/<int:source_id>')
 def update_model_source(source_id: int):
-    """部分更新连接源：name/endpoint/api_type/api_key；provider 不可改。
+    """部分更新连接源及网络策略；provider 不可改，proxy_url 永不回显。
 
     ``api_key`` 留空表示保持原 Key；``clear_api_key: true`` 才清空已保存凭据。
     """
