@@ -33,7 +33,7 @@ DEFAULT_EXCLUDES = [
     'tests/*', 'docs/*', 'requirements-test.txt', 'server/static/fonts/*',
     # 运行期私有数据与本机配置
     '.nyaliv3/*', '.*v3/*', 'tools/user_memory/data/*',
-    'config.py', 'server/config.py', '.env', '.env.*',
+    'config.py', 'server/config.py', '.env', '.env.*', 'start-local.bat', 'start-local.sh',
     'config/*', 'roles/*', '.assets.lock', '*/.assets.lock',
     'user-assets/*', '.user-assets-state/*',
     '*.db', '*.db-*', '*.sqlite', '*.sqlite-*', '*.sqlite3', '*.sqlite3-*',
