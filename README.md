@@ -54,6 +54,36 @@ python3 -m venv .venv
 
 **不要把本地模式通过代理或端口转发分享出去。** 在手机或其他电脑上使用，请按[部署指南](docs/operations.md)配置认证和 HTTPS。
 
+### 可选工具：浏览器与文本搜索
+
+只用浏览器打开工作台不需要额外安装。要让 Agent 操作网页或搜索文件内容，请在**运行服务的机器上**按需安装以下依赖。
+
+**浏览器工具（`browser_*`）** 需要 Playwright 和 Chromium。用启动服务的账号，在项目根目录执行：
+
+**Windows · PowerShell**
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-browser.txt
+.\.venv\Scripts\python.exe -m playwright install chromium
+```
+
+**macOS / Linux**
+
+```sh
+.venv/bin/python -m pip install -r requirements-browser.txt
+.venv/bin/python -m playwright install chromium
+```
+
+**文本搜索工具（`grep`）** 需要 ripgrep，按系统选择一条安装命令：
+
+| 系统 | 安装命令 |
+| --- | --- |
+| Windows（WinGet） | `winget install --id BurntSushi.ripgrep.MSVC -e` |
+| macOS（Homebrew） | `brew install ripgrep` |
+| Debian / Ubuntu | `sudo apt install ripgrep` |
+
+在启动服务的终端运行 `rg --version`，应能看到版本号。如果安装时更新了 `PATH`，请重新打开终端并从新终端启动服务。
+
 ## 第一次对话
 
 1. **连接模型。** 打开左下角「设置 → 模型源管理」。按提供商文档选 `Responses` 或 `Chat Completions`，填写 Endpoint 和所需的 API Key，添加并保存模型卡片。也可在符合授权条件的个人电脑上使用 [ChatGPT 套餐登录](ChatGPT-OAuth.md)。[逐项填写示例](docs/workbench.md#配置模型源)
