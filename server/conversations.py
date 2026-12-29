@@ -45,7 +45,7 @@ from client import LEGACY_EFFORT_ALIASES
 
 from .db import (
     Conversation, ConversationGroup, ConversationState, HistoryChange, Message, RecentCwd, db,
-    StorageTransaction, storage_event, storage_init,
+    DEFAULT_REASONING_DEADLINE, StorageTransaction, storage_event, storage_init,
 )
 from .subagent import SUBAGENT_RESUME_NAMESPACE
 from .pricing import compute_cost_known
@@ -389,7 +389,7 @@ def _ensure_message_indexes(engine) -> None:
 
 
 def _ensure_sampling_columns(engine) -> None:
-    """轻量迁移：补会话 temperature / top_p / service_tier（NULL = 默认，不下发）。"""
+    """轻量迁移：补会话采样参数、推理时限及标题状态。"""
     with engine.connect() as conn:
         cols = {row[1] for row in conn.execute(text('PRAGMA table_info(conversations)'))}
     with engine.begin() as conn:
@@ -399,6 +399,10 @@ def _ensure_sampling_columns(engine) -> None:
             conn.execute(text('ALTER TABLE conversations ADD COLUMN top_p FLOAT'))
         if 'service_tier' not in cols:
             conn.execute(text('ALTER TABLE conversations ADD COLUMN service_tier VARCHAR(16)'))
+        if 'reasoning_deadline' not in cols:
+            conn.execute(text(
+                "ALTER TABLE conversations ADD COLUMN reasoning_deadline VARCHAR(64) NOT NULL DEFAULT '24h'"
+            ))
         if 'title_state' not in cols:
             conn.execute(text("ALTER TABLE conversations ADD COLUMN title_state VARCHAR(16) NOT NULL DEFAULT 'manual'"))
 
@@ -415,10 +419,7 @@ def _ensure_history_revision_column(engine) -> None:
 
 
 def _normalize_legacy_efforts(engine) -> None:
-    """轻量迁移（幂等）：旧五档键 fast / turbo 改写为新档位键 none / low。
-
-    high / max / ultra 与新键同名，保持原值；``max`` 在新体系中即原生 max 档。
-    """
+    """幂等迁移：按客户端别名表将旧档位（含 ultra）改写为当前档位。"""
     with engine.begin() as conn:
         for old, new in LEGACY_EFFORT_ALIASES.items():
             conn.execute(
@@ -495,7 +496,7 @@ class ConversationStore:
     """
 
     _SETTING_FIELDS = frozenset({'title', 'model', 'effort', 'thinking', 'cwd'})
-    _SAMPLING_FIELDS = frozenset({'temperature', 'top_p', 'service_tier'})
+    _SAMPLING_FIELDS = frozenset({'temperature', 'top_p', 'service_tier', 'reasoning_deadline'})
 
     @storage_init('conversations')
     def __init__(self, path: str | os.PathLike | None = None) -> None:
@@ -624,6 +625,7 @@ class ConversationStore:
             'temperature': conv.temperature,
             'top_p': conv.top_p,
             'service_tier': conv.service_tier,
+            'reasoning_deadline': conv.reasoning_deadline,
             'history_revision': conv.history_revision,
             'created_at': conv.created_at,
             'updated_at': conv.updated_at,
@@ -681,6 +683,7 @@ class ConversationStore:
             'model': conv.model,
             'effort': conv.effort,
             'thinking': bool(conv.thinking),
+            'reasoning_deadline': conv.reasoning_deadline,
             'history_revision': conv.history_revision,
             'created_at': conv.created_at,
             'updated_at': conv.updated_at,
@@ -1010,8 +1013,8 @@ class ConversationStore:
         stmt = select(
             Conversation.id, Conversation.role, Conversation.model, Conversation.effort,
             Conversation.thinking, Conversation.cwd, Conversation.temperature,
-            Conversation.top_p, Conversation.service_tier, Conversation.history_revision,
-            target_role.label('target_role'),
+            Conversation.top_p, Conversation.service_tier, Conversation.reasoning_deadline,
+            Conversation.history_revision, target_role.label('target_role'),
         ).where(Conversation.id == cid)
         with StorageTransaction('history_head', cid), self._Session() as s:
             row = s.execute(stmt).mappings().one_or_none()
@@ -1024,15 +1027,10 @@ class ConversationStore:
             return s.get(Conversation, cid) is not None
 
     def get_sampling(self, cid: str) -> dict[str, float | str | None]:
-        """读取会话 temperature / top_p / service_tier（NULL = 默认）；会话不存在返回空值。"""
+        """逐轮读取主对话的采样参数和推理时限；会话不存在时各项返回 None。"""
         with StorageTransaction('get_sampling', cid), self._Session() as s:
             conv = s.get(Conversation, cid)
-            if conv is None:
-                return {'temperature': None, 'top_p': None, 'service_tier': None}
-            return {
-                'temperature': conv.temperature, 'top_p': conv.top_p,
-                'service_tier': conv.service_tier,
-            }
+            return {key: getattr(conv, key) if conv is not None else None for key in self._SAMPLING_FIELDS}
 
     def list_recent_cwds(self, limit: int = RECENT_CWD_LIMIT) -> list[str]:
         """返回存在的最近工作目录，按最近使用倒序。
@@ -1227,12 +1225,14 @@ class ConversationStore:
         temperature: float | None = None,
         top_p: float | None = None,
         service_tier: str | None = None,
+        reasoning_deadline: str | None = None,
     ) -> dict[str, Any]:
         """新建一个空会话。
 
         Args:
             temperature / top_p: 采样参数；None = 默认（不下发）。
             service_tier: priority 开启 Fast；None = 默认（不下发）。
+            reasoning_deadline: 推理时限；未设置时为 24h。
             cwd: 会话工作目录（工具默认执行目录）；空字符串表示未设置，
                 引擎回退为进程当前目录 os.getcwd()。
             group_id: 所属分组 id；None / 空串 / 不存在的分组均落入「未分组」。
@@ -1251,6 +1251,7 @@ class ConversationStore:
             temperature=temperature,
             top_p=top_p,
             service_tier=service_tier,
+            reasoning_deadline=reasoning_deadline or DEFAULT_REASONING_DEADLINE,
             created_at=now,
             updated_at=now,
         )
@@ -1286,7 +1287,9 @@ class ConversationStore:
                 changed = True
             for key, value in fields.items():
                 if key in self._SAMPLING_FIELDS:
-                    # 采样参数允许显式写回 None（= 恢复默认），其余字段 None 表示不修改
+                    # 采样参数允许显式恢复默认，其余字段 None 表示不修改。
+                    if key == 'reasoning_deadline':
+                        value = value or DEFAULT_REASONING_DEADLINE
                     if getattr(conv, key) != value:
                         setattr(conv, key, value)
                         changed = True
@@ -1364,6 +1367,7 @@ class ConversationStore:
                 temperature=source.temperature,
                 top_p=source.top_p,
                 service_tier=source.service_tier,
+                reasoning_deadline=source.reasoning_deadline,
                 created_at=now,
                 updated_at=now,
             )

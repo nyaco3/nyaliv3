@@ -143,10 +143,10 @@
     { key: "high", name: "星野", full: "星野 · high" },
     { key: "xhigh", name: "银河", full: "银河 · xhigh" },
     { key: "max", name: "极光", full: "极光 · max" },
-    { key: "ultra", name: "星穹", full: "星穹 · 深度推理" },
+    { key: "persistent", name: "星穹", full: "星穹 · persistent" },
   ];
   const EFFORT_THEME_NAMES = {
-    dark: ["Non", "Min", "Low", "Med", "Hi", "Ex", "Max", "Ultra"],
+    dark: ["Non", "Min", "Low", "Med", "Hi", "Ex", "Max", "Persistent"],
     prism: ["Easy", "Basic", "Advanced", "Expert", "Master", "Re: Master", "Strong", "UTAGE"],
   };
   function effortName(i) {
@@ -157,9 +157,13 @@
     const s = EFFORT_STEPS[i - 1];
     return effortName(i) + s.full.slice(s.name.length);
   }
+  function storedEffort(key) {
+    return key === "ultra" ? "max" : key;
+  }
   function subagentEffortName(key, chip = false) {
+    key = storedEffort(key);
     const index = EFFORT_STEPS.findIndex((step) => step.key === key);
-    if (index >= 0 && (EFFORT_THEME_NAMES[document.documentElement.dataset.theme] || key === "ultra")) {
+    if (index >= 0 && (EFFORT_THEME_NAMES[document.documentElement.dataset.theme] || key === "persistent")) {
       return effortName(index + 1);
     }
     return chip && key === "none" ? "不思考" : key;
@@ -194,9 +198,11 @@
       clearTimeout(closeTimer);
       cancelAnimationFrame(openFrame);
       pop.hidden = false;
-      openFrame = requestAnimationFrame(() => pop.classList.add("show"));
       btn.setAttribute("aria-expanded", "true");
-      focusTarget.focus();
+      openFrame = requestAnimationFrame(() => {
+        pop.classList.add("show");
+        focusTarget.focus();
+      });
       return true;
     }
 
@@ -230,12 +236,12 @@
     const nameEl = $("#effortName");
     const popName = $("#effortPopName");
     const stops = pop.querySelectorAll(".effort-stops span");
-    const warn = $("#effortWarn");
+    const deadline = $("#reasoningDeadline");
     const listeners = { input: [], change: [] };
     let step = 1; // 与原生 select 默认选中第一项（none）一致
 
     function info(i) { return EFFORT_STEPS[i - 1]; }
-
+    function normalizeDeadline(value) { return value?.trim() || deadline.defaultValue; }
     function render() {
       const full = effortFull(step);
       btn.dataset.step = String(step);
@@ -243,7 +249,7 @@
       nameEl.textContent = effortName(step);
       popName.textContent = full;
       stops.forEach((stop, i) => { stop.textContent = effortName(i + 1); });
-      warn.textContent = effortName(8) + " 适合需要更深入推理的复杂任务，可能增加响应时间和费用。";
+      deadline.parentElement.hidden = info(step).key !== "persistent";
       const fastOn = !!(els.fastSel && els.fastSel.value === "priority");
       btn.setAttribute("aria-label", "思考强度：" + full + (fastOn ? "，GPT Fast 已开启" : ""));
       slider.setAttribute("aria-label", "思考强度：" + effortName(1) + "最浅，" + effortName(8) + "最深");
@@ -269,20 +275,36 @@
       emit("change");
     });
 
+    deadline.addEventListener("input", () => emit("input"));
+    deadline.addEventListener("change", () => {
+      deadline.value = normalizeDeadline(deadline.value);
+      emit("change");
+    });
+    deadline.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" || WB.slash.isComposing(e)) return;
+      e.preventDefault();
+      slider.focus();
+    });
     window.addEventListener("nyali:personalization", render);
     render();
 
     return {
+      get deadline() { return normalizeDeadline(deadline.value); },
+      set deadline(value) { deadline.value = normalizeDeadline(value); },
       get value() { return info(step).key; },
       set value(v) {
-        const idx = EFFORT_INDEX[EFFORT_LEGACY[v] || v];
+        const idx = EFFORT_INDEX[EFFORT_LEGACY[v] || storedEffort(v)];
         if (!idx) return;
         step = idx;
         slider.value = String(idx);
         render();
       },
       /* 斜杠命令 /effort：打开弹层，或按用户指定档位设置（与拖动滑杆同样触发保存）。 */
-      open() { return popover.open(); },
+      open() {
+        const mobileBtn = $("#mParamsBtn");
+        if (mobileBtn.getClientRects().length) mobileBtn.click();
+        else requestAnimationFrame(popover.open); // 等斜杠菜单的点击冒泡结束，避免被当成外部点击关闭
+      },
       setFromUser(key) {
         const idx = EFFORT_INDEX[EFFORT_LEGACY[key] || key];
         if (!idx || slider.disabled) return false;
@@ -2403,6 +2425,7 @@
     state.navigationSeq += 1;
     state.convId = null;
     state.conv = null;
+    els.effortSel.deadline = null;
     state.role = null;
     state.readOnly = false;
     setHistoryWindow(0, null, null, null);
@@ -2432,7 +2455,7 @@
         ? "这段会话已只读（角色已退役），不能切换模型。"
         : "当前会话正在运行，暂不能切换模型（可查看，运行结束后再选择）。";
     }
-    ["#effortBtn", "#effortSlider"].forEach((selector) => {
+    ["#effortBtn", "#effortSlider", "#reasoningDeadline"].forEach((selector) => {
       const control = $(selector);
       if (control) control.disabled = locked;
     });
@@ -2465,7 +2488,7 @@
     return map[name] || name;
   }
 
-  /* 八档强度 → 是否思考：飘絮(none) 不思考；其余七档（含 ultra）均思考 */
+  /* 八档强度 → 是否思考：仅飘絮(none) 不思考 */
   function effortThinking() {
     const v = els.effortSel.value;
     return v !== "none";
@@ -3844,7 +3867,8 @@
     status: $("#saFormStatus"),
   };
   let saLimits = SA_DEFAULT_LIMITS;
-  let saEfforts = EFFORT_STEPS.map((s) => s.key).filter((key) => key !== "ultra");
+  const nativeEfforts = EFFORT_STEPS.map((s) => s.key).filter((key) => key !== "persistent");
+  let saEfforts = nativeEfforts;
 
   function setSaStatus(message, stateName = "") {
     saUI.status.classList.toggle("is-ok", stateName === "success");
@@ -3907,6 +3931,7 @@
       opt.value = key;
       select.appendChild(opt);
     });
+    selected = storedEffort(selected);
     select.value = selected && saEfforts.includes(selected) ? selected : "";
   }
 
@@ -4010,7 +4035,8 @@
       if (!state.models.length) await loadModels().catch(() => {});
       const data = await sourceRequest("/api/settings/subagent");
       saLimits = (data && data.limits) || SA_DEFAULT_LIMITS;
-      if (data && Array.isArray(data.efforts) && data.efforts.length) saEfforts = data.efforts;
+      saEfforts = Array.isArray(data?.efforts) && data.efforts.length
+        ? data.efforts.filter((key) => nativeEfforts.includes(key)) : nativeEfforts;
       renderSaRows((data && data.models) || []);
       setSaStatus("");
       return data;
@@ -7196,6 +7222,7 @@
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           role: key, model: els.modelSel.value, effort: els.effortSel.value,
+          reasoning_deadline: els.effortSel.deadline,
           thinking: effortThinking(), cwd: cwd || "", group_id: group ? group.id : null, title,
           temperature: els.tempSel.value, top_p: els.topPSel.value,
           service_tier: els.fastSel.value,
@@ -7283,6 +7310,7 @@
     }
     applyCtxLimit(els.modelSel.value); // 上下文上限跟随会话模型（未知/旧模型回退 1M）
     if (conv.effort) els.effortSel.value = conv.effort;
+    els.effortSel.deadline = conv.reasoning_deadline;
     els.tempSel.value = conv.temperature == null ? null : conv.temperature;
     els.topPSel.value = conv.top_p == null ? null : conv.top_p;
     els.fastSel.value = conv.service_tier;
@@ -10947,6 +10975,7 @@
       expected_history_revision: state.historyRevision,
       model: els.modelSel.value,
       effort: els.effortSel.value,
+      reasoning_deadline: els.effortSel.deadline,
       thinking: effortThinking(),
       temperature: els.tempSel.value,
       top_p: els.topPSel.value,
@@ -11623,6 +11652,7 @@
     const epoch = state.epoch;
     const settings = {
       model: els.modelSel.value, effort: els.effortSel.value, thinking: effortThinking(),
+      reasoning_deadline: els.effortSel.deadline,
       temperature: els.tempSel.value, top_p: els.topPSel.value, // null = 恢复默认
       service_tier: els.fastSel.value,
     };

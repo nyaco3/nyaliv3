@@ -625,12 +625,14 @@ def _resume_outcome(seq: MessageSeq, checkpoint: dict, answer: str) -> _RoundOut
     return outcome
 
 
-def _session_sampling(usage: '_UsageRecorder') -> dict | None:
-    """读取会话当前的 temperature / top_p（仅主对话；NULL 项不下发）。
+def _session_sampling(usage: '_UsageRecorder', effort: str) -> dict | None:
+    """采样参数仅主对话使用；继承持续推理的子代理只读取会话时限。
 
     每次真实请求前实时读取，滑杆改动对下一次请求立即生效，且无需写入挂起状态。
     """
-    if usage.scope != SCOPE_MAIN or usage.store is None or not usage.conversation_id:
+    if usage.scope != SCOPE_MAIN and effort != 'persistent':
+        return None
+    if usage.store is None or not usage.conversation_id:
         return None
     getter = getattr(usage.store, 'get_sampling', None)
     if getter is None:
@@ -640,7 +642,11 @@ def _session_sampling(usage: '_UsageRecorder') -> dict | None:
     except Exception:       # noqa: BLE001 —— 采样参数读取失败不应中断对话
         _event('model.sampling.failed', level='WARNING', conversation_id=usage.conversation_id)
         return None
+    if usage.scope != SCOPE_MAIN:
+        values = {'reasoning_deadline': values.get('reasoning_deadline')}
     sampling = {k: v for k, v in values.items() if v is not None}
+    if effort != 'persistent':
+        sampling.pop('reasoning_deadline', None)
     return sampling or None
 
 
@@ -755,6 +761,7 @@ def _stream_model_round(
     cache: dict,
     usage: _UsageRecorder,
     cancel_event: threading.Event | None = None,
+    reasoning_deadline: str | None = None,
 ) -> Generator[dict, None, None]:
     """驱动一个逻辑模型轮，内含最多 ``MAX_RETRIES`` 次自动重试。
 
@@ -820,7 +827,9 @@ def _stream_model_round(
             first_token_at: float | None = None
             completion_tokens: int | None = None
             stream_kwargs: dict[str, Any] = {}
-            sampling = _session_sampling(usage)
+            sampling = _session_sampling(usage, effort)
+            if reasoning_deadline and effort == 'persistent':
+                sampling = {'reasoning_deadline': reasoning_deadline}
             if sampling:
                 stream_kwargs['sampling'] = sampling
             started_at = time.monotonic()
@@ -1339,6 +1348,7 @@ def run_agent(
     cancel_root: bool = True,
     resume_outcome: _RoundOutcome | None = None,
     child_control=None,
+    reasoning_deadline: str | None = None,
 ) -> Generator[dict, None, dict | None]:
     """运行完整的 Agent 循环（含工具调用），逐段产出结果。
 
@@ -1450,6 +1460,7 @@ def run_agent(
                     tools=tools, model=model, effort=effort, thinking=thinking,
                     outcome=outcome, round_no=rounds, cache=cache,
                     usage=usage_recorder, cancel_event=cancel_event,
+                    reasoning_deadline=reasoning_deadline,
                 )
             except RunCancelled:
                 # 取消：保存已经产出的进展，**不**再发起任何请求。

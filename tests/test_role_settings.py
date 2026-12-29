@@ -1,4 +1,8 @@
 """Role settings through the authenticated API with temporary stores only."""
+import sqlite3
+from contextlib import closing
+from unittest.mock import Mock
+
 import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -241,6 +245,94 @@ def test_archive_restore_hides_selection_but_preserves_history(env, migrated):
     assert roles(request, token)[key] == original
     assert key in catalog(request, token)
     assert registry.contains(key)
+
+
+def test_conversation_reasoning_deadline_roundtrip(env):
+    _, request, token, _, store = env
+    url = '/api/conversations'
+    created = request('POST', url, token=token, json={
+        'role': 'test', 'model': 'offline', 'effort': 'persistent',
+        'reasoning_deadline': '  任意 时限  ', 'service_tier': 'priority',
+    }).get_json()['conversation']
+    assert created['effort'] == 'persistent'
+    assert created['reasoning_deadline'] == '任意 时限'
+    cid = created['id']
+    path = f'{url}/{cid}'
+    assert request('GET', url, token=token).get_json()['conversations'][0]['reasoning_deadline'] == '任意 时限'
+    updated = request('PATCH', path, token=token, json={'effort': 'ultra'}).get_json()['conversation']
+    assert updated['effort'] == 'max'
+    assert updated['reasoning_deadline'] == '任意 时限'
+    value = '时' * 64
+    assert request('PATCH', path, token=token, json={'reasoning_deadline': f' {value} '}).status_code == 200
+    assert store.get_sampling(cid)['reasoning_deadline'] == value
+    assert store.get_sampling(cid)['service_tier'] == 'priority'
+    assert store.get_history_head(cid)['reasoning_deadline'] == value
+    store.save_messages(cid, [{'role': 'user', 'content': 'test'}])
+    for suffix in ('', '/history'):
+        assert request('GET', path + suffix, token=token).get_json()['conversation']['reasoning_deadline'] == value
+    branch = request('POST', path + '/branch', token=token, json={'message_index': 0})
+    assert branch.status_code == 201
+    assert branch.get_json()['conversation']['reasoning_deadline'] == value
+
+
+def test_conversation_reasoning_deadline_defaults_and_validation(env):
+    _, request, token, _, store = env
+    url = '/api/conversations'
+    body = {'role': 'test', 'model': 'offline'}
+    created = request('POST', url, token=token, json=body).get_json()['conversation']
+    assert created['reasoning_deadline'] == '24h'
+    cid = created['id']
+    path = f'{url}/{cid}'
+    for reset in (None, '', '  \t'):
+        store.update(cid, reasoning_deadline='3h')
+        response = request('PATCH', path, token=token, json={'reasoning_deadline': reset})
+        assert response.get_json()['conversation']['reasoning_deadline'] == '24h'
+    for invalid in (False, 0, [], 'x' * 65):
+        data = {'reasoning_deadline': invalid}
+        assert request('POST', url, token=token, json={**body, **data}).status_code == 400
+        assert request('PATCH', path, token=token, json=data).status_code == 400
+    assert store.get_sampling(cid)['reasoning_deadline'] == '24h'
+
+
+def test_saved_chat_reasoning_deadline_only_applies_to_accepted_turn(env, monkeypatch):
+    app, request, token, _, store = env
+    cid = store.create('test', 'offline', 'high', True)['id']
+    saved = store.save_messages(cid, [{'role': 'assistant', 'content': 'test'}])
+    runtime = Mock()
+    app.config.update(RUN_MANAGER=runtime, SKILL_CATALOG=None, MAX_ROUNDS=None)
+    monkeypatch.setattr('server.api._chat_events', lambda **kwargs: ())
+    body = {'conversation_id': cid, 'model': 'offline', 'operation': 'regenerate', 'message_index': 0,
+            'expected_history_revision': saved['history_revision'], 'client_turn_id': 'turn',
+            'reasoning_deadline': '  3h  '}
+    runtime.submit.return_value = (None, 'busy')
+    assert request('POST', '/api/chat', token=token, json=body).status_code == 409
+    assert store.get_sampling(cid)['reasoning_deadline'] == '24h'
+    run = Mock(id='run', first_seq=0)
+    runtime.submit.return_value = (run, None)
+    runtime.subscribe.return_value = ()
+    assert request('POST', '/api/chat', token=token, json=body).status_code == 200
+    assert runtime.submit.call_args.kwargs['admit']() is None
+    events = runtime.submit.call_args.args[1]
+    assert list(events(run)) == []
+    assert store.get_sampling(cid)['reasoning_deadline'] == '3h'
+
+
+def test_legacy_conversation_reasoning_deadline_and_ultra(tmp_path):
+    path = tmp_path / 'legacy.sqlite3'
+    with closing(sqlite3.connect(path)) as conn:
+        conn.executescript("""
+            CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT, role TEXT, model TEXT,
+                effort VARCHAR(8), thinking BOOLEAN, created_at FLOAT, updated_at FLOAT);
+            INSERT INTO conversations VALUES ('old', 'Legacy', 'test', 'offline', 'ultra', 1, 1, 1);
+        """)
+    for expected in ('24h', '3h'):
+        store = ConversationStore(path)
+        try:
+            assert store.get('old')['effort'] == 'max'
+            assert store.get_sampling('old')['reasoning_deadline'] == expected
+            store.update('old', reasoning_deadline='3h')
+        finally:
+            store._engine.dispose()
 
 
 def test_role_settings_auth_and_cross_origin_writes(env):

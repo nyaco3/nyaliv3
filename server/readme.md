@@ -519,9 +519,9 @@ POST /api/chat ──提交──▶ RunManager worker ──▶ run_agent()
 
 #### 共用选项与无会话调用
 
-`model` 必填，取值见 `GET /api/models`。`effort` 默认 `high`，可选 `none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `ultra`（兼容旧值 `fast`、`turbo`）；`thinking` 默认 `true`，`none` 强制关闭、`ultra` 强制开启。已保存会话也可传 `temperature`、`top_p`、`service_tier`，随已接受回合更新会话设置。
+`model` 必填，取值见 `GET /api/models`。`effort` 默认 `high`，可选 `none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `persistent`（兼容旧值 `fast`、`turbo`，旧 `ultra` 转为 `max`）；`thinking` 默认 `true`，`none` 强制关闭、`persistent` 强制开启。已保存会话也可传 `temperature`、`top_p`、`service_tier`、`reasoning_deadline`，随已接受回合更新会话设置。
 
-**Ultra（`ultra`）** 鼓励模型把更多思考用在会改变结论的约束、假设和证据上，可能增加响应时间和费用。Responses 请求发送原生 `max`（需上游支持），DeepSeek 风格 Chat Completions 沿用 `xhigh`，两者都附加推理指引；通用 Chat Completions 只附加指引。指引仅用于当前请求，不写入历史，不改变输出上限。普通 `stop` 不会自动续跑，常规工具循环不变。已保存的 `ultra` 设置自动采用新语义。
+**持续推理（`persistent`）**：Responses 请求使用 `reasoning.experimental.persistent.deadline`，不发送 `reasoning.effort`，在顶层 `tools` 添加由上游执行的 `clock`。`reasoning_deadline` 为时限字符串，去除首尾空白后最多 64 字符，空串或 `null` 恢复 `24h`。其他档位保留该设置但不下发。不检查上游支持的时长，不自动续期。DeepSeek 风格 Chat Completions 仍直传 `reasoning_effort`，通用 Chat Completions 不下发强度；均不追加系统提示词。
 
 `follow: true` 令后台 Run 的同一条流跨挂起与恢复，并提供 `run_start` / `run_wait` / `run_end`。默认 `false`，流在挂起时结束，`POST /api/answer` 可另开一条流。
 
@@ -718,7 +718,7 @@ tool(同轮已执行的调用)                    ══  逐字节相同
 ```
 
 - `note` 必填（主模型选择的依据），最长 500 字，内部空白折叠为单行；最多 12 个模型，不可重复；
-- 设置中的 `effort` 可选原生强度档位，`null` 表示继承主代理（包括 `ultra`）。工具调用显式传入的 `effort`（`low` / `medium` / `high` / `xhigh` / `max`）优先于模型预设和继承值；fork 不使用子模型预设，显式改强度可能降低缓存命中率；
+- 设置中的 `effort` 可选原生强度档位，`null` 表示继承主代理（包括 `persistent`）。工具调用显式传入的 `effort`（`low` / `medium` / `high` / `xhigh` / `max`）优先于模型预设和继承值；fork 不使用子模型预设，显式改强度可能降低缓存命中率；
 - `prepare_prompt` 每次请求对设置做一次快照：渲染进主代理 system 的「# 子代理模型」块
   （仅 `enable_subagent=True` 的角色），并作为调用时 `model` 校验的依据；模型源已删除的条目
   自动不展示。`model` 留空 = 沿用主模型，system 中注明这只是最后回退。

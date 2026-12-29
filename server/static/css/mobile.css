@@ -171,6 +171,8 @@ html {
     font-size: 0.82rem;
   }
 
+  .m-params-btn[data-step="8"] { max-width: 8.75rem; }
+
   .m-params-name {
     min-width: 0;
     overflow: hidden;
@@ -467,6 +469,8 @@ html {
     margin-bottom: 0.7rem;
   }
 
+  .controls .effort-deadline input { min-height: 2.5rem; }
+
   .controls .sampling-reset {
     min-height: 2.25rem;
   }
@@ -745,6 +749,8 @@ html {
   :root[data-theme="prism"] .controls {
     background: rgba(255, 255, 255, 0.94);
   }
+
+  :root[data-theme="prism"] #effortPop { width: auto; }
 }
 
 /* 横屏矮视口：抽屉略窄，留出更多遮罩可点区域 */

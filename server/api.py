@@ -982,7 +982,7 @@ def _model_error(model: object, allowlist: list[str] | None) -> str | None:
 # ---- 历史会话（数据库） ----
 
 SAMPLING_RANGES = {'temperature': (0.0, 2.0), 'top_p': (0.0, 1.0)}
-SAMPLING_FIELDS = (*SAMPLING_RANGES, 'service_tier')
+SAMPLING_FIELDS = (*SAMPLING_RANGES, 'service_tier', 'reasoning_deadline')
 
 
 def _sampling_value(data: dict, key: str) -> tuple[bool, float | str | None, str | None]:
@@ -992,6 +992,13 @@ def _sampling_value(data: dict, key: str) -> tuple[bool, float | str | None, str
     raw = data[key]
     if raw is None or raw == '':
         return True, None, None
+    if key == 'reasoning_deadline':
+        if not isinstance(raw, str):
+            return True, None, '字段 "reasoning_deadline" 必须是字符串或 null'
+        value = raw.strip()
+        if len(value) > 64:
+            return True, None, '字段 "reasoning_deadline" 最多 64 个字符'
+        return True, value or None, None
     if key == 'service_tier':
         if raw == 'priority':
             return True, 'priority', None
@@ -1191,7 +1198,7 @@ def create_conversation():
     """新建会话：只在此时选择场景（ScenarioPrompt）。
 
     请求体：{"role": str（必填）, "model"?, "effort"?, "thinking"?, "title"?,
-            "cwd"?, "group_id"?}
+            "cwd"?, "group_id"?, "temperature"?, "top_p"?, "service_tier"?, "reasoning_deadline"?}
     cwd 为会话工作目录（工具默认执行目录）；省略或空串表示未设置，
     引擎回退为进程当前目录；非空时必须为已存在的目录。
     group_id 为所属分组；省略 / null 表示未分组，非空时分组必须存在。
@@ -1257,8 +1264,7 @@ def create_conversation():
     conv = store.create(
         role, model, effort, thinking,
         title=title or '', cwd=cwd, group_id=group_id,
-        temperature=sampling['temperature'], top_p=sampling['top_p'],
-        service_tier=sampling['service_tier'],
+        **sampling,
     )
     return jsonify({'conversation': _with_run_status(conv)})
 
@@ -1632,10 +1638,11 @@ def remove_schedule(cid: str, task_id: str):
 
 @bp.patch('/conversations/<cid>')
 def update_conversation(cid: str):
-    """更新会话设置（title / model / effort / thinking / cwd / group_id / temperature / top_p / service_tier）。
+    """更新会话设置（title / model / effort / thinking / cwd / group_id 及采样参数）。
 
     temperature（0~2）/ top_p（0~1）：null 或空串表示恢复默认（不下发给上游）。
     service_tier：priority 开启 Fast；null 或空串恢复默认（不下发）。
+    reasoning_deadline：去除首尾空白后最多 64 个字符；null 或空串恢复 24h。
     group_id 单独走分组接口语义：null 或空串表示移出分组，非空时分组必须存在。
     """
     data = request.get_json(silent=True)
@@ -1926,6 +1933,7 @@ def _chat_events(
     conversation_id: str | None,
     conversation_cwd: str,
     cancel_event=None,
+    reasoning_deadline: str | None = None,
 ):
     """构造本回合的引擎事件生成器（产出 dict 段，不做 JSON 序列化）。
 
@@ -1987,6 +1995,7 @@ def _chat_events(
         conversation_id=conversation_id,
         cwd=conversation_cwd or None,
         cancel_event=cancel_event,
+        reasoning_deadline=reasoning_deadline,
     )
 
 
@@ -2185,6 +2194,9 @@ def chat():
     _, _, error = _sampling_value(data, 'service_tier')
     if error:
         return jsonify({'error': error}), 400
+    _, deadline, error = _sampling_value(data, 'reasoning_deadline')
+    if error:
+        return jsonify({'error': error}), 400
     model = data['model']
     effort = normalize_effort(data.get('effort', 'high'))
     _, thinking = _resolve_effort_thinking(model, effort, data.get('thinking', True))
@@ -2212,6 +2224,7 @@ def chat():
             instance=instance, role=data['role'], model=model, effort=effort, thinking=thinking,
             messages=messages, max_rounds=max_rounds, skill_catalog=skill_catalog,
             store=store, conversation_id=None, conversation_cwd='', cancel_event=cancel_event,
+            reasoning_deadline=deadline,
         )
 
     if _authenticated_mode():

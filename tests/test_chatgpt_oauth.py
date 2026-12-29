@@ -815,6 +815,59 @@ with patch.object(a, '_request', request), patch.object(a.time, 'time', return_v
         self.assertEqual(items[-2]['namespace'], 'nyaliv3')
         self.assertEqual(items[-1]['call_id'], 'c')
 
+    def test_persistent_clock_and_replay(self):
+        self.configure()
+        seq = MessageSeq()
+        seq.system('rules')
+        seq.user('test')
+        items = [{'type': kind} for kind in ('reasoning_deadline', 'current_time_reminder',
+                                             'clock_call', 'clock_call_output')]
+        events = [{'type': 'response.output_item.added', 'item': item} for item in items]
+        events.append({'type': 'response.completed', 'response': {'output': items}})
+        tool = {'type': 'function', 'function': {'name': 'read'}}
+        with self.stream(events) as stream:
+            result = list(client.stream_responses(seq, tools=[tool], model=self.model,
+                          effort='persistent', sampling={'reasoning_deadline': '45m'}))
+        payload = stream.call_args.kwargs['json']
+        self.assertEqual(payload['reasoning']['experimental']['persistent'], {'deadline': '45m'})
+        self.assertNotIn('effort', payload['reasoning'])
+        self.assertEqual([t['type'] for t in payload['tools']], ['namespace', 'clock'])
+        self.assertEqual(payload['input'][0], {'role': 'developer', 'content': 'rules'})
+        self.assertFalse(any(e['type'] == 'tool' for e in result))
+        saved = next(e['items'] for e in result if e['type'] == '_response_items')
+        self.assertEqual(saved, items)
+        seq.assistant('', response_items=saved, response_origin=client.origin_for(client.model_config(self.model)))
+        with self.stream(events) as follow:
+            list(client.stream_responses(seq, model=self.model, effort='persistent'))
+        payload = follow.call_args.kwargs['json']
+        self.assertEqual(payload['tools'], [{'type': 'clock'}])
+        self.assertEqual(payload['input'][-len(items):], items)
+        self.assertEqual(payload['reasoning']['experimental']['persistent']['deadline'], '24h')
+
+    def test_persistent_plain_responses_and_legacy_effort(self):
+        self.configure()
+        seq = MessageSeq()
+        seq.system('rules')
+        seq.user('test')
+        events = [{'type': 'response.completed', 'response': {'output': []}}]
+        for effort in ('persistent', 'max', 'ultra'):
+            with self.stream(events) as stream, patch.object(client, 'is_chatgpt', return_value=False), \
+                    patch.object(client, '_auth_headers', return_value={}):
+                list(client.stream_responses(seq, model=self.model, effort=effort,
+                     sampling={'reasoning_deadline': '6h', 'top_p': 0.4}))
+            payload = stream.call_args.kwargs['json']
+            self.assertEqual(payload['input'][0]['content'], 'rules')
+            self.assertEqual(payload['top_p'], 0.4)
+            self.assertNotIn('reasoning_deadline', payload)
+            if effort == 'persistent':
+                self.assertEqual(payload['tools'], [{'type': 'clock'}])
+                self.assertNotIn('effort', payload['reasoning'])
+                self.assertEqual(payload['reasoning']['experimental']['persistent']['deadline'], '6h')
+            else:
+                self.assertEqual(payload['tools'], [])
+                self.assertNotIn('experimental', payload['reasoning'])
+                self.assertEqual(payload['reasoning']['effort'], 'max')
+
     def test_failures(self):
         self.configure()
         seq = MessageSeq()

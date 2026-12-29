@@ -41,7 +41,7 @@
   --coral-soft: rgba(217, 106, 99, 0.1);
 
   /* 思考强度八档色：飘絮(灰) · 微澜(薄荷) · 流云(浅绿) · 浮光(青)
-     · 星野(浅蓝) · 银河(靛) · 极光与 Ultra(淡紫) */
+     · 星野(浅蓝) · 银河(靛) · 极光与星穹(淡紫) */
   --effort-gray: #a8a29e;
   --effort-mint: #a6dcc0;
   --effort-green: #7fd6a4;
@@ -261,7 +261,8 @@ button {
   color: var(--brown-400);
 }
 
-.ctl select {
+.ctl select,
+.effort-deadline input {
   background: var(--card-bg);
   border: 1px solid var(--cream-300);
   border-radius: var(--radius-sm);
@@ -272,7 +273,8 @@ button {
   transition: border-color 0.18s ease;
 }
 
-.ctl select:focus {
+.ctl select:focus,
+.effort-deadline input:focus {
   border-color: var(--mint-300);
 }
 
@@ -557,21 +559,23 @@ button {
   color: var(--brown-400);
 }
 
-/* Ultra 深度推理的延迟和费用提示 */
-.effort-warn {
-  display: none;
-  margin: 0.7rem 0 0;
-  padding: 0.45rem 0.65rem;
-  border-radius: var(--radius-sm);
-  background: var(--yellow-50);
-  border: 1px solid var(--yellow-100);
-  font-size: 0.72rem;
-  line-height: 1.55;
-  color: var(--brown-600);
+.effort-deadline {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  margin-top: 0.7rem;
+  font-size: 0.82rem;
+  color: var(--brown-700);
 }
 
-.effort-pop[data-step="8"] .effort-warn {
-  display: block;
+.effort-deadline input {
+  flex: 1;
+  min-width: 0;
+}
+
+.effort-deadline input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 

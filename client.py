@@ -637,39 +637,29 @@ def _retry_after_seconds(resp) -> float | None:
     return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
 
 
-# 原生档位直传；Ultra 在请求边界翻译为原生档位并附加推理指引。
+# Persistent 是独立的 Responses 模式，不是 reasoning.effort 的值。
 NATIVE_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
-ULTRA_EFFORT = 'ultra'
-EFFORT_LEVELS = NATIVE_EFFORTS + (ULTRA_EFFORT,)
-ULTRA_REASONING_GUIDE = (
-    '## Ultra 推理指引\n'
-    '用户主动选择了 Ultra，愿意为更可靠的结论投入更多推理预算。'
-    '不要把尽快作答或节省 Token 当作目标，也不要找到第一个可行答案就收尾。'
-    '充分使用本次可用的思考预算：检验关键假设，比较有实质差异的方案，主动寻找能推翻初步结论的反例。'
-    '保持在用户要求的范围内。当进一步推理不太可能改变结论或交付结果时，直接作答。'
-    '最终回复给出结论、必要依据和重要的不确定性，不必展示内部推理过程。'
-)
-# 旧五档键中与新键不冲突的两个别名。
-LEGACY_EFFORT_ALIASES = {'fast': 'none', 'turbo': 'low'}
+EFFORT_LEVELS = NATIVE_EFFORTS + ('persistent',)
+LEGACY_EFFORT_ALIASES = {'fast': 'none', 'turbo': 'low', 'ultra': 'max'}
 
 
 def normalize_effort(effort):
-    """把旧五档键（fast/turbo）规整为新键；非字符串/未知值原样返回，由调用方校验。"""
+    """规整旧档位；非字符串和未知值交由调用方校验。"""
     if isinstance(effort, str):
         return LEGACY_EFFORT_ALIASES.get(effort, effort)
     return effort
 
 
 def resolve_effort_thinking(model: str, effort: str, thinking: bool) -> tuple[str, bool]:
-    """产品档位 → 原生 effort 与思考开关；通用 completion 不下发这两个字段。"""
+    """校验产品档位并确定思考开关。"""
     effort = normalize_effort(effort)
     if effort not in EFFORT_LEVELS:
         raise ValueError(f'未知思考强度：{effort!r}')
-    cfg = model_config(model)  # 未知模型明确报错
+    model_config(model)  # 未知模型明确报错
     if effort == 'none':
         return 'none', False
-    if effort == ULTRA_EFFORT:
-        return ('max' if cfg['api_type'] == 'responses' else 'xhigh'), True
+    if effort == 'persistent':
+        return effort, True
     return effort, thinking
 
 
@@ -683,9 +673,10 @@ def registered_models(*, public: bool = False) -> list[dict]:
     return get_default_model_source_store().list(public=public)
 
 
-def reasoning_effort_for(model: str, product_effort: str) -> str:
-    """产品档位 → 请求使用的原生 reasoning.effort。"""
-    return resolve_effort_thinking(model, product_effort, True)[0]
+def reasoning_effort_for(model: str, product_effort: str) -> str | None:
+    """Persistent 不发送原生 reasoning.effort。"""
+    effort, _ = resolve_effort_thinking(model, product_effort, True)
+    return None if effort == 'persistent' else effort
 
 
 def is_chatgpt(cfg):
@@ -862,7 +853,7 @@ def _replay_image_entries(images, cursor, cfg=None):
     return entries
 
 
-def _model_messages(message_seq, *, ultra=False):
+def _model_messages(message_seq):
     """发给模型的消息视图：优先 ``to_model_list()``（已按上下文折叠线折叠旧工具输出
     与旧思考，见 compaction.py）；不具备该方法的鸭子类型对象回退 ``to_list()``。"""
     from message_format import model_user_messages
@@ -873,14 +864,6 @@ def _model_messages(message_seq, *, ultra=False):
     else:
         messages = model_user_messages(message_seq.to_list(), raw_text=True)
     messages = model_tool_messages(messages)
-    if ultra:
-        for message in messages:
-            if message.get('role') == 'system':
-                content = message.get('content') or ''
-                message['content'] = content + '\n\n' + ULTRA_REASONING_GUIDE
-                break
-        else:
-            messages.insert(0, {'role': 'system', 'content': ULTRA_REASONING_GUIDE})
     # 规范模型视图统计；不含 HTTP JSON 转义或图片 base64 传输开销。
     if getattr(message_seq, '_context_usage_consumer', None) is not None:
         from server.context_usage import record
@@ -902,7 +885,7 @@ def _model_messages(message_seq, *, ultra=False):
 
 # 内部角色（如子代理过程 role='subagent'）仅用于持久化 / 前端回放，
 # 模型 API 不识别自定义角色，发送前必须过滤。
-def api_messages(message_seq, include_images=True, *, ultra=False):
+def api_messages(message_seq, include_images=True):
     messages = []
     deferred_tool_images = []
     cursor = ReplayCursor()
@@ -923,7 +906,7 @@ def api_messages(message_seq, include_images=True, *, ultra=False):
                 ],
             })
 
-    for raw in _model_messages(message_seq, ultra=ultra):
+    for raw in _model_messages(message_seq):
         if raw.get('role') == 'subagent':
             continue
         message = dict(raw)
@@ -1061,14 +1044,11 @@ def stream_chat_completions(
 	# （本修复幂等：已闭合的序列不会重复补插。）
 	message_seq.repair_unanswered_tool_calls()
 	cfg = model_config(model)
-	ultra = effort == ULTRA_EFFORT
-	if ultra:
-		effort, thinking = resolve_effort_thinking(model, effort, thinking)
+	effort = normalize_effort(effort)
 	payd = {
 	  "messages": api_messages(
 		message_seq,
 		include_images=bool(cfg.get('supports_vision', True)),
-		ultra=ultra,
 	  ),
 	  "model": cfg['api_model'],
 	  "response_format": {
@@ -1258,7 +1238,7 @@ def _response_tools(tools) -> list[dict] | None:
     return result or None
 
 
-def _responses_input(message_seq, include_images=True, *, target_origin=None, ultra=False, cfg=None) -> list[dict]:
+def _responses_input(message_seq, include_images=True, *, target_origin=None, cfg=None) -> list[dict]:
     """构造请求级回放视图：未知/不兼容来源及用户禁用时从正文和工具调用重建。
 
     原始消息与密文不修改；来源元数据永不发送上游。
@@ -1320,7 +1300,7 @@ def _responses_input(message_seq, include_images=True, *, target_origin=None, ul
                 ],
             })
 
-    for m in _model_messages(message_seq, ultra=ultra):
+    for m in _model_messages(message_seq):
         role = m.get('role')
         if role == 'subagent':
             continue
@@ -1550,9 +1530,14 @@ def _stream_responses_once(
     """
     message_seq.repair_unanswered_tool_calls()
     cfg = model_config(model)
-    ultra = effort == ULTRA_EFFORT
-    if ultra:
-        effort, thinking = resolve_effort_thinking(model, effort, thinking)
+    effort = normalize_effort(effort)
+    if effort == 'persistent':
+        thinking = True
+        deadline = (sampling or {}).get('reasoning_deadline') or '24h'
+        reasoning = {'experimental': {'persistent': {'deadline': deadline}}}
+    else:
+        reasoning = {'effort': effort if thinking else 'none'}
+    reasoning['summary'] = 'detailed' if thinking else 'auto'
     response_origin = origin_for(cfg)
     response_tools = _response_tools(tools)
     payload = {
@@ -1561,12 +1546,8 @@ def _stream_responses_once(
             message_seq,
             include_images=bool(cfg.get('supports_vision', True)),
             target_origin=response_origin, cfg=cfg,
-            ultra=ultra,
         ),
-        'reasoning': {
-            'effort': effort if thinking else 'none',
-            'summary': 'detailed' if thinking else 'auto',
-        },
+        'reasoning': reasoning,
         'stream': True,
         'store': False,
         'include': ['reasoning.encrypted_content'],
@@ -1584,6 +1565,9 @@ def _stream_responses_once(
     plan = is_chatgpt(cfg)
     if plan:
         payload = _chatgpt_payload(payload)
+    if effort == 'persistent':
+        # 托管工具必须在本地 function 转换及 OAuth namespace 包装之后加入。
+        payload.setdefault('tools', []).append({'type': 'clock'})
     url = build_endpoint(cfg['endpoint'], 'responses')
     headers = _auth_headers(cfg, 'text/event-stream')
     if plan:
@@ -1784,8 +1768,8 @@ def _stream_responses_once(
                 item = event.get('item') or {}
                 if item.get('type') == 'reasoning':
                     reasoning_open = True
-                else:
-                    # message / function_call 等：推理已结束，进入输出阶段
+                elif item.get('type') in ('message', 'function_call'):
+                    # 时限、提醒和托管时钟不是可见输出，不切换到严格超时。
                     reasoning_open = False
                     visible_started = True
                 if item.get('type') == 'function_call':

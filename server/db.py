@@ -23,6 +23,7 @@ from sqlalchemy import text
 from observability import bind, emit
 
 db = SQLAlchemy()
+DEFAULT_REASONING_DEADLINE = '24h'
 
 
 def storage_event(event: str, *, cid=None, invocation_id=None, **fields) -> None:
@@ -132,12 +133,13 @@ class Conversation(db.Model):
     cwd = db.Column(db.String(1024), nullable=False, default='')
     role = db.Column(db.String(64), nullable=False)
     model = db.Column(db.String(64), nullable=False)
-    effort = db.Column(db.String(8), nullable=False, default='high')
+    effort = db.Column(db.String(16), nullable=False, default='high')
     thinking = db.Column(db.Boolean, nullable=False, default=True)
     # 采样参数：NULL = 未设置（不下发，沿用上游默认）；仅对主对话生效。
     temperature = db.Column(db.Float, nullable=True)
     top_p = db.Column(db.Float, nullable=True)
     service_tier = db.Column(db.String(16), nullable=True)
+    reasoning_deadline = db.Column(db.String(64), nullable=False, server_default=DEFAULT_REASONING_DEADLINE)
     # 只在该会话的已持久化消息变更时递增，不跟随设置或计费变更。
     history_revision = db.Column(db.Integer, nullable=False, server_default=text('0'))
     created_at = db.Column(db.Float, nullable=False)
