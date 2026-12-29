@@ -601,6 +601,8 @@ Web 挂起版工具不会同步执行 `execute()`，而是：
 `POST /api/answer` 请求体：`{"question_id": str, "answer": str, "stream"?: bool}`。
 后台 Run 传 `"stream": false` 表示**只投递答案**（返回 202 JSON），从既有的 `follow` 或 `/events` 订阅接收后续事件；缺省时另开 NDJSON 流。本地无会话直连路径始终返回流。问题不存在或已消费时返回 409；若 `tool` 为 `__model_retry__`，`answer` 必须取当前 `retry_actions` 中的 `value`，无效动作返回 400。
 
+`__model_retry__` 的 `code` 为 `oauth_reauth_required` 时，`reauth_profile` 是需重新授权的 ChatGPT 别名。本机页面可通过已有登录接口授权；仅在原问题仍有效时提交 `retry`，不重新发送用户消息。
+
 **确认类工具**（同时设置 `web_interactive = True` 和 `confirm_interactive = True`，如 `shell_exec`、`delete_file`）不走 question 输入框，而是产出专用确认段：
 
 1. 产出 `{"type": "confirm", "id": ..., "question": ..., "tool": ...}` 流段

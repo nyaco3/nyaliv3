@@ -125,7 +125,7 @@ class NetworkLogging(unittest.TestCase):
                 self.assertRaises(auth.InvalidGrant):
             auth._request(URL, form=form)
         self.assertEqual(logged.call_args.args[:2], ('oauth.refresh', send))
-        send.assert_called_once_with('POST', URL, data=form, headers={}, timeout=(8, 20), allow_redirects=False)
+        send.assert_called_once_with('POST', URL, data=form, headers={}, timeout=(15, 30), allow_redirects=False)
         with self.assertRaises(client.ModelAPIError):
             client._plan_error({}, {}, response({'error': PRIVATE}, 403))
         self.assertEqual(self.fields('model.plan.failed')['error_code'], 'unknown')

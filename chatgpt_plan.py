@@ -74,6 +74,7 @@ def explain(info, status):
     code = info.get('code', '').replace('subscription_sharing_v2_', 'subscription_sharing_')
     fallback = {401: '未通过身份或权限检查，请核对账号和授权范围',
                 403: '访问受限，请核对应用权限、工作区策略和服务地区',
+                407: '代理认证失败，请检查代理设置',
                 429: '请求过于频繁，请稍后重试', 503: '服务暂时不可用，请稍后重试'}
     return MESSAGES.get(code, fallback.get(status, 'ChatGPT 请求失败'))
 

@@ -597,6 +597,7 @@ def _model_retry_question(seq: MessageSeq, outcome: _RoundOutcome,
                           if a['value'] != 'retry_without_reasoning'
                           or _has_reasoning_state(seq, outcome)],
         'phase': exc.phase, 'code': exc.code, 'attempts': exc.attempts,
+        **({'reauth_profile': exc.cause.reauth_profile} if exc.code == model_retry.CODE_REAUTH else {}),
         'round': rounds,
     }
 

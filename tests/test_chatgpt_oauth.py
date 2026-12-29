@@ -185,18 +185,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.store.require(old_id)['display_name'], 'GPT 6.3 Astra')
         self.assertEqual(self.store.require(old_id)['source_id'], old_source)
 
-    def test_catalog_and_public_api(self):
-        self.configure()
-        auth.sync_models('demo', self.store)
-        self.assertEqual(len(self.store.list()), 1)
-        self.assertEqual(self.cfg['api_key'], '')
-        self.assertFalse(self.cfg['supports_video'])
-        with self.assertRaises(ModelSourceError):
-            self.store.update_source(self.cfg['source_id'], {'endpoint': 'https://example.org'})
-        with self.assertRaises(ModelSourceError):
-            self.store.update_model(self.model, {'supports_file_api': True})
-        with self.assertRaises(ValueError):
-            client._auth_headers(dict(self.cfg, endpoint='https://example.org'), 'text/event-stream')
+    def _web(self):
         from server.app import create_app
         from server.conversations import ConversationStore
         from server.settings import SettingsStore
@@ -209,7 +198,21 @@ class Integration(unittest.TestCase):
                          auth_config={'state_file': self.root / 'auth.sqlite3',
                                       'key_file': self.root / 'authorized_keys.json'},
                          skill_root=str(self.root / 'skills'))
-        http = app.test_client()
+        return app.test_client(), conversations
+
+    def test_catalog_and_public_api(self):
+        self.configure()
+        auth.sync_models('demo', self.store)
+        self.assertEqual(len(self.store.list()), 1)
+        self.assertEqual(self.cfg['api_key'], '')
+        self.assertFalse(self.cfg['supports_video'])
+        with self.assertRaises(ModelSourceError):
+            self.store.update_source(self.cfg['source_id'], {'endpoint': 'https://example.org'})
+        with self.assertRaises(ModelSourceError):
+            self.store.update_model(self.model, {'supports_file_api': True})
+        with self.assertRaises(ValueError):
+            client._auth_headers(dict(self.cfg, endpoint='https://example.org'), 'text/event-stream')
+        http, _ = self._web()
         for path in ('/', '/api/models', '/api/model-sources'):
             response = http.get(path, base_url='http://127.0.0.1:5002')
             self.assertEqual(response.status_code, 200, response.data[:150])
@@ -238,6 +241,71 @@ class Integration(unittest.TestCase):
                 self.assertNotIn(b'-secret', r.data)
         self.assertEqual(auth.account_status(self.provider), '未登录')
 
+    @unittest.skipUnless(os.getenv('NYALI_OAUTH_UI') == '1', 'opt-in: offline Chromium')
+    def test_reauth_from_paused_question(self):
+        from playwright.sync_api import sync_playwright, expect
+        self.configure()
+        http, conversations = self._web()
+        conversations.create('nyaliv3_code', self.model, 'high', True, title='Offline', cwd=str(self.root))
+        origin = 'http://127.0.0.1:5002'
+        question = dict(type='question', id='paused', tool='__model_retry__', question='Refresh uncertain',
+                        code='oauth_reauth_required', reauth_profile='demo', retry_actions=[
+                            dict(value='retry', label='继续重试'), dict(value='stop', label='停止本轮任务')])
+        logins, answers, held = [], [], []
+
+        def serve(route):
+            req = route.request
+            path = urlsplit(req.url).path
+            if not req.url.startswith(origin + '/'):
+                return route.abort()
+            if req.method == 'GET':
+                with http.get(path, base_url=origin) as response:
+                    response.direct_passthrough = False
+                    return route.fulfill(status=response.status_code, content_type=response.content_type, body=response.data)
+            if path == '/api/chat':
+                return route.fulfill(content_type='application/x-ndjson', body=json.dumps(question) + '\n')
+            if path == '/api/model-sources/chatgpt':
+                logins.append(req.post_data_json)
+                if len(logins) == 1:
+                    return route.fulfill(status=400, json={'error': 'login cancelled'})
+                if len(logins) == 3:
+                    held.append(route)
+                    return
+                return route.fulfill(json={'message': 'ok'})
+            if path == '/api/answer':
+                answers.append(req.post_data_json)
+                return route.fulfill(content_type='application/x-ndjson', body='{"type":"run_end"}\n')
+            route.abort()
+
+        with sync_playwright() as pw, pw.chromium.launch() as browser:
+            page = browser.new_page(service_workers='block', reduced_motion='reduce')
+            page.set_default_timeout(5000)
+            page.route('**/*', serve)
+            for index, width in enumerate((390, 1280)):
+                page.set_viewport_size({'width': width, 'height': 850})
+                page.goto(origin + '/')
+                page.get_by_text('已打开会话「Offline」', exact=True).wait_for(state='attached')
+                page.locator('#input').fill('test')
+                with page.expect_request(origin + '/api/chat'):
+                    page.locator('#sendBtn').click()
+                login = page.get_by_role('button', name='重新登录并继续')
+                expect(login).to_be_enabled()
+                if not index:
+                    login.press('Enter')
+                    expect(page.locator('.question-card [role=status]')).to_contain_text('login cancelled')
+                    self.assertFalse(answers)
+                    login.click()
+                else:
+                    login.click()
+                    expect(login).to_be_disabled()
+                    page.get_by_role('button', name='停止本轮任务').click()
+                expect(page.locator('.question-card')).to_have_class('question-card answered')
+                if held:
+                    held.pop().fulfill(json={'message': 'ok'})
+                    page.wait_for_load_state('networkidle')
+        self.assertEqual(logins, [{'action': 'login', 'profile': 'demo'}] * 3)
+        self.assertEqual([(r['question_id'], r['answer']) for r in answers], [('paused', 'retry'), ('paused', 'stop')])
+
     def test_refresh_timeout_and_earliest(self):
         self.tokens.update(expires_in=12, earliest_refresh_at=time.time() + 9)
         provider = self.login()
@@ -250,6 +318,86 @@ class Integration(unittest.TestCase):
                         auth.access_token(provider)
             self.assertEqual(refresh.call_count, 1)
 
+    def test_refresh_read_timeout_pauses_once_and_recovers_after_login(self):
+        from server.engine import run_agent
+        self.configure()
+        auth.note_access_error(self.provider, 'access-secret', 'access_token_expired')
+        seq = MessageSeq()
+        seq.user('test')
+        prompt = Mock(sampling=None)
+        prompt.build_tools.return_value = []
+        with patch.object(auth, '_request', original_request), patch.object(auth.requests, 'request',
+                side_effect=auth.requests.ReadTimeout('proxy-secret')) as post, self.stream([]) as stream:
+            for attempt in range(2):
+                events = list(run_agent(seq, prompt, self.model, max_rounds=1,
+                                        defer_pending=True, persist_messages=False))
+                question, = [e for e in events if e['type'] == 'question']
+                self.assertEqual(question['tool'], '__model_retry__')
+                self.assertEqual(question['code'], 'oauth_reauth_required')
+                self.assertEqual(question['reauth_profile'], 'demo')
+                self.assertIn('重新登录', question['question'])
+                self.assertIn('上次刷新结果未知' if attempt else '响应超时', question['question'])
+                self.assertNotIn('稍后重试', question['question'])
+                self.assertNotIn('-secret', repr(events))
+                self.assertNotIn(self.provider, repr(question))
+            post.assert_called_once()
+            stream.assert_not_called()
+        self.assertTrue(auth._load(self.path)['refresh_pending'])
+        self.assertEqual(self.login(), self.provider)
+        self.assertNotIn('refresh_pending', auth._load(self.path))
+        self.assertEqual(auth.access_token(self.provider), 'access-secret')
+
+    def test_connect_failure_can_retry_same_grant(self):
+        from urllib3.exceptions import MaxRetryError, NewConnectionError, ProxyError
+        refused = NewConnectionError(None, 'proxy-secret')
+        for error in (auth.requests.ConnectTimeout('proxy-secret'),
+                      auth.requests.ConnectionError(MaxRetryError(None, '/', refused)),
+                      auth.requests.exceptions.ProxyError(MaxRetryError(None, '/', ProxyError('proxy-secret', refused)))):
+            with self.subTest(error=type(error).__name__):
+                self.rotate()
+                cfg = dict(provider=self.provider, endpoint=auth.RESOURCE, api_type='responses')
+                with patch.object(auth, '_request', original_request), patch.object(auth.requests, 'request', side_effect=error):
+                    with self.assertRaises(auth.requests.ConnectionError) as caught:
+                        client._auth_headers(cfg, 'text/event-stream')
+                decision = classify_model_error(caught.exception)
+                self.assertTrue(decision.retryable)
+                self.assertEqual(decision.code, 'network_disconnected')
+                self.assertNotIn('proxy-secret', decision.reason)
+                self.assertNotIn('refresh_pending', auth._load(self.path))
+                self.assertEqual(auth.access_token(self.provider), 'successor')
+                self.claims['nonce'] = 'nonce'
+
+    def test_ambiguous_disconnect_must_not_resend(self):
+        self.rotate()
+        with patch.object(auth, '_request', original_request), patch.object(auth.requests, 'request',
+                side_effect=auth.requests.ConnectionError('proxy-secret')) as post:
+            for _ in range(2):
+                with self.assertRaises(auth.ReauthRequired) as caught:
+                    auth.access_token(self.provider)
+                self.assertNotIn('proxy-secret', str(caught.exception))
+            post.assert_called_once()
+
+    def test_refresh_uncertain_response_vs_explicit_refusal(self):
+        for status, code, pending in [(200, '', True), (503, '', True), (503, 'temporarily_unavailable', False),
+                                      (407, '', False), (429, '', False)]:
+            with self.subTest(status=status, code=code):
+                self.tokens['expires_in'] = 10
+                provider = self.login()
+                response = Mock(status_code=status, headers={}, text=json.dumps({'error': code}))
+                response.json.side_effect = auth.requests.exceptions.JSONDecodeError('bad', 'x', 0)
+                with patch.object(auth, '_request', original_request), patch.object(auth.requests, 'request',
+                        return_value=nullcontext(response)) as post:
+                    with self.assertRaises(auth.OAuthError) as caught:
+                        auth.access_token(provider)
+                    self.assertEqual(isinstance(caught.exception, auth.ReauthRequired), pending)
+                    self.assertEqual(bool(auth._load(self.path).get('refresh_pending')), pending)
+                    if pending:
+                        with self.assertRaises(auth.ReauthRequired):
+                            auth.access_token(provider)
+                    else:
+                        self.assertEqual(caught.exception.status, status)
+                    post.assert_called_once()
+
     def test_unauthorized(self):
         self.configure()
         seq = MessageSeq()
@@ -257,6 +405,8 @@ class Integration(unittest.TestCase):
         with self.stream([], 401), self.assertRaises(client.ModelAPIError) as caught:
             list(client.stream_completions(seq, model=self.model))
         self.assertFalse(classify_model_error(caught.exception).retryable)
+        self.assertEqual(classify_model_error(caught.exception).code, 'auth_failed')
+        self.assertIsNone(caught.exception.reauth_profile)
         self.assertIn('核对账号', str(caught.exception))
         self.assertEqual(auth.access_token(self.provider), 'access-secret')
         self.assertEqual(auth.account_status(self.provider), '已授权')

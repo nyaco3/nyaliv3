@@ -65,12 +65,14 @@ class ModelAPIError(RuntimeError):
         retry_after: float | None = None,
         detail=None,
         protocol: str | None = None,
+        reauth_profile: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
         self.detail = detail
         self.protocol = protocol
+        self.reauth_profile = reauth_profile
 
 
 class ModelStreamIncomplete(ModelAPIError):
@@ -773,16 +775,22 @@ def chatgpt_auxiliary(cfg, messages, text_format=None):
 def _auth_headers(cfg: dict, accept: str) -> dict[str, str]:
     headers = {'Content-Type': 'application/json', 'Accept': accept}
     if is_chatgpt(cfg):
-        from chatgpt_oauth import RESOURCE, access_token, VerificationUnavailable, OAuthError
+        from chatgpt_oauth import (RESOURCE, access_token, ConnectionNotSent, OAuthError,
+                                   ReauthRequired, VerificationUnavailable)
         if (cfg['endpoint'] != RESOURCE or cfg['api_type'] != 'responses'
                 or cfg.get('api_key') or accept != 'text/event-stream'):
             raise ValueError('ChatGPT 套餐仅允许官方流式 Responses 请求')
         try:
             headers['Authorization'] = 'Bearer ' + access_token(cfg['provider'], cfg=cfg)
+        except ConnectionNotSent as exc:
+            raise requests.ConnectionError(str(exc)) from exc
+        except ReauthRequired as exc:
+            raise ModelAPIError(str(exc), protocol='responses',
+                                reauth_profile=cfg['provider'].split(':')[1]) from exc
         except VerificationUnavailable as exc:
             raise ModelAPIError(str(exc), status=503, protocol='responses') from exc
         except OAuthError as exc:
-            raise ModelAPIError(str(exc), status=getattr(exc, 'status', 401), protocol='responses') from exc
+            raise ModelAPIError(str(exc), status=getattr(exc, 'status', None), protocol='responses') from exc
     elif cfg.get('api_key'):
         headers['Authorization'] = 'Bearer ' + cfg['api_key']
     return headers

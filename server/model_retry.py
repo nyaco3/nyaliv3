@@ -97,6 +97,7 @@ CODE_CANCELLED = 'cancelled'
 CODE_CONTEXT_OVERFLOW = 'context_overflow'
 CODE_SCHEMA = 'invalid_request'
 CODE_AUTH = 'auth_failed'
+CODE_REAUTH = 'oauth_reauth_required'
 CODE_UNKNOWN_MODEL = 'unknown_model'
 CODE_HTTP = 'http_error'
 CODE_INTERNAL = 'internal_error'
@@ -254,6 +255,8 @@ def classify_model_error(exc: BaseException) -> RetryDecision:
     """
     if isinstance(exc, RunCancelled):
         return RetryDecision(False, CODE_CANCELLED, '用户已取消')
+    if isinstance(exc, ModelAPIError) and exc.reauth_profile:
+        return RetryDecision(False, CODE_REAUTH, _short(exc))
 
     text = _text_of(exc)
     status = getattr(exc, 'status', None)

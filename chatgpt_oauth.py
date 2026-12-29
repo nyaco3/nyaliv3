@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import jwt
 import requests
 from filelock import FileLock
+from urllib3.exceptions import MaxRetryError, NewConnectionError, ProxyError as PoolProxyError
 
 import chatgpt_plan as plan
 from model_proxy import proxy_kwargs
@@ -52,7 +53,15 @@ class RemoteError(OAuthError):
                          ' '.join(f'{k}={v}' for k, v in info.items()))
 
 
-class InvalidIdentity(OAuthError):
+class ReauthRequired(OAuthError):
+    pass
+
+
+class ConnectionNotSent(OAuthError):
+    """Connection establishment failed before the grant could be sent."""
+
+
+class InvalidIdentity(ReauthRequired):
     pass
 
 
@@ -60,7 +69,7 @@ class VerificationUnavailable(OAuthError):
     pass
 
 
-class InvalidGrant(OAuthError):
+class InvalidGrant(ReauthRequired):
     pass
 
 
@@ -72,6 +81,7 @@ def _observe_oauth(operation):
         yield event
     except Exception as exc:
         reason = {InvalidGrant: 'invalid_grant', InvalidIdentity: 'invalid_identity',
+                  ConnectionNotSent: 'connect_failed', ReauthRequired: 'reauth_required',
                   VerificationUnavailable: 'verification_unavailable', RemoteError: 'remote_error'}
         event.setdefault('reason', reason.get(type(exc), 'error'))
         if isinstance(exc, RemoteError) and exc.code in plan.MESSAGES:
@@ -139,12 +149,13 @@ def _request(url, *, form=None, bearer=None, revoke=False):
         operation = 'oauth.models'
     else:
         operation = 'oauth.discovery' if url == ISSUER + '/.well-known/openid-configuration' else 'oauth.jwks'
+    timeout = (15, 30) if operation == 'oauth.refresh' else (8, 20)
     try:
         with network_call(operation, requests.request, 'POST' if form else 'GET', url,
-                          headers=headers, data=form, timeout=(8, 20), allow_redirects=False,
+                          headers=headers, data=form, timeout=timeout, allow_redirects=False,
                           **proxy_kwargs(_oauth_network.get())) as r:
             if r.status_code == 407:
-                raise OAuthError('代理认证失败（HTTP 407）')
+                raise RemoteError({}, 407)
             if r.status_code == 200 and revoke:
                 return
             if r.status_code != 200:
@@ -158,8 +169,24 @@ def _request(url, *, form=None, bearer=None, revoke=False):
             if not isinstance(body, dict):
                 raise ValueError()
             return body
-    except (requests.RequestException, ValueError):
-        raise OAuthError('ChatGPT 网络或响应格式异常，请稍后重试') from None
+    except requests.exceptions.JSONDecodeError:
+        raise OAuthError('ChatGPT 响应格式异常') from None
+    except requests.RequestException as exc:
+        # Only explicit connection-establishment failures prove a rotating grant was not sent.
+        reason = exc.args[0] if exc.args else None
+        if isinstance(reason, MaxRetryError):
+            reason = reason.reason
+        if isinstance(reason, PoolProxyError):
+            reason = reason.original_error
+        if isinstance(exc, requests.ConnectTimeout) or isinstance(reason, NewConnectionError):
+            raise ConnectionNotSent('ChatGPT 连接未建立，请检查网络或代理后重试') from None
+        if isinstance(exc, requests.Timeout):
+            raise OAuthError('ChatGPT 响应超时') from None
+        if isinstance(exc, requests.exceptions.ProxyError):
+            raise OAuthError('ChatGPT 代理连接异常') from None
+        raise OAuthError('ChatGPT 网络异常') from None
+    except ValueError:
+        raise OAuthError('ChatGPT 响应格式异常') from None
 
 
 def _endpoint(field):
@@ -448,20 +475,28 @@ def _renew(path, profile):
     try:
         if rotation is None:
             if profile.get('refresh_pending'):
-                raise OAuthError('上次刷新结果未知，不能重复提交，请重新登录')
+                raise ReauthRequired('上次刷新结果未知，不能重复提交，请重新登录')
             previous = profile['tokens']
             profile['refresh_pending'] = True
             _atomic(path, profile)
             try:
                 body = _grant(profile['client'], grant_type='refresh_token',
                               refresh_token=previous['refresh_token'])
+            except ConnectionNotSent:
+                profile.pop('refresh_pending')
+                _atomic(path, profile)
+                raise
+            except InvalidGrant:
+                raise
             except RemoteError as exc:
-                # A definite refusal did not consume the grant. Network timeouts or
-                # ambiguous failures leave refresh_pending set to prevent reuse.
-                if exc.status in (400, 401, 403, 429) or exc.code == 'temporarily_unavailable':
+                if exc.status in (400, 401, 403, 407, 429) or exc.code == 'temporarily_unavailable':
                     profile.pop('refresh_pending')
                     _atomic(path, profile)
-                raise
+                    raise
+                raise ReauthRequired(f'刷新接口返回 HTTP {exc.status}，刷新结果未知，请重新登录') from exc
+            except OAuthError as exc:
+                # A read timeout or malformed response can follow a successful rotation.
+                raise ReauthRequired(f'{exc}，刷新结果未知，为避免重复使用刷新令牌，请重新登录') from exc
             received = time.time()
             try:
                 tokens = _tokens(body, previous)
@@ -515,10 +550,10 @@ def access_token(provider, *, cfg=None):
             tokens = profile.get('tokens')
             if not tokens:
                 event['reason'] = 'not_logged_in'
-                raise OAuthError(f'请先运行 python -m chatgpt_oauth login {name}')
+                raise ReauthRequired(f'请先运行 python -m chatgpt_oauth login {name}')
             if profile.get('refresh_pending'):
                 event.update(operation='refresh', reason='refresh_pending')
-                raise OAuthError('上次刷新结果未知，请重新登录')
+                raise ReauthRequired('上次刷新结果未知，请重新登录')
             if (_enabled(tokens) and tokens.get('refresh_token')
                     and time.time() >= max(tokens['expires'] - 90, tokens['earliest'])):
                 event.update(operation='refresh', kind='rotate')
@@ -530,7 +565,7 @@ def access_token(provider, *, cfg=None):
             event['reason'] = 'expired'
             if tokens.get('refresh_token'):
                 raise OAuthError('访问令牌已过期，请稍后重试续期')
-            raise OAuthError('ChatGPT 登录已过期，请重新授权')
+            raise ReauthRequired('ChatGPT 登录已过期，请重新授权')
         return tokens['access_token']
 
 

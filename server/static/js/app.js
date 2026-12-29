@@ -5359,6 +5359,13 @@
   });
   sourceUI.addModel.addEventListener("click", () => addSourceModelCard({}, true));
   sourceUI.fetchModels.addEventListener("click", () => { void fetchRemoteModels(); });
+  function requestPlanAction(payload) {
+    return sourceRequest("/api/model-sources/chatgpt", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload),
+    });
+  }
+
   const planPanel = $("#planLogin");
   $("#planProfile").addEventListener("input", () => planProxy.reset());
   planPanel.addEventListener("click", async (event) => {
@@ -5369,12 +5376,9 @@
     if (action === "logout" && !window.confirm("退出 ChatGPT 账号 " + profile + "？后续套餐请求将停止。")) return;
     if (action === "login" && !planProxy.validate()) return;
     const cancel = planPanel.querySelector('[data-plan="cancel"]');
-    const send = () => sourceRequest("/api/model-sources/chatgpt", {
-      method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(action === "login"
-        ? { action, profile, consent: $("#planConsent").checked, ...planProxy.payload() }
-        : { action, profile }),
-    });
+    const send = () => requestPlanAction(action === "login"
+      ? { action, profile, consent: $("#planConsent").checked, ...planProxy.payload() }
+      : { action, profile });
     if (action === "cancel") {
       planProxy.reset();
       try { await send(); } catch (error) { status.textContent = error.message; }
@@ -10095,8 +10099,43 @@
       card.appendChild(el("div", "question-text", "暂停无超时；重试可能再次计费。停止会停止整个根回合。不回放历史推理状态仅跳过旧内部状态，不删除历史，也不关闭新的思考。"));
       const row = el("div", "question-row question-choice-actions");
       pending.retryButtons = [];
+      const profile = seg.code === "oauth_reauth_required" && seg.reauth_profile;
+      if (profile && $("#auth-mode-badge")?.dataset.mode === "local" && retryActions.some(a => a.value === "retry")) {
+        row.style.flexWrap = "wrap";
+        const status = el("div", "question-text", `ChatGPT 账号：${profile}`);
+        status.setAttribute("role", "status");
+        card.appendChild(status);
+        const login = el("button", "question-btn", "重新登录并继续");
+        login.type = "button";
+        pending.controls.push(login);
+        pending.focusTarget = login;
+        row.appendChild(login);
+        login.addEventListener("click", async () => {
+          const generation = pending.generation;
+          const active = () => ownsTurn(turn) && !root.terminal && !root.controller?.signal.aborted
+            && root.pendingQ === pending && pending.enabled && !pending.resolved && pending.generation === generation;
+          if (!active() || login.disabled || state.run.cancelling) return;
+          const buttons = [login, ...pending.retryButtons.filter(a => a.value !== "stop").map(a => a.btn)];
+          buttons.forEach(btn => { btn.disabled = true; });
+          status.textContent = `请在系统浏览器中重新授权 ${profile}，5 分钟内有效。`;
+          try {
+            await requestPlanAction({ action: "login", profile });
+            if (!active()) return;
+            status.textContent = `${profile} 已登录。`;
+            if (!state.run.cancelling) submit("retry");
+          } catch (error) {
+            if (active()) status.textContent = `${profile}：${error.message}`;
+          } finally {
+            if (active()) {
+              buttons.forEach(btn => { btn.disabled = false; });
+              login.focus();
+            }
+          }
+        });
+      }
       retryActions.forEach((action) => {
-        const btn = el("button", "question-btn", action.label);
+        const label = profile && action.value === "retry" ? "已登录，继续重试" : action.label;
+        const btn = el("button", "question-btn", label);
         btn.type = "button";
         row.appendChild(btn);
         pending.controls.push(btn);
