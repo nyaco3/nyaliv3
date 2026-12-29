@@ -703,6 +703,7 @@ class ModelSourceStore:
         price = None if all(value is None for value in values) else {
             key: float(row[f'price_{key}'] or 0) for key in PRICE_KEYS
         }
+        is_chatgpt = row['provider'].startswith('chatgpt:')
         return {
             'id': row['id'],
             'api_model': row['api_model'],
@@ -715,7 +716,7 @@ class ModelSourceStore:
             'context': int(row['context']),
             'supports_vision': bool(row['supports_vision']),
             'supports_image_generation': bool(row['supports_image_generation']),
-            **{key: bool(row[key]) for key in INPUT_CAPABILITIES},
+            **{key: not is_chatgpt and bool(row[key]) for key in INPUT_CAPABILITIES},
             'reasoning_profile': row['reasoning_profile'],
             'reasoning_compatibility_group': row['reasoning_compatibility_group'],
             'reasoning_revision': row['reasoning_revision'],

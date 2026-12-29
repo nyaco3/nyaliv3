@@ -61,6 +61,8 @@ def file_id(cfg, data, mime, filename):
     parts = urlsplit(strip_endpoint_suffix(cfg['endpoint']))
     url = urlunsplit((parts.scheme, parts.netloc, parts.path + '/files', parts.query, ''))
     key = cfg.get('api_key') or ''
+    if str(cfg.get('provider', '')).startswith('chatgpt:'):
+        raise ValueError('ChatGPT 套餐不支持 Files API 上传')
     scope = (cfg.get('source_id'), cfg.get('reasoning_revision'),
              hashlib.sha256((url + '\0' + key).encode()).digest(), mime,
              hashlib.sha256(data).digest())

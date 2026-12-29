@@ -185,6 +185,23 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.store.require(old_id)['display_name'], 'GPT 6.3 Astra')
         self.assertEqual(self.store.require(old_id)['source_id'], old_source)
 
+    def test_sync_input_modalities(self):
+        self.configure()
+        for modalities, expected in [
+            (['text', 'image', 'audio'], (True, False, False)),
+            (['text', 'video'], (False, False, False)),
+            (None, (False, False, False)),
+            ('audio', (False, False, False)),
+        ]:
+            with self.subTest(modalities=modalities):
+                self.catalog = [dict(visibility='list', slug='visible')]
+                if modalities is not None:
+                    self.catalog[0]['input_modalities'] = modalities
+                auth.sync_models('demo', self.store)
+                cfg = self.store.require(self.model)
+                self.assertEqual((cfg['supports_vision'], cfg['supports_audio'], cfg['supports_video']), expected)
+                self.assertFalse(cfg['supports_file_api'])
+
     def _web(self):
         from server.app import create_app
         from server.conversations import ConversationStore
@@ -199,6 +216,21 @@ class Integration(unittest.TestCase):
                                       'key_file': self.root / 'authorized_keys.json'},
                          skill_root=str(self.root / 'skills'))
         return app.test_client(), conversations
+    def test_oauth_ignores_legacy_media_flags(self):
+        self.configure()
+        with self.store._connect() as conn:
+            conn.execute('UPDATE models SET supports_file_api=1, supports_audio=1, supports_video=1 WHERE id=?',
+                         (self.model,))
+        cfg = self.store.require(self.model)
+        self.assertFalse(cfg['supports_file_api'])
+        self.assertFalse(cfg['supports_audio'])
+        self.assertFalse(cfg['supports_video'])
+        with patch('media_files.requests.post') as post:
+            with self.assertRaises(ValueError):
+                client.media_files.audio_part(cfg, {'mime': 'audio/mpeg', 'name': 'test.mp3'}, b'test')
+            with self.assertRaises(ValueError):
+                client.media_files.file_id(dict(cfg, supports_file_api=True), b'test', 'image/png', 'test.png')
+            post.assert_not_called()
 
     def test_catalog_and_public_api(self):
         self.configure()
