@@ -229,6 +229,40 @@
     return control;
   }
 
+  // 场景使用设备当地时间，不解析用户填写的 deadline，也不模拟上游进度。
+  const sky = $(".persistent-sky");
+  const skyRoot = document.documentElement;
+  let skyTick, skyEntrance;
+  function syncSkyClock() {
+    clearTimeout(skyTick);
+    const enabled = skyRoot.hasAttribute("data-persistent");
+    skyRoot.toggleAttribute("data-sky-paused", enabled && document.hidden);
+    if (!enabled || document.hidden) {
+      clearTimeout(skyEntrance);
+      skyRoot.removeAttribute("data-sky-entry");
+      return;
+    }
+    const now = new Date();
+    const hour = now.getHours() + now.getMinutes() / 60;
+    const ramp = (from, to) => Math.min(1, Math.max(0, (hour - from) / (to - from)));
+    const day = ramp(5, 8) - ramp(16, 20);
+    const gold = 0.7 * (ramp(5, 6.5) - ramp(6.5, 8)) + ramp(16, 18.5) - ramp(18.5, 23);
+    sky.style.setProperty("--sky-day", `${day * 100}%`);
+    sky.style.setProperty("--sky-gold", `${gold * 100}%`);
+    sky.style.setProperty("--sky-night", 1 - day);
+    sky.style.setProperty("--sky-phase", `${hour / 24}turn`);
+    skyTick = setTimeout(syncSkyClock, 60000 - now.getSeconds() * 1000 - now.getMilliseconds());
+  }
+  document.addEventListener("visibilitychange", syncSkyClock);
+
+  function syncSkyRun() {
+    const turn = state.activeTurn;
+    const live = skyRoot.hasAttribute("data-persistent") && state.busy && state.run.status === "running"
+      && !state.run.cancelling && !state.waiting && turn && !turn.terminal && !turn.replaying
+      && !turn.subagentResume && (!turn.connectionStatus || turn.connectionStatus.hidden);
+    skyRoot.toggleAttribute("data-persistent-live", !!live);
+  }
+
   function makeEffortControl() {
     const btn = $("#effortBtn");
     const pop = $("#effortPop");
@@ -242,14 +276,24 @@
 
     function info(i) { return EFFORT_STEPS[i - 1]; }
     function normalizeDeadline(value) { return value?.trim() || deadline.defaultValue; }
-    function render() {
+    function render(fromUser = false) {
       const full = effortFull(step);
       btn.dataset.step = String(step);
       pop.dataset.step = String(step);
       nameEl.textContent = effortName(step);
       popName.textContent = full;
       stops.forEach((stop, i) => { stop.textContent = effortName(i + 1); });
-      deadline.parentElement.hidden = info(step).key !== "persistent";
+      const persistent = info(step).key === "persistent";
+      deadline.parentElement.hidden = !persistent;
+      if (persistent !== skyRoot.hasAttribute("data-persistent")) {
+        skyRoot.toggleAttribute("data-persistent", persistent);
+        syncSkyClock();
+        syncSkyRun();
+        if (persistent && fromUser === true && !document.hidden) {
+          skyRoot.setAttribute("data-sky-entry", "");
+          skyEntrance = setTimeout(() => skyRoot.removeAttribute("data-sky-entry"), 1400);
+        }
+      }
       const fastOn = !!(els.fastSel && els.fastSel.value === "priority");
       btn.setAttribute("aria-label", "思考强度：" + full + (fastOn ? "，GPT Fast 已开启" : ""));
       slider.setAttribute("aria-label", "思考强度：" + effortName(1) + "最浅，" + effortName(8) + "最深");
@@ -264,14 +308,14 @@
     slider.addEventListener("input", () => {
       if (slider.disabled) return;
       step = Number(slider.value);
-      render();
+      render(true);
       emit("input");
     });
 
     slider.addEventListener("change", () => {
       if (slider.disabled) return;
       step = Number(slider.value);
-      render();
+      render(true);
       emit("change");
     });
 
@@ -310,7 +354,7 @@
         if (!idx || slider.disabled) return false;
         step = idx;
         slider.value = String(idx);
-        render();
+        render(true);
         emit("input");
         emit("change");
         return true;
@@ -9485,6 +9529,7 @@
       sa.toggle.setAttribute("aria-expanded", "true");
     }
     state.waiting = true;
+    syncSkyRun();
     (q.turn.parentTurn || q.turn).detailView?.waiting(q);
     if (q.focusTarget) q.focusTarget.focus();
   }
@@ -10748,6 +10793,7 @@
   }
 
   function syncComposerButtons() {
+    syncSkyRun();
     const content = els.input.value.trim();
     const appendMode = state.busy && !state.readOnly && !state.activeTurn?.subagentResume && !!content;
     const available = appendMode && canAppendMessage();
@@ -10934,6 +10980,7 @@
     state.activeTurn = null;
     state.waiting = false;
     state.run = { runId: null, rootRunId: null, cursor: 0, status: "idle", cancelling: false };
+    syncSkyRun();
   }
 
   function bindTurn(turn, cid, controller = state.controller) {
@@ -11124,6 +11171,7 @@
     if (!ownsTurn(turn) || !turn.terminal || turn.finalizing) return;
     turn.finalizing = true;
     state.waiting = false;
+    syncSkyRun();
     Object.values(turn.questions || {}).forEach((q) => setQuestionEnabled(q, false));
     endTurn(turn);
     if (turn.writer) {
@@ -11358,6 +11406,7 @@
     const root = q.turn && (q.turn.parentTurn || q.turn);
     if (root && ownsTurn(root) && !root.replaying) {
       state.waiting = Object.values(root.questions || {}).some((item) => item.enabled && !item.answered);
+      syncSkyRun();
       if (!state.waiting) root.detailView?.resume(q);
     }
   }
@@ -11389,6 +11438,7 @@
       if ((q.generation || 0) === generation) {
         markAnswered(q, answer);
         state.run.status = "running";
+        syncSkyRun();
         announce("已收到回答，继续生成");
       }
       if (legacy) {
@@ -11463,6 +11513,7 @@
     }
     turn.connectionStatus.textContent = message;
     turn.connectionStatus.hidden = !message;
+    syncSkyRun();
   }
 
   function rebuildRecovery(cid, snapshot) {

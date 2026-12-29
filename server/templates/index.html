@@ -28,6 +28,7 @@
   <link rel="stylesheet" href="{{ url_for('web.static', filename='css/dark-surfaces.css') }}?v=3">
   <link rel="stylesheet" href="{{ url_for('web.static', filename='css/cloudbell.css') }}?v=5">
   <link rel="stylesheet" href="{{ url_for('web.static', filename='css/prism.css') }}?v=8">
+  <link rel="stylesheet" href="{{ url_for('web.static', filename='css/persistent.css') }}?v=1">
   <!-- 手机布局（≤760px 或横屏矮视口）：统一在最后加载，覆盖前面所有桌面规则 -->
   <link rel="stylesheet" href="{{ url_for('web.static', filename='css/mobile.css') }}?v=6">
 </head>
@@ -62,6 +63,45 @@
     </div>
   </div>
   <!-- /prism-sky -->
+  <div class="persistent-sky" aria-hidden="true">
+    <svg class="sky-horizon" viewBox="0 0 1200 160" preserveAspectRatio="none" fill="none">
+      <g class="sky-arcs" stroke="currentColor">
+        <path d="M-20 148Q312 -91 641 61T1240 -5M-10 98Q505 -68 976 113T1240 62"/>
+        <path d="M-20 128Q312 -111 641 41T1240 -25" stroke-dasharray="2 8"/>
+      </g>
+      <path class="sky-meteor" opacity="0" fill="currentColor" d="M641 16l82 -16-81 18a2 2 0 1 1 -1 -2"/>
+      <g class="sky-clouds" fill="currentColor">
+        <path d="M-60 74Q20 16 102 75Q173 21 246 71Q324 44 391 103Q470 60 524 93Q620 32 688 66Q782 4 860 51Q930 12 1014 73Q1110 33 1260 73V162H-60Z"/>
+        <path d="M-60 110Q20 51 101 89Q215 51 308 99T523 117Q683 37 791 87Q862 50 920 76Q1020 28 1081 83Q1165 53 1260 91V162H-60Z"/>
+      </g>
+    </svg>
+    <svg class="sky-emblem" viewBox="0 0 168 84" fill="none" stroke-linejoin="round">
+      <g class="sky-classic">
+        <circle cx="84" cy="41" r="31" fill="#fffbde" opacity=".25"/>
+        <circle cx="84" cy="41" r="24" stroke="#fffbe0" stroke-dasharray="1 5.28"/>
+        <circle cx="84" cy="41" r="17" fill="#fff3bd" opacity="calc(1 - var(--sky-night))"/>
+        <path d="M92 23A20 20 0 1 0 102 52A21 21 0 0 1 92 23Z" fill="#fffce4" opacity="var(--sky-night)"/>
+      </g>
+      <g class="sky-dark" stroke="currentColor">
+        <circle cx="84" cy="42" r="24" stroke-width="6" opacity=".14"/>
+        <circle cx="84" cy="42" r="20" fill="#102733" stroke-width="1.5"/>
+        <g class="sky-dial"><circle cx="84" cy="42" r="33" stroke-dasharray="1 4.18"/><path d="M51 42A33 33 0 0 1 84 9"/><circle cx="84" cy="9" r="2.6" fill="currentColor"/></g>
+        <ellipse cx="84" cy="42" rx="65" ry="6.5" transform="rotate(-16 84 42)"/>
+      </g>
+      <g class="sky-neo" stroke="var(--neo-accent-ink)" stroke-width="1.4">
+        <path d="M84 -6V19M84 49V60"/><circle cx="84" cy="18" r="4" fill="var(--neo-rose)"/>
+        <path d="M66 43Q70 39 70 34A14 14 0 0 1 98 34Q98 39 102 43Q84 51 66 43Z" fill="var(--neo-bell)"/>
+        <path d="M68 39Q84 45 100 39"/><path d="M82 24Q75 27 75 34" stroke="#fff9eb" stroke-width="3" stroke-linecap="round"/>
+        <circle cx="84" cy="50" r="3.2" fill="var(--neo-rose)"/><path d="M80 57H88L92 74L85 70L81 75Z" fill="var(--neo-rose)"/>
+      </g>
+      <g class="sky-prism" stroke="#fff" stroke-width="1.2">
+        <path d="M84 10L108 31L84 69L60 31Z" fill="var(--prism-lilac)"/><path d="M84 10L108 31L84 36Z" fill="#ffe689"/>
+        <path d="M84 10L60 31L84 36Z" fill="var(--prism-pink)"/><path d="M84 36L108 31L84 69Z" fill="var(--prism-mint)"/>
+        <path d="M84 10L74 34L84 69L94 34Z" fill="#ffffff70"/>
+      </g>
+      <path class="sky-glints" fill="currentColor" d="M116 11Q117 21 125 22Q117 23 116 33Q115 23 107 22Q115 21 116 11M32 31L34 38L40 40L34 42L32 49L30 42L24 40L30 38ZM143 50L144 54L148 55L144 56L143 60L142 56L138 55L142 54Z"/>
+    </svg>
+  </div>
   <noscript>此控制台需要 JavaScript 完成认证。请启用脚本后刷新；不要在非可信页面输入私钥口令。</noscript>
   <a class="skip-link" href="#thread">跳到对话</a>
   <!-- 读屏专用：关键状态播报（不逐字轰炸） -->
@@ -387,6 +427,7 @@
             </button>
           </div>
           <span class="composer-star" aria-hidden="true"></span>
+          <span class="persistent-glint" aria-hidden="true"></span>
           <button class="btn-send" id="sendBtn" type="submit" aria-label="发送消息"></button>
           <button class="btn-stop" id="stopBtn" type="button" hidden>停止</button>
         </form>
@@ -403,6 +444,7 @@
         </div>
         <div class="agent-rail-top">
           <section class="agent-card agent-workbench" id="agentProgressCard" aria-label="Agent 详情与工作台">
+            <span class="persistent-glint" aria-hidden="true"></span>
             <div class="agent-fixed">
               <div class="agent-head">
                 <div class="agent-avatar" aria-hidden="true">
@@ -1205,7 +1247,7 @@
   <script src="{{ url_for('web.static', filename='js/wb/tool-output.js') }}?v=1" defer></script>
   <script src="{{ url_for('web.static', filename='js/fonts.js') }}?v=1" defer></script>
   <script src="{{ url_for('web.static', filename='js/personalization.js') }}?v=10" defer></script>
-  <script src="{{ url_for('web.static', filename='js/app.js') }}?v=91" defer></script>
+  <script src="{{ url_for('web.static', filename='js/app.js') }}?v=93" defer></script>
   <script src="{{ url_for('web.static', filename='js/mobile.js') }}?v=6" defer></script>
 </body>
 </html>

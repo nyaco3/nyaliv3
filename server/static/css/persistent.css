@@ -1,0 +1,217 @@
+/* 第八档：天空在应用背后，阅读面与输入台沿用原主题。 */
+.persistent-sky {
+  position: fixed; inset: 0; z-index: 0; contain: strict; overflow: hidden; pointer-events: none;
+  visibility: hidden; opacity: 0; color: #fffdf3;
+  --light: color-mix(in srgb, var(--night), var(--day) var(--sky-day));
+  --zenith: color-mix(in srgb, var(--light), var(--sunset) var(--sky-gold));
+  --horizon: color-mix(in srgb, var(--mist), var(--gold) var(--sky-gold));
+  background: linear-gradient(165deg, var(--zenith), var(--horizon) 49%, var(--mist) 73%, var(--zenith));
+}
+:root[data-persistent] .persistent-sky { visibility: visible; opacity: 1; }
+.persistent-sky::before, .persistent-sky::after { content: ''; position: absolute; inset: 0; }
+.persistent-sky::before {
+  background: radial-gradient(circle at 23px 17px, currentColor 1px, transparent 1.8px) 0 0 / 137px 73px,
+    radial-gradient(circle at 65px 45px, currentColor 1.5px, transparent 2px) 0 0 / 199px 127px,
+    radial-gradient(circle at 47px 8px, currentColor 1px, transparent 1.5px) 0 0 / 89px 163px;
+  opacity: calc(.24 + var(--sky-night) * .65);
+}
+.sky-horizon { position: absolute; top: 0; width: 100%; height: 160px; }
+.sky-arcs { opacity: .5; }
+.sky-clouds { opacity: .35; }
+.sky-emblem { position: absolute; top: env(safe-area-inset-top, 0px); left: 36%; width: 160px; height: 80px; margin-left: -80px; }
+.sky-emblem > g { display: none; }
+:root[data-theme="classic"] .sky-classic, :root[data-theme="dark"] .sky-dark,
+:root[data-theme="neo"] .sky-neo, :root[data-theme="prism"] .sky-prism { display: inline; }
+
+/* 经典 · 暮色星穹 */
+:root[data-theme="classic"] .persistent-sky {
+  --night: #968cd2; --day: #9bdbef; --sunset: #dab0df; --mist: var(--cream-100); --gold: #ffcf9c;
+}
+:root[data-theme="classic"] .persistent-sky::after {
+  background: radial-gradient(ellipse at 10% 95%, #94ded89c, transparent 43%),
+    radial-gradient(ellipse at 85% 80%, #efbfe980, transparent 45%);
+}
+:root[data-persistent] {
+  --sky-accent: #9369c7; --sky-shine: var(--yellow-200);
+  --sky-symbol: radial-gradient(circle at 82% 17%, #dd9953 0 8%, transparent 10%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%239369c7' d='M10 0Q12 10 21 12Q12 14 10 24Q9 14 0 12Q9 10 10 0'/%3E%3C/svg%3E");
+  --sky-rail: linear-gradient(90deg, transparent 30%, var(--mint-200), #c8b8f3, var(--sky-accent));
+}
+
+/* 暗黑 · 深空观测站。盘面按本地时间定位，小卫星另走一分钟一圈。 */
+:root[data-theme="dark"] .persistent-sky {
+  --night: #101d31; --day: #1b4147; --sunset: #363250; --mist: #11252b; --gold: #443541;
+  color: var(--mint-500);
+}
+:root[data-theme="dark"] .sky-clouds, :root[data-theme="prism"] .sky-clouds { display: none; }
+:root[data-theme="dark"] .persistent-sky::after {
+  background: linear-gradient(#89e3cd17 1px, transparent 1px) 0 0 / 32px 32px,
+    linear-gradient(90deg, #89e3cd17 1px, transparent 1px) 0 0 / 32px 32px,
+    radial-gradient(ellipse at 36% 0, #3accac45, transparent 42%);
+}
+.sky-dial { transform-origin: 84px 42px; transform: rotate(var(--sky-phase)); }
+:root[data-persistent][data-theme="dark"] {
+  --sky-accent: var(--mint-500); --sky-shine: #70dacb;
+  --sky-symbol: radial-gradient(circle at 50% 9%, #eafff9 0 10%, transparent 12%),
+    radial-gradient(circle, var(--sky-accent) 26%, transparent 30% 53%, var(--mint-300) 56% 63%, transparent 65%);
+  --sky-rail: repeating-linear-gradient(90deg, #213c37a6 0 1px, transparent 1px 3.125%), linear-gradient(90deg, #487768, #a4f7d9);
+}
+
+/* 云铃 · 晚风云海 */
+:root[data-theme="neo"] .persistent-sky {
+  --night: #bca7e2; --day: #b9dcf4; --sunset: var(--neo-rose); --mist: var(--neo-lilac); --gold: var(--neo-bell);
+}
+:root[data-theme="neo"] .sky-clouds { opacity: .63; }
+:root[data-theme="neo"] .sky-arcs { stroke: var(--neo-violet-ink); opacity: .28; }
+:root[data-theme="neo"] .persistent-sky::after {
+  background: radial-gradient(ellipse 16% 12% at 12% 101%, #fff3f0e0 98%, transparent),
+    radial-gradient(ellipse 23% 14% at 42% 105%, #fff6f8cb 98%, transparent),
+    radial-gradient(ellipse 27% 13% at 83% 103%, #fff8ebcf 98%, transparent);
+}
+.sky-neo { transform-origin: 84px 0; }
+:root[data-persistent][data-theme="neo"] {
+  --sky-accent: var(--neo-accent-ink); --sky-shine: var(--neo-rose);
+  --sky-symbol: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cg stroke='%23835b81' stroke-width='1.6' fill='%23ffe5ba'%3E%3Ccircle cx='12' cy='4' r='2.5'/%3E%3Ccircle cx='12' cy='19' r='3' fill='%23efa5a1'/%3E%3Cpath d='M4 17Q6 15 6 11C6 3 18 3 18 11Q18 15 20 17Q12 20 4 17ZM5 14Q12 17 19 14'/%3E%3C/g%3E%3C/svg%3E");
+  --sky-rail: linear-gradient(90deg, var(--neo-vine), #a883c1 68%, var(--neo-rose));
+}
+
+/* PRiSM · 安可天空：给现有晴空叠加透光色片，不另造一套天空动画。 */
+:root[data-theme="prism"] .persistent-sky {
+  --night: #362695cf; --day: #6375ee50; --sunset: #be4d9b8c; --mist: #8784ef4d; --gold: #ffc47d60;
+  color: #fff;
+}
+:root[data-theme="prism"] .persistent-sky::after {
+  background: linear-gradient(134deg, transparent 17%, #70fbeb60 17% 21%, #ffe38e50 21% 22%, transparent 22% 78%, #7ddaff70 78% 86%, transparent 86%),
+    linear-gradient(41deg, transparent 58%, #ff81d766 58% 71%, #fdf9ff73 71% 73%, transparent 73%);
+  z-index: -1;
+}
+:root[data-persistent][data-theme="prism"] {
+  --sky-accent: #7951c2; --sky-shine: #52d9dc;
+  --sky-symbol: conic-gradient(from 51deg, #7cebd9 0 36%, #9a84f0 36% 72%, #ff8fb1 72% 86%, #ffdc70 86%);
+}
+:root[data-persistent][data-theme="prism"] #effortPop {
+  --sky-rail: var(--prism-spectrum);
+}
+:root[data-persistent][data-theme="prism"] #effortName,
+:root[data-persistent][data-theme="prism"] #mParamsName {
+  background: var(--prism-iris); color: var(--prism-ink); border-radius: 4px; position: relative; overflow: hidden;
+}
+:root[data-persistent][data-theme="prism"] #mParamsName { padding-inline: .25em; }
+:root[data-theme="prism"][data-persistent]:not([data-persistent-live]) .psky :is(.psky-cloud, .psky-aurora, .psky-moon, .psky-meteor, .psky-shine),
+:root[data-theme="prism"][data-sky-paused] .psky * { animation-play-state: paused; }
+
+/* 中间开一扇天窗，品牌与参数两侧仍垫原主题底色。 */
+:root[data-persistent] .topbar {
+  background: linear-gradient(90deg, var(--card-bg), color-mix(in srgb, var(--card-bg) 86%, transparent) 16%,
+    transparent 30% 42%, color-mix(in srgb, var(--card-bg) 88%, transparent) 63%, var(--card-bg));
+  -webkit-backdrop-filter: none; backdrop-filter: none;
+}
+:root[data-persistent] :is(.brand-sub, .ctl-label) { color: var(--brown-600); }
+:root[data-persistent]:not([data-theme="prism"]) .thread {
+  border-radius: var(--radius-md); background-color: color-mix(in srgb, var(--cream-100) 96%, transparent);
+}
+:root[data-persistent]:not([data-theme="prism"]) :is(.rail, .agent-card) {
+  border-color: color-mix(in srgb, var(--sky-accent) 28%, var(--cream-300));
+  box-shadow: 0 6px 22px -12px var(--sky-accent), var(--shadow-soft);
+}
+:root[data-persistent] .conv-item.active:not(.is-running) .conv-main {
+  background-image: linear-gradient(110deg, color-mix(in srgb, var(--sky-accent) 12%, transparent), transparent);
+}
+:root[data-persistent] :is(#effortBtn, #mParamsBtn, #effortPop) {
+  border-color: color-mix(in srgb, var(--sky-accent) 46%, var(--cream-300));
+}
+:root[data-persistent] :is(#effortBtn, #mParamsBtn) .effort-dot {
+  position: relative; background: transparent; box-shadow: none;
+}
+:root[data-persistent] #effortPop .effort-thumb-vis { background: var(--white); }
+:root[data-persistent] :is(#effortBtn, #mParamsBtn) .effort-dot::before,
+:root[data-persistent] #effortPop .effort-thumb-vis::before {
+  content: ''; position: absolute; inset: -2px; background: var(--sky-symbol) center / contain no-repeat; pointer-events: none;
+}
+:root[data-persistent][data-theme="prism"] :is(.effort-dot, .effort-thumb-vis)::before {
+  clip-path: polygon(50% 0, 99% 37%, 50% 100%, 1% 37%);
+}
+:root[data-persistent] #effortPop .effort-track-fill { background: var(--sky-rail); overflow: hidden; }
+:root[data-persistent] #effortPop :is(.effort-pop-name, .effort-stops span:last-child) { color: var(--sky-accent); font-weight: 700; }
+:root[data-persistent][data-theme="prism"] #effortPop .effort-stops span:last-child { color: var(--prism-ink); }
+:root[data-persistent] #reasoningDeadline:not(:focus, :disabled) { border-color: color-mix(in srgb, var(--sky-accent) 52%, var(--cream-300)); }
+
+/* 扫光只落在卡片上沿，不占用贴图、焦点环和输入区。 */
+.persistent-glint { display: none; }
+:root[data-persistent-live] .persistent-glint {
+  display: block; pointer-events: none; position: absolute; top: 0; left: 14%; right: 14%; height: 2px;
+  overflow: hidden; border-radius: 2px; background: linear-gradient(90deg, transparent, var(--sky-accent), transparent);
+}
+:root[data-persistent-live] #agentProgressCard {
+  border-color: color-mix(in srgb, var(--sky-accent) 75%, var(--cream-300));
+  box-shadow: inset 0 0 15px -8px var(--sky-shine), var(--shadow-soft);
+}
+:root[data-persistent-live] .composer .persistent-glint { left: 29%; right: 29%; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .persistent-sky { transition: opacity .48s ease, visibility .48s; }
+  :root[data-persistent-live] .sky-clouds { animation: sky-drift 24s ease-in-out alternate infinite; }
+  :root[data-persistent-live][data-theme="classic"] .sky-meteor { animation: sky-shoot 32s 3s linear infinite; }
+  :root[data-persistent-live][data-theme="dark"] .sky-dial { animation: sky-sidereal 180s linear infinite; }
+  :root[data-persistent-live] .sky-glints { animation: sky-twinkle 4.5s ease-in-out alternate infinite; }
+  :root[data-persistent-live] .sky-neo { animation: sky-bell 6s ease-in-out infinite; }
+  :root[data-persistent-live][data-theme="prism"] .persistent-sky::after { animation: sky-twinkle 8s ease-in-out alternate infinite; }
+  :root[data-persistent-live][data-theme="classic"] :is(#effortBtn, #mParamsBtn) .effort-dot::before { animation: sky-twinkle 3s ease-in-out alternate infinite; }
+  :root[data-persistent-live][data-theme="dark"] :is(#effortBtn, #mParamsBtn) .effort-dot::before { animation: sky-orbit 60s linear infinite; }
+  :root[data-persistent-live][data-theme="neo"] :is(#effortBtn, #mParamsBtn) .effort-dot::before { transform-origin: 50% 10%; animation: sky-bell 6s ease-in-out infinite; }
+  :root[data-persistent-live][data-theme="prism"] :is(#effortName, #mParamsName)::after,
+  :root[data-persistent-live] .persistent-glint::after, :root[data-sky-entry] #effortPop .effort-track-fill::before {
+    content: ''; position: absolute; inset: 0; background: linear-gradient(110deg, transparent 20%, var(--sky-shine), #fff, transparent 74%);
+    animation: sky-sweep 6s ease-in-out infinite;
+  }
+  :root[data-sky-entry] #effortPop .effort-track-fill::before { animation: sky-sweep 1.15s both; }
+  :root[data-sky-entry] :is(#effortBtn, #mParamsBtn) .effort-dot::before,
+  :root[data-sky-entry] #effortPop .effort-thumb-vis::before { animation: sky-bloom .72s ease-out; }
+  :root[data-sky-entry][data-theme="neo"] .sky-neo { animation: sky-chime 1.2s ease-out; }
+  :root[data-sky-entry] #effortPop .effort-thumb-vis::after {
+    content: ''; position: absolute; inset: 0; border: 1px solid var(--sky-accent); border-radius: 50%;
+    animation: sky-ripple 1s .18s ease-out both;
+  }
+  :root[data-sky-entry]:is([data-theme="classic"], [data-theme="prism"]) #effortPop .effort-thumb-vis::after {
+    inset: 5px; border: 0; border-radius: 1px;
+    box-shadow: -22px -8px var(--sky-shine), -15px 13px var(--effort-purple), -8px -19px var(--pink-300),
+      14px -14px var(--sky-accent), 17px 6px var(--sky-shine);
+    animation-name: sky-burst;
+  }
+  :root[data-sky-paused] :is(.persistent-sky, .persistent-sky *, .persistent-glint, #effortName, #mParamsName)::after,
+  :root[data-sky-paused] .persistent-sky *, :root[data-sky-paused] :is(#effortBtn, #mParamsBtn) .effort-dot::before { animation-play-state: paused !important; }
+}
+@keyframes sky-drift { from { transform: translateX(-1%); } to { transform: translateX(2%); } }
+@keyframes sky-sidereal { from { rotate: 0turn; } to { rotate: 1turn; } }
+@keyframes sky-shoot {
+  0% { transform: translate(0, 0); opacity: 0; }
+  1.2% { opacity: var(--sky-night); }
+  4%, 100% { transform: translate(-310px, 60px); opacity: 0; }
+}
+@keyframes sky-twinkle { from { opacity: .5; } to { opacity: 1; } }
+@keyframes sky-bell { 0%, 100% { transform: rotate(-5deg); } 50% { transform: rotate(5deg); } }
+@keyframes sky-orbit { to { transform: rotate(1turn); } }
+@keyframes sky-sweep { 0% { transform: translateX(-100%); } 65%, 100% { transform: translateX(100%); } }
+@keyframes sky-bloom { from { transform: scale(.4) rotate(-45deg); } 55% { transform: scale(1.27) rotate(12deg); } }
+@keyframes sky-chime { 20% { transform: rotate(17deg); } 42% { transform: rotate(-11deg); } 68% { transform: rotate(6deg); } }
+@keyframes sky-ripple { from { transform: scale(.8); } to { transform: scale(3.2); opacity: 0; } }
+@keyframes sky-burst { from { transform: scale(.2); } to { transform: scale(1.3) rotate(42deg); opacity: 0; } }
+
+@media (max-width: 1080px) {
+  .sky-emblem { left: 29%; }
+  :root[data-persistent] .topbar { background: linear-gradient(90deg, var(--card-bg) 9%, transparent 29%, var(--card-bg) 54%); }
+}
+@media (max-width: 760px), (max-height: 500px) and (pointer: coarse) {
+  .sky-emblem { height: 56px; left: 41%; }
+  :root[data-persistent] .topbar { background: color-mix(in srgb, var(--card-bg) 69%, transparent); }
+  :root[data-persistent] .m-title { text-shadow: 0 0 5px var(--card-bg); }
+  .sky-meteor { display: none; }
+  :root[data-persistent]:not([data-theme="prism"]) .thread { border-radius: 0 0 var(--radius-md) var(--radius-md); }
+  :root[data-sky-entry] #effortPop .effort-thumb-vis::after { display: none; }
+}
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  :root[data-persistent] .topbar, :root[data-persistent] .thread { background: var(--card-bg); }
+}
+@media (forced-colors: active) {
+  .persistent-sky, .persistent-glint { display: none !important; }
+}
