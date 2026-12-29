@@ -17,7 +17,7 @@ class WriteFileTool(Tool):
     @property
     def description(self) -> str:
         return (
-            '写入一个文件，若文件不存在则先创建文件（及其目录），'
+            '写入一个文件，原样保留传入的换行符。若文件不存在则先创建文件（及其目录），'
             '使用 overwrite=True 可覆写现有文件'
         )
 
@@ -47,7 +47,7 @@ class WriteFileTool(Tool):
                 result_consumer(f'创建目录失败：{e}', False)
                 return {'ok': False, 'msg': f'创建目录失败：{e}'}
         try:
-            with open(path, 'w', encoding=encoding) as f:
+            with open(path, 'w', encoding=encoding, newline='') as f:
                 f.write(content)
         except Exception as e:
             result_consumer(f'写入文件失败：{e}', False)
@@ -69,8 +69,11 @@ def _source_lines(text: str) -> list[str]:
 
 
 def _newline(text: str, default='\n') -> str:
-    found = re.search(r'\r\n|\r|\n', text)
-    return found.group() if found else default
+    # Windows 重复转换产生的 CRCRLF 仍按 CRLF 选取样式，不改变物理行号。
+    found = re.search(r'\r*\n|\r', text)
+    if not found:
+        return default
+    return '\r\n' if found.group().endswith('\r\n') else found.group()
 
 
 def _with_newline_style(text: str, newline: str) -> str:
@@ -92,6 +95,7 @@ class EditFileTool(Tool):
             '编辑前先用 read_file 查看当前内容。支持两种互斥方式：'
             '①旧方式 old_content/new_content：默认精确文本替换，也保留 use_regex 正则和 multi_replace；'
             '使用最短且语义明确的唯一片段，勿为局部修改复制整段函数。多处匹配默认拒绝。'
+            '旧模式中单个换行匹配可用显式 CRLF 替换，否则沿用原换行风格。'
             '②批量行方式 edits + expected_revision：revision 照抄 read_file 返回值；'
             '各区间均使用同一修改前文件的真实行号，首尾包含，不因前一处修改重新编号。'
             '区间必须非空且不重叠；new_content 为空表示删除。非空替换自动保持原区间的末尾换行边界。'
@@ -204,7 +208,10 @@ class EditFileTool(Tool):
             start, end = source_offset(match.start()), source_offset(match.end())
             parts.append(text[cursor:start])
             replacement = match.expand(new_content) if use_regex else new_content
-            parts.append(_with_newline_style(replacement, _newline(text[start:end], default_eol)))
+            if match.group() == '\n' and replacement == '\r\n':
+                parts.append(replacement)
+            else:
+                parts.append(_with_newline_style(replacement, _newline(text[start:end], default_eol)))
             cursor = end
         parts.append(text[cursor:])
         return ''.join(parts), len(matches), len(selected)
@@ -237,6 +244,10 @@ class EditFileTool(Tool):
             message = f'编辑失败：{exc}'
             result_consumer(message, False)
             return {'ok': False, 'msg': message}
+        if revision == snapshot.revision:
+            message = f'匹配 {matches} 处，但内容无变化，未修改文件：{path}'
+            result_consumer(message)
+            return {'ok': True, 'msg': message, 'matches': matches, 'replaced': 0, 'revision': revision}
         result_consumer(f'修改文件: {os.path.basename(path)} ({replaced}次修改)')
         return {'ok': True, 'msg': f'已修改 {path}：{replaced} 处',
                 'matches': matches, 'replaced': replaced, 'revision': revision}
