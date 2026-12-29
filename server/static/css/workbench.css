@@ -917,7 +917,69 @@
   color: var(--brown-400);
 }
 
-/* 待办：直接列表，不嵌套子卡片 */
+/* 主待办保持平铺，子代理各自复用下方的分段进度条与编号列表。 */
+.wb-children-title {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  color: var(--brown-500);
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+.wb-children-title:not(:first-child) { margin-top: 0.4rem; }
+.wb-children-title::after {
+  content: '';
+  flex: 1;
+  border-top: 1px dashed var(--cream-300);
+}
+.wb-subagent {
+  flex: none;
+  min-width: 0;
+  border: 1px solid var(--cream-300);
+  border-radius: var(--radius-sm);
+  background: var(--card-bg);
+  padding: 0.32rem 0.6rem;
+}
+.wb-child-head {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.72rem;
+}
+.wb-child-jump, .wb-child-toggle {
+  padding: 0;
+  min-height: 1.8rem;
+  border: none;
+  background: transparent;
+  font: inherit;
+  color: var(--mint-500);
+  cursor: pointer;
+}
+.wb-child-jump {
+  flex: 1;
+  text-align: left;
+  font-weight: 600;
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--brown-600);
+}
+.wb-child-jump::before { content: '◈'; color: var(--mint-500); margin-right: 0.35rem; }
+.wb-child-jump:hover { text-decoration: underline; }
+.wb-child-toggle { min-width: 1.6rem; font-variant-numeric: tabular-nums; }
+.wb-child-toggle:hover { background: var(--mint-50); border-radius: var(--radius-sm); }
+.wb-child-head button:focus-visible { outline: 2px solid var(--mint-500); outline-offset: 1px; }
+.wb-child-state { color: var(--mint-500); font-size: 0.66rem; }
+.wb-subagent:is(.is-error, .is-waiting) .wb-child-state { color: var(--coral); }
+.wb-subagent:is(.is-error, .is-waiting) { border-color: var(--coral); }
+.wb-child-meta { font-size: 0.66rem; color: var(--brown-500); overflow-wrap: anywhere; }
+.wb-child-body { padding-top: 0.35rem; }
+.wb-child-body .todo-body { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .wb-child-head button { min-height: 2.6rem; }
+  .wb-child-toggle { min-width: 2.6rem; }
+}
 .wb-todo-head {
   display: flex;
   align-items: center;
@@ -944,7 +1006,10 @@
 .wb-todo-segment + .wb-todo-segment { border-left: 1px solid var(--card-bg); }
 .wb-todo-segment[data-status="completed"],
 .wb-todo-segment[data-status="in_progress"] { background: var(--mint-300); }
-.wb-todo-segment[data-status="in_progress"] { animation: wb-todo-breathe 1.6s ease-in-out infinite; }
+.wb-todo-segment[data-status="in_progress"] {
+  animation: wb-todo-breathe 1.6s ease-in-out infinite;
+  mask-image: repeating-linear-gradient(120deg, black 0 4px, transparent 4px 7px);
+}
 .wb-todo-segment[data-status="cancelled"] {
   background: repeating-linear-gradient(135deg, var(--brown-400) 0 2px, var(--cream-300) 2px 4px);
 }

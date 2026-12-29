@@ -8,13 +8,10 @@
 [data-chat-detail="concise"] #thread .tool-chip,
 [data-chat-detail="concise"] #thread .image-generation-status,
 [data-chat-detail="concise"] #thread .state-block[data-ns="todo"],
-[data-chat-detail="concise"] #thread .subagent-head,
-[data-chat-detail="concise"] #thread .subagent-resume,
-[data-chat-detail="concise"] #thread .subagent-task,
-[data-chat-detail="concise"] #thread .subagent-switch,
-[data-chat-detail="concise"] #thread .subagent-control-status:not(.is-error),
-[data-chat-detail="concise"] #thread .subagent-card:not(.error) > .subagent-result,
-[data-chat-detail="concise"] #thread .subagent-body > .content {
+[data-chat-detail="concise"] #thread .subagent-group-head,
+[data-chat-detail="concise"] #thread .subagent-card:not(.is-inspecting) :is(.subagent-head, .subagent-task, .subagent-latest, .subagent-switch, .subagent-control-status:not(.is-error)),
+[data-chat-detail="concise"] #thread .subagent-card:not(.is-inspecting):not(.error) .subagent-result,
+[data-chat-detail="concise"] #thread .subagent-card:not(.is-inspecting) .subagent-body > .content {
   display: none !important;
 }
 
@@ -31,9 +28,10 @@
 
 /* 绝不能隐藏子代理祖先：审批/提问、失败、独立图片及 App Block 必须穿透收起态。
    不移动 iframe，不改 collapsed 类，切回详细档仍保留原折叠及输入状态。 */
-[data-chat-detail="concise"] #thread .subagent-card,
-[data-chat-detail="concise"] #thread .subagent-card .subagent-body,
-[data-chat-detail="concise"] #thread .subagent-card.collapsed .subagent-body {
+[data-chat-detail="concise"] #thread .subagent-group,
+[data-chat-detail="concise"] #thread .subagent-grid,
+[data-chat-detail="concise"] #thread .subagent-card:not(.is-inspecting),
+[data-chat-detail="concise"] #thread .subagent-card:not(.is-inspecting) :is(.subagent-scroll, .subagent-log, .subagent-body) {
   display: contents !important;
 }
 

@@ -7,7 +7,7 @@ from contextvars import ContextVar
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from client import ModelAPIError
+from client import ModelAPIError, _responses_input, api_messages
 from message import MessageSeq
 from server import engine, model_retry
 from tools.read_tools import ReadFileTool
@@ -182,6 +182,86 @@ class ModelLoggingTests(EngineLoggingTests):
         self.assertEqual(self.one('model.retry.manual')['reason'], 'retry')
         self.assertEqual(self.one('model.retry.recovered')['reason'], 'manual')
         self.assertEqual([row['round'] for row in self.events('model.request.started')], [1, 1])
+
+
+class SubagentGroupTests(EngineLoggingTests):
+    def setUp(self):
+        super().setUp()
+        tools = {'subagent': SimpleNamespace(streaming=True),
+                 'lookup': SimpleNamespace(parallel_safe=True, spill_exempt=True, execute=lambda **kw: 'found')}
+        self.prompt.get_tool_by_name = tools.get
+        self.child_prompt = SimpleNamespace(build=lambda: 'system', _effective_tools=lambda: [])
+        self.enterContext(patch.object(engine, 'make_subagent_prompt', return_value=self.child_prompt))
+        self.enterContext(patch.object(engine, '_parallel_limit', return_value=2))
+        self.enterContext(patch.object(engine, 'run_agent', self.run_child))
+
+    @staticmethod
+    def run_child(seq, *args, **kwargs):
+        seq.assistant('answer')
+        yield STOP
+
+    @staticmethod
+    def child(task, **options):
+        args = {'type': 'read', 'task': task, **options}
+        return {'id': task, 'function': {'name': 'subagent', 'arguments': json.dumps(args)}}
+
+    def test_groups_follow_parallel_segments_without_changing_model_input(self):
+        calls = [self.child('a'), {'id': 'b', 'function': {'name': 'lookup', 'arguments': '{}'}},
+                 self.child('c', type='work', parallel=True), self.child('d', parallel=False),
+                 self.child('e'), self.child('f'), self.child('g', parallel=False),
+                 self.child('h'), {'id': 'i', 'function': {'name': 'lookup', 'arguments': '{}'}}]
+        expected = MessageSeq()
+        expected.assistant('', tool_calls=json.loads(json.dumps(calls)))
+        self.seq.assistant('', tool_calls=calls)
+        events = list(engine._execute_calls(self.seq, self.prompt, calls, model='demo'))
+        records = [json.loads(m['content']) for m in self.seq.to_list() if m['role'] == 'subagent']
+        self.assertEqual([r['task'] for r in records], list('acdefgh'))
+        for first, second in ((records[0], records[1]), (records[3], records[4])):
+            self.assertIsInstance(first['group_id'], str)
+            self.assertTrue(first['group_id'])
+            self.assertEqual(first['group_id'], second['group_id'])
+            self.assertEqual((first['group_size'], second['group_size']), (2, 2))
+        self.assertNotEqual(records[0]['group_id'], records[3]['group_id'])
+        for single in (records[2], records[5], records[6]):
+            self.assertNotIn('group_id', single)
+            self.assertNotIn('group_size', single)
+        for record in records:
+            edges = [e for e in events if e.get('id') == record['id'] and 'state' in e]
+            self.assertEqual([e['state'] for e in edges], ['start', 'done'])
+            for event in edges:
+                for key in ('group_id', 'group_size'):
+                    self.assertEqual(event.get(key), record.get(key))
+        for call in calls:
+            expected.tool('found' if call['function']['name'] == 'lookup' else 'answer', call['id'])
+        self.assertEqual(api_messages(self.seq), api_messages(expected))
+        self.assertEqual(_responses_input(self.seq), _responses_input(expected))
+
+    def test_group_survives_pending_cancel_and_manual_resume(self):
+        def ask(*args, **kwargs):
+            yield {'type': 'question', 'id': 'q'}
+            return {'pending': True, 'id': 'q'}
+
+        group = {'group_id': 'batch', 'group_size': 2}
+        call = self.child('a', type='work', parallel=True)
+        with patch.object(engine, 'run_agent', ask):
+            gen = engine._execute_subagent_stream(self.seq, self.prompt, call, model='demo', ui_group=group)
+            with self.assertRaises(StopIteration) as stopped:
+                while True:
+                    next(gen)
+        store = Mock()
+        engine._finish_pending_child(self.seq, call, stopped.exception.value['subagent'], store, 'conv')
+        record = json.loads(self.seq.to_list()[0]['content'])
+        meta = store.set_state.call_args.args[-1]
+        data = {'subagent': {**meta, 'events': record['events']}, 'call': call, 'subagent_resume': (0, 1)}
+        events = list(engine._resume_subagent_pending(
+            data, None, self.seq, self.prompt, None,
+            prepared=(self.child_prompt, engine._restore_messages(meta['messages'])),
+        ))
+        edges = [event for event in events if 'state' in event]
+        self.assertEqual([e['state'] for e in edges], ['start', 'done'])
+        for item in [record, *edges, json.loads(self.seq.to_list()[0]['content'])]:
+            self.assertEqual({key: item[key] for key in group}, group)
+        self.assertEqual(self.seq.to_list()[1]['content'], 'answer')
 
 
 class ToolLoggingTests(EngineLoggingTests):

@@ -6064,8 +6064,80 @@ button {
   }
 }
 
-/* 子代理卡片（subagent 流段）：独立对话循环的工作过程实时展示 */
+/* 仅并排监看时借用聊天栏两侧的留白，不改变正文的个性化行宽。 */
+.msg-assistant:has(.subagent-group) { container-type: inline-size; }
+.subagent-group:has(.subagent-card:not(.collapsed) ~ .subagent-card:not(.collapsed)) {
+  width: min(100cqi, 1600px);
+  align-self: center;
+}
+/* 组内保留各自的控制、审批和工作过程，视觉上共用一个外框。 */
+.subagent-group {
+  container: agents / inline-size;
+  min-width: 0;
+  align-self: stretch;
+  margin-block: 0.35rem;
+  border: 1px solid var(--mint-300);
+  border-radius: var(--radius-sm);
+  background: var(--card-bg);
+}
+.subagent-group-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  padding: 0.65rem 0.8rem;
+  color: var(--mint-500);
+  font-size: 0.78rem;
+}
+.subagent-group-count, .subagent-activity {
+  color: var(--brown-500);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+}
+.subagent-group-progress {
+  flex: 1;
+  min-width: 2rem;
+  height: 0.32rem;
+  border: 0;
+  border-radius: var(--radius-full);
+  overflow: hidden;
+  appearance: none;
+  background: var(--cream-300);
+  color: var(--mint-300);
+}
+.subagent-group-progress::-webkit-progress-bar { background: var(--cream-300); }
+.subagent-group-progress::-webkit-progress-value { background: var(--mint-300); }
+.subagent-group-progress::-moz-progress-bar { background: var(--mint-300); }
+.subagent-grid {
+  --columns: 1;
+  display: grid;
+  grid-template-columns: repeat(min(var(--open, 1), var(--columns)), minmax(0, 1fr));
+}
+@container agents (min-width: 640px) { .subagent-grid { --columns: 2; } }
+@container agents (min-width: 1050px) { .subagent-grid { --columns: 3; } }
+@container agents (min-width: 1400px) { .subagent-grid { --columns: 4; } }
+.subagent-grid > .subagent-card {
+  margin: 0.3rem;
+  border: 1px solid var(--cream-300);
+  background: transparent;
+}
+.subagent-grid > .collapsed {
+  grid-column: 1 / -1;
+  order: 1;
+  margin: 0;
+  border: 0;
+  border-top: 1px solid var(--cream-300);
+  border-radius: 0;
+}
+.subagent-grid > .collapsed:last-child { border-radius: 0 0 var(--radius-sm) var(--radius-sm); }
+.subagent-grid > .is-focused { grid-column: 1 / -1; }
+.subagent-grid:has(> .is-focused) > :not(.is-focused, .is-waiting, :has(.run-retry-wait)) { display: none; }
+.subagent-group-count.is-error, .subagent-card.error :is(.subagent-badge, .subagent-activity),
+.subagent-card.is-waiting .subagent-activity { color: var(--coral); }
+.subagent-card.done .subagent-activity { color: var(--mint-500); }
 .subagent-card {
+  container: agent / inline-size;
+  position: relative;
   align-self: stretch;
   display: flex;
   flex-direction: column;
@@ -6172,6 +6244,9 @@ button {
   cursor: default;
 }
 .subagent-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-weight: 600;
   font-size: 0.78rem;
   color: var(--mint-500);
@@ -6183,8 +6258,40 @@ button {
   color: var(--brown-500);
   white-space: pre-wrap;
   word-break: break-word;
+  padding-block: 0.4rem;
+  border-block: 1px dashed var(--cream-300);
 }
-
+.subagent-task summary { cursor: pointer; color: var(--mint-500); width: fit-content; }
+.subagent-task[open] summary { margin-bottom: 0.45rem; }
+.subagent-scroll {
+  height: clamp(240px, 36dvh, 420px);
+  flex-grow: 1;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior-y: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--mint-300) transparent;
+  overflow-anchor: none;
+}
+.subagent-card.is-focused > .subagent-scroll { height: clamp(280px, 62dvh, 760px); }
+.subagent-log { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.4rem; }
+.subagent-all, .subagent-focus, .subagent-latest {
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--mint-300);
+  border-radius: var(--radius-full);
+  font: inherit;
+  font-size: 0.74rem;
+  background: var(--card-bg);
+  color: var(--mint-500);
+  cursor: pointer;
+}
+.subagent-focus { font-size: 1rem; border: 0; background: transparent; order: -1; }
+.subagent-latest { position: absolute; right: 1.25rem; bottom: 1rem; box-shadow: var(--shadow-medium); }
+:is(.subagent-all, .subagent-focus, .subagent-latest):hover { background: var(--cream-200); }
+:is(.subagent-all, .subagent-focus, .subagent-latest, .subagent-scroll):focus-visible {
+  outline: 2px solid var(--mint-500); outline-offset: -2px;
+}
+.subagent-all:disabled { cursor: default; opacity: 0.5; }
 .subagent-body {
   display: flex;
   flex-direction: column;
@@ -6200,8 +6307,20 @@ button {
   color: var(--brown-500);
   border-top: 1px dashed rgba(126, 200, 184, 0.35);
   padding-top: 0.4rem;
-  white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.subagent-result-text { min-width: 0; flex: 1; overflow-x: auto; }
+.subagent-result-text > :first-child { margin-top: 0; }
+.subagent-result-text > :last-child { margin-bottom: 0; }
+.subagent-result-text pre { overflow-x: auto; }
+.subagent-result-text img { max-width: 100%; }
+.subagent-card:not(.collapsed) .subagent-preview,
+.subagent-card.collapsed .subagent-preview + .subagent-result-text { display: none; }
+.subagent-preview {
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
 }
 
 .subagent-result-mark {
@@ -6216,33 +6335,49 @@ button {
   font-weight: 700;
 }
 
-/* 收起 / 展开按钮：无边框纯箭头，hover 薄荷变色（与 todo-toggle 同视觉语言） */
+/* 标题即展开按钮，模型与费用沿用独立控件。 */
 .subagent-toggle {
-  flex: none;
-  margin-left: 0;
-  width: 1.15rem;
-  height: 1.15rem;
-  padding: 0;
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  justify-content: center;
-  border: none;
+  gap: 0.4rem;
+  flex: 1 1 9rem;
+  min-width: 0;
+  min-height: 1.65rem;
+  padding: 0;
+  border: 0;
   background: transparent;
-  color: var(--brown-500);
-  font-size: 0.62rem;
-  line-height: 1;
+  color: var(--mint-500);
+  font: inherit;
   cursor: pointer;
-  transition: color 0.18s ease, opacity 0.18s ease;
+  order: -1;
 }
-
-.subagent-toggle:hover {
-  color: var(--mint-400);
-  opacity: 0.9;
-}
-
-/* 收起态：隐藏工作过程，仅保留标题行 / 任务描述 / 结果摘要 */
-.subagent-card.collapsed .subagent-body {
-  display: none;
+.subagent-badge { order: -2; }
+.subagent-toggle::before { content: '▾'; font-size: 0.75rem; }
+.subagent-toggle[aria-expanded='false']::before { content: '▸'; }
+.subagent-toggle:hover .subagent-title { text-decoration: underline; }
+.subagent-toggle:focus-visible { outline: 2px solid var(--mint-500); outline-offset: 2px; }
+.subagent-toggle:disabled { cursor: default; }
+.subagent-card.collapsed :is(.subagent-task, .subagent-focus, .subagent-latest) { display: none; }
+/* 收起过程时不卸载或隐藏交互卡、重试与独立媒体。 */
+.subagent-card.collapsed :is(.subagent-scroll, .subagent-log, .subagent-body) { display: contents; }
+.subagent-card.collapsed .subagent-body > :not(.generated-image, .app-block-flow, .run-retry-wait, .question-card:not(.answered)) { display: none; }
+@container agent (max-width: 580px) {
+  .subagent-head { gap: 0.3rem; }
+  .subagent-head .subagent-badge { order: -3; }
+  .subagent-head .subagent-toggle { order: -2; flex-basis: calc(100% - 6rem); min-height: 2rem; }
+  .subagent-head .subagent-focus { order: -2; }
+  .subagent-head .subagent-menu-wrap { order: -1; }
+  .subagent-scroll { border-top: 1px solid var(--cream-300); padding-top: 0.4rem; }
+  .subagent-head .subagent-menu-btn { width: 2rem; height: 2rem; }
+  .subagent-head .subagent-model, .subagent-activity {
+    min-width: 0;
+    max-width: 32%;
+    flex-shrink: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .subagent-cost { flex: 1 1 2.5rem; font-size: 0.66rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 }
 
 /* 子代理类型徽标：只读 / 执行 / 分叉（旧数据无类型时隐藏） */

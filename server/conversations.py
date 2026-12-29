@@ -116,6 +116,23 @@ def _subagent_summary(record: dict) -> dict:
         value = record.get(key)
         if type(value) in (int, float) and -2**63 <= value < 2**63 and math.isfinite(value):
             summary[key] = value
+    group_id, group_size = record.get('group_id'), record.get('group_size')
+    if isinstance(group_id, str) and group_id and type(group_size) is int and 2 <= group_size < 2**63:
+        summary.update(group_id=_preview(group_id, 128), group_size=group_size)
+    for event in reversed(record['events']):
+        if (isinstance(event, dict) and event.get('type') == 'state'
+                and event.get('namespace') == 'todo' and isinstance(event.get('data'), list)):
+            # 列表只投影展示字段；过长的待办说明随详情懒加载。
+            todos = []
+            for row in event['data']:
+                if not isinstance(row, dict) or not isinstance(row.get('value'), dict):
+                    continue
+                value = row['value']
+                fields = {key: _preview(value[key], limit) for key, limit in
+                          (('title', 160), ('detail', 400), ('status', 32)) if isinstance(value.get(key), str)}
+                todos.append({'key': _preview(str(row.get('key', '')), 64), 'value': fields})
+            summary['todos'] = todos
+            break
     return summary
 
 

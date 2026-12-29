@@ -5875,7 +5875,7 @@
     if (u.model) sa.model = u.model;
     if (u.model && sa.controls) sa.controls.update({ model: u.model });
     sa.costEl.textContent = costLabel(sa.cost, sa.costComplete, sa.unknownCostAttempts);
-    sa.costEl.title = (sa.model || "模型未知") + " · 累计已知费用；未知费用不计为免费";
+    sa.costEl.title = (sa.model || "模型未知") + " · " + sa.costEl.textContent + " · 累计已知费用；未知费用不计为免费";
   }
 
   /* 计费飘字：本轮计费到账时，“+ ¥xxx” 从开销金额处绿色上浮淡出（与金额 bump 动画并行） */
@@ -7685,6 +7685,8 @@
     state.deferredActions = null; // 被抑制的最后回答操作条（运行状态查证后由 attachRun 补挂）
     const segments = buildReplaySegments(messages, suppressLastActions);
     mountReplaySegments(segments);
+    // 只投影最后一轮；向上翻页、展开旧卡片均不能覆盖当前待办。
+    setChildTurn(segments.at(-1)?.childTurn);
   }
 
   /* 只构建回合 DOM（不挂载）。messages[i] 的绝对序号为 state.historyStart + i：
@@ -7746,6 +7748,7 @@
         if (data && Array.isArray(data.events)) {
           const ref = m.detail_deferred === true || data.detail_deferred === true
             ? historyDetailRef(m, messageIndex, data.id) : null;
+          turn.seg.childTurn = turn;
           mountSubagentReplay(turn, data, ref);
         }
       } else if (m.role === "assistant") {
@@ -7896,6 +7899,8 @@
       sa.historyDetail = null;
       sa.historyStatus.remove();
       sa.historyStatus = null;
+      if (data.task) sa.taskEl.textContent = data.task;
+      if (data.result && sa.resultEl) renderContent(sa.resultEl, data.result);
       replaySubagentEvents(turn, sa.id, data.events);
       finalizePhase(sa.subTurn, true);
       updateSubagentCost(sa, data);
@@ -8450,6 +8455,10 @@
       const labels = { waiting: "等待你的操作", retry: "重试中……" };
       const view = {
         event, refresh, stop,
+        activity(id) {
+          const sub = subagents.get(id);
+          return sub && subagentLabel(sub);
+        },
         waiting: (q) => q?.turn?.parentTurn ? schedule() : status("waiting"),
         resume: (q) => {
           if (q?.turn?.parentTurn) {
@@ -9309,6 +9318,7 @@
       if (sa.done) return;
       sa.done = true;
       sa.aborted = true;
+      sa.toggle.disabled = false;
       if (sa.controls) sa.controls.setActive(false);
       queueVisual(turn, () => {
         sa.card.classList.remove("is-active");
@@ -9316,7 +9326,8 @@
         const note = el("div", "subagent-result");
         note.appendChild(el("span", "subagent-result-mark-warn", "⚠"));
         note.appendChild(el("span", "subagent-result-text", "运行已结束，子代理没有返回完成结果"));
-        sa.card.appendChild(note);
+        sa.log.appendChild(note);
+        updateChildStatus(sa);
       });
     });
   }
@@ -9330,10 +9341,12 @@
     sa.typeEl.hidden = false;
   }
 
-  /* 子代理独立待办：与侧栏状态卡同一渲染器，挂在卡片工作过程顶部（随卡片一起收起） */
+  /* 聊天详情和侧栏共用同一份快照，不合并进主代理的 rail.todo。 */
   function onSubagentState(turn, sa, ev) {
     if (!ev || ev.namespace !== "todo") return;
-    const data = ev.data || [];
+    const data = Array.isArray(ev.data) ? ev.data : [];
+    sa.todos = data;
+    if (sa.row && rail.childTurn === turn) updateChildRow(sa);
     queueVisual(turn, () => {
       if (!data.length) {
         if (sa.todoBlock) sa.todoBlock.remove();
@@ -9361,46 +9374,203 @@
     });
   }
 
+  // 同批成员可能被普通工具隔开；只认引擎批次，不按到达时间猜测旧记录。
+  function mountChildCard(turn, sa, seg) {
+    if (!seg.group_id || !(seg.group_size > 1) || seg.resumed) {
+      turn.inner.appendChild(sa.card);
+      return;
+    }
+    const groups = turn.childGroups ||= new Map();
+    let group = groups.get(seg.group_id);
+    if (!group) {
+      const box = el("section", "subagent-group");
+      const head = el("div", "subagent-group-head");
+      const count = el("span", "subagent-group-count");
+      const bar = el("progress", "subagent-group-progress");
+      bar.max = seg.group_size;
+      bar.setAttribute("aria-label", "子代理结束进度");
+      const all = el("button", "subagent-all");
+      all.type = "button";
+      const grid = el("div", "subagent-grid");
+      head.append(el("strong", null, "并行子代理"), bar, count, all);
+      box.append(head, grid);
+      turn.inner.appendChild(box);
+      group = { box, grid, all, count, bar, members: new Set() };
+      all.addEventListener("click", () => {
+        const expand = [...group.members].some(child => child.card.classList.contains("collapsed"));
+        group.expandAll = expand;
+        for (const child of group.members) {
+          child.userExpanded = expand;
+          setChildExpanded(child, expand || child.toggle.disabled);
+        }
+      });
+      groups.set(seg.group_id, group);
+    }
+    group.members.add(sa);
+    sa.group = group;
+    group.grid.appendChild(sa.card);
+    if (group.expandAll) {
+      sa.userExpanded = true;
+      setChildExpanded(sa, true);
+    }
+    updateChildGroup(group);
+  }
+
+  function updateChildGroup(group) {
+    const members = [...group.members];
+    if (members.length === 0) { group.box.remove(); return; }
+    const finished = members.filter(sa => sa.done).length;
+    const failed = members.filter(sa => sa.aborted).length;
+    const open = members.filter(sa => !sa.card.classList.contains("collapsed")).length;
+    group.grid.style.setProperty("--open", Math.max(open, 1));
+    group.all.textContent = open === members.length ? "全部收起" : "全部展开";
+    group.all.disabled = members.every(sa => sa.toggle.disabled);
+    group.bar.value = finished;
+    group.count.textContent = `${finished}/${group.bar.max} ` + (failed ? `已结束 · ${failed} 未完成` : "已完成");
+    group.count.classList.toggle("is-error", !!failed);
+  }
+
+  function updateChildStatus(sa) {
+    const turn = sa.subTurn.parentTurn;
+    const text = sa.done ? (sa.aborted ? "未完成" : "已完成") : sa.waiting ? "等待操作"
+      : turn.detailView?.activity(sa.id) || "执行中";
+    if (sa.activity.textContent === text) return;
+    sa.activity.textContent = text;
+    sa.card.classList.toggle("is-waiting", !!sa.waiting && !sa.done);
+    sa.badge.textContent = sa.done ? (sa.aborted ? "⚠" : "✓") : "◈";
+    if (sa.group && sa.done) updateChildGroup(sa.group);
+    if (sa.row && rail.childTurn === turn) updateChildRow(sa);
+  }
+
+  function setChildFocus(sa, focused) {
+    sa.card.classList.toggle("is-focused", focused);
+    sa.focusBtn.setAttribute("aria-pressed", String(focused));
+    sa.focusBtn.title = focused ? "还原布局 (Esc)" : "专注查看";
+    sa.focusBtn.setAttribute("aria-label", sa.focusBtn.title);
+    sa.focusBtn.textContent = focused ? "⤡" : "⤢";
+    if (sa.group) sa.group.focused = focused ? sa : null;
+  }
+
+  // 观察实际排版而不是事件到达时间：流式书写、Markdown 和图片会在不同帧改变高度。
+  function bindChildScroll(sa) {
+    const { pane, log, latest } = sa;
+    let follow = !sa.done;
+    let lastTop = 0;
+    const atBottom = () => pane.scrollHeight - pane.scrollTop - pane.clientHeight <= 4;
+    function sync() {
+      if (!pane.clientHeight || sa.card.classList.contains("collapsed")) return;
+      if (follow && !sa.waiting) {
+        pane.scrollTop = pane.scrollHeight;
+        lastTop = pane.scrollTop;
+      }
+      latest.hidden = atBottom();
+    }
+    const observer = new ResizeObserver(sync);
+    observer.observe(log);
+    observer.observe(pane);
+    pane.addEventListener("scroll", () => {
+      if (!pane.clientHeight || sa.card.classList.contains("collapsed")) return;
+      // 上一帧自动滚动的事件可能晚于下一批输出；只有向上离开底部才暂停。
+      const bottom = atBottom();
+      if (bottom || pane.scrollTop < lastTop) follow = bottom;
+      lastTop = pane.scrollTop;
+      latest.hidden = bottom;
+    }, { passive: true });
+    latest.addEventListener("click", () => {
+      follow = true;
+      pane.focus({ preventScroll: true });
+      pane.scrollTop = pane.scrollHeight;
+      lastTop = pane.scrollTop;
+      latest.hidden = true;
+    });
+    log.querySelector("summary").addEventListener("click", () => { follow = false; });
+    sa.scrollBound = true;
+  }
+
+  function setChildExpanded(sa, expanded) {
+    sa.card.classList.toggle("collapsed", !expanded);
+    sa.toggle.setAttribute("aria-expanded", String(expanded));
+    if (!expanded) {
+      sa.card.classList.remove("is-inspecting");
+      if (sa.card.classList.contains("is-focused")) setChildFocus(sa, false);
+    } else if (!sa.scrollBound) bindChildScroll(sa);
+    if (sa.group) updateChildGroup(sa.group);
+    if (expanded && sa.historyDetail) void loadSubagentHistory(sa.subTurn.parentTurn, sa);
+    if (expanded && sa.resultEl && !sa.resultEl.hasChildNodes()) renderContent(sa.resultEl, sa.result);
+  }
+
   function onSubagent(turn, seg) {
-    if (!turn.subagents) turn.subagents = {};
+    if (!turn.subagents) turn.subagents = Object.create(null);
     let sa = turn.subagents[seg.id];
     if (!sa) {
       // 手动继续的活跃卡片单独放在末尾，避免旧中断卡片重复显示。
       const cards = state.subagentResumeCards ||= new Map();
-      if (seg.resumed && !turn.historical) cards.get(seg.id)?.card.remove();
+      const previous = seg.resumed && !turn.seg ? cards.get(seg.id) : null;
+      if (previous) {
+        previous.card.remove();
+        if (previous.group) {
+          const group = previous.group;
+          group.members.delete(previous);
+          group.bar.max -= 1;
+          updateChildGroup(group);
+        }
+      }
       // 即使 start 丢失也建占位卡；完整 recovery 正常会先重放 start。
       const card = el("div", "subagent-card");
       const head = el("div", "subagent-head");
-      head.appendChild(el("span", "subagent-badge", "◈"));
-      head.appendChild(el("span", "subagent-title", "子代理"));
+      const badge = el("span", "subagent-badge", "◈");
+      const title = el("span", "subagent-title");
+      const activity = el("span", "subagent-activity");
+      head.append(badge, activity);
       const typeEl = el("span", "subagent-type");
       typeEl.hidden = true;
       head.appendChild(typeEl);
       const costEl = el("span", "subagent-cost");
       costEl.setAttribute("aria-live", "polite");
       head.appendChild(costEl);
-      const toggle = el("button", "subagent-toggle", "▾");
+      const toggle = el("button", "subagent-toggle");
       toggle.type = "button";
-      toggle.setAttribute("aria-label", "收起 / 展开子代理工作过程");
-      toggle.setAttribute("aria-expanded", "true");
+      toggle.appendChild(title);
       toggle.addEventListener("click", () => {
-        const collapsed = card.classList.toggle("collapsed");
-        toggle.textContent = collapsed ? "▸" : "▾";
-        toggle.setAttribute("aria-expanded", String(!collapsed));
-        if (!collapsed) {
-          if (sa?.historyDetail) void loadSubagentHistory(turn, sa);
-          card.scrollIntoView({ block: "nearest" });
-        }
+        const expand = card.classList.contains("collapsed");
+        sa.userExpanded = expand;
+        if (sa.group && !expand) sa.group.expandAll = false;
+        setChildExpanded(sa, expand);
       });
-      head.appendChild(toggle);
-      const taskEl = el("div", "subagent-task", seg.task || "（无任务描述）");
+      const focusBtn = el("button", "subagent-focus");
+      focusBtn.type = "button";
+      focusBtn.addEventListener("click", () => {
+        setChildFocus(sa, !card.classList.contains("is-focused"));
+        head.scrollIntoView({ block: "nearest" });
+      });
+      card.addEventListener("keydown", e => {
+        if (e.key !== "Escape" || e.defaultPrevented || !card.classList.contains("is-focused")) return;
+        e.stopPropagation();
+        setChildFocus(sa, false);
+        focusBtn.focus();
+      });
+      head.append(toggle, focusBtn);
+      const task = el("details", "subagent-task");
+      const taskEl = el("div", null, seg.task || "（无任务描述）");
+      task.append(el("summary", null, "任务指令"), taskEl);
       const body = el("div", "subagent-body");
-      card.append(head, taskEl, body);
+      const pane = el("div", "subagent-scroll");
+      pane.tabIndex = 0;
+      pane.setAttribute("role", "region");
+      pane.setAttribute("aria-label", "子代理执行详情");
+      const log = el("div", "subagent-log");
+      log.append(task, body);
+      pane.appendChild(log);
+      const latest = el("button", "subagent-latest", "↓ 最新");
+      latest.type = "button";
+      latest.hidden = true;
+      latest.title = "滚到底部并跟随最新输出";
+      card.append(head, pane, latest);
       card.classList.add("is-active");
-      queueVisual(turn, () => turn.inner.appendChild(card));
       sa = turn.subagents[seg.id] = {
         id: seg.id, convId: turn.convId || state.convId,
-        card, toggle, costEl, taskEl, typeEl, todoBlock: null,
+        card, toggle, focusBtn, pane, log, latest, badge, title, activity, costEl, taskEl, typeEl, todoBlock: null,
+        todos: Array.isArray(seg.todos) ? seg.todos : previous?.todos || [],
         cost: 0, costComplete: false, model: seg.model,
         subTurn: {
           inner: body, writer: turn.writer || null, phase: null, phases: [], phaseIndex: 0,
@@ -9409,6 +9579,9 @@
         },
       };
       sa.subTurn.subagentRecord = sa;
+      setChildFocus(sa, false);
+      setChildExpanded(sa, false);
+      title.textContent = "子代理";
       // 停止和切换模型走活跃控制；继续走可用的历史检查点。
       sa.controls = WB.subagent.createHeader({
         el,
@@ -9421,14 +9594,25 @@
         send: (payload) => sendSubagentControl(sa, payload),
       });
       cards.set(sa.id, sa);
-      card.insertBefore(sa.controls.form, taskEl);
-      card.insertBefore(sa.controls.status, taskEl);
+      card.insertBefore(sa.controls.form, pane);
+      card.insertBefore(sa.controls.status, pane);
       sa.controls.update({ model: seg.model, effort: seg.effort });
       updateSubagentCost(sa, seg);
       updateSubagentType(sa, seg);
+      queueVisual(turn, () => mountChildCard(turn, sa, seg));
+      if (previous?.todos.length) onSubagentState(turn, sa, { namespace: "todo", data: sa.todos });
     }
+    if (rail.childTurn === turn && !sa.row) addChildRow(sa);
     if (seg.state === "start") {
-      if (seg.task) sa.taskEl.textContent = seg.task;
+      if (seg.task) {
+        sa.taskEl.textContent = seg.task;
+        const parts = seg.task.trim().split(/[\r\n。；]+/, 4).map(s => s.trim()).filter(Boolean);
+        const first = parts.find(s => !/^(项目|工作目录|仓库|目录)\s*[:：]?\s*(?:[A-Za-z]:[\\/]|\/)/.test(s)) || parts[0] || "子代理";
+        sa.title.textContent = first.length > 80 ? first.slice(0, 79) + "…" : first;
+        sa.toggle.title = sa.title.textContent;
+        sa.pane.setAttribute("aria-label", sa.title.textContent + " · 执行详情");
+      }
+      updateChildStatus(sa);
       updateSubagentCost(sa, seg);
       updateSubagentType(sa, seg);
       sa.controls.update({ model: seg.model, effort: seg.effort });
@@ -9437,7 +9621,10 @@
     }
     if (seg.state === "model_changed") {
       clearRetryWait(sa.subTurn);
+      updateSubagentCost(sa, seg);
       sa.controls.update({ model: seg.model, effort: seg.effort });
+      updateChildStatus(sa);
+      if (sa.row) updateChildRow(sa);
       if (seg.model) sa.controls.setStatus("已切换到 " + modelDisplayName(seg.model), false, seg.effort);
       return;
     }
@@ -9445,6 +9632,7 @@
     st.replaying = turn.replaying;
     if (seg.sub) {
       const ev = seg.sub;
+      if (!sa.done && !turn.seg) updateChildStatus(sa);
       switch (ev.type) {
         case "round_start": onRoundStart(st, ev); break;
         case "retry": onRetry(st, ev); break;
@@ -9487,19 +9675,26 @@
       finalizePhase(st, true);
       updateSubagentCost(sa, seg);
       sa.controls.update({ model: seg.model, effort: seg.effort });
+      sa.toggle.disabled = false;
       sa.controls.setActive(false);
       queueVisual(turn, () => {
         sa.card.classList.remove("is-active");
         sa.card.classList.add(aborted ? "error" : "done");
-        if (seg.result) {
+        sa.result = seg.result || seg.error;
+        if (sa.result) {
           const res = el("div", "subagent-result");
           res.appendChild(aborted
             ? el("span", "subagent-result-mark-warn", "⚠")
             : el("span", "subagent-result-mark", "✓"));
-          res.appendChild(el("span", "subagent-result-text", seg.result));
-          sa.card.appendChild(res);
+          // 收起时只有纯文本；链接、图片和完整 Markdown 在用户展开后才挂载。
+          const preview = sa.result.slice(0, 240).trim().replace(/^#{1,6}\s*/, "").replace(/\*\*|`/g, "");
+          sa.resultEl = el("div", "subagent-result-text");
+          res.append(el("span", "subagent-preview", preview), sa.resultEl);
+          if (!sa.card.classList.contains("collapsed")) renderContent(sa.resultEl, sa.result);
+          sa.log.appendChild(res);
         }
-        collapseSubagent(sa.card, sa.toggle);
+        if (!sa.userExpanded && !sa.aborted) setChildExpanded(sa, false);
+        updateChildStatus(sa);
         followBottom();
       });
     }
@@ -9524,9 +9719,12 @@
     q.resolved = false;
     const sa = q.turn.subagentRecord;
     if (sa) {
-      sa.card.classList.remove("collapsed");
-      sa.toggle.textContent = "▾";
-      sa.toggle.setAttribute("aria-expanded", "true");
+      sa.waiting = true;
+      if (sa.group?.focused && sa.group.focused !== sa) setChildFocus(sa.group.focused, false);
+      sa.toggle.disabled = true;
+      setChildExpanded(sa, true);
+      updateChildStatus(sa);
+      q.card.scrollIntoView({ block: "nearest" });
     }
     state.waiting = true;
     syncSkyRun();
@@ -9559,15 +9757,6 @@
     q.resolve = (value) => handleAnswer(turn, q, value);
     setQuestionEnabled(q, false);
     if (!root.replaying && !turn.historical) activateQuestion(q);
-  }
-
-  /* 收起子代理卡片：隐藏工作过程，仅保留标题行 / 任务描述 / 结果摘要 */
-  function collapseSubagent(card, toggle) {
-    card.classList.add("collapsed");
-    if (toggle) {
-      toggle.textContent = "▸";
-      toggle.setAttribute("aria-expanded", "false");
-    }
   }
 
   /* ---------- 状态卡（会话级状态，agent 单向维护、前端只读展示） ---------- */
@@ -9747,7 +9936,7 @@
     loading: {},
     tools: null, toolsError: "", toolsPending: new Set(), toolsExpanded: new Set(),
     context: null, contextError: "",
-    todo: [],
+    todo: [], childTurn: null,
     schedule: null, scheduleError: "", scheduleExpanded: new Set(),
     asyncTasks: null, asyncError: "",
   };
@@ -9787,6 +9976,8 @@
     rail.tools = null; rail.toolsError = ""; rail.toolsPending.clear(); rail.toolsExpanded.clear();
     rail.context = null; rail.contextError = "";
     rail.todo = [];
+    rail.childTurn = null;
+    els.wbTodoBody.replaceChildren();
     rail.schedule = null; rail.scheduleError = ""; rail.scheduleExpanded.clear();
     rail.asyncTasks = null; rail.asyncError = "";
     railStamp(els.wbScheduleStamp, "");
@@ -9966,18 +10157,108 @@
     if (rail.tab === "context") renderContextPanel();
   }
 
-  /* ---- 待办（直接展示，不嵌套子卡片） ---- */
+  /* ---- 待办：主任务与每个子代理单独计数 ---- */
+  function setChildTurn(turn) {
+    for (const sa of Object.values(rail.childTurn?.subagents || {})) sa.row = null;
+    rail.childTurn = turn || null;
+    els.wbTodoBody.replaceChildren();
+    renderTodoPanel();
+    for (const sa of Object.values(turn?.subagents || {})) addChildRow(sa);
+  }
+
+  function addChildRow(sa) {
+    const box = els.wbTodoBody;
+    let heading = box.querySelector(".wb-children-title");
+    if (!heading) {
+      box.querySelector(".wb-empty")?.remove();
+      heading = el("div", "wb-children-title");
+      box.appendChild(heading);
+    }
+    const card = el("section", "wb-subagent");
+    const head = el("div", "wb-child-head");
+    const jump = el("button", "wb-child-jump");
+    jump.type = "button";
+    jump.addEventListener("click", () => {
+      if (!sa.card.isConnected) return;
+      if (document.getElementById("mAgentBtn")?.getAttribute("aria-expanded") === "true") {
+        document.getElementById("mAgentClose")?.click();
+      }
+      if (state.followBottom) setFollowBottom(false);
+      if (sa.group?.focused && sa.group.focused !== sa) setChildFocus(sa.group.focused, false);
+      sa.card.classList.add("is-inspecting");
+      sa.userExpanded = true;
+      setChildExpanded(sa, true);
+      const target = sa.waiting && !sa.done ? sa.subTurn.pendingQ?.focusTarget : sa.toggle;
+      target?.focus({ preventScroll: true });
+      (sa.waiting && !sa.done ? sa.subTurn.pendingQ.card : sa.card).scrollIntoView({ block: "start" });
+    });
+    const toggle = el("button", "wb-child-toggle");
+    toggle.type = "button";
+    const status = el("span", "wb-child-state");
+    const meta = el("div", "wb-child-meta");
+    const body = el("div", "wb-child-body");
+    head.append(jump, status, toggle);
+    card.append(head, meta, body);
+    box.appendChild(card);
+    sa.row = { card, jump, status, toggle, meta, body, heading };
+    toggle.addEventListener("click", () => {
+      sa.row.open = body.hidden;
+      updateChildRow(sa);
+    });
+    updateChildRow(sa);
+    if (!sa.done && !rail.userPicked && rail.tab !== "todo") railTabs.select("todo");
+  }
+
+  function updateChildRow(sa) {
+    const row = sa.row;
+    const { card, jump, status, toggle, meta, body, heading } = row;
+    const name = sa.title.textContent;
+    jump.textContent = name;
+    jump.title = "定位到对话 · " + name;
+    card.classList.toggle("is-error", !!sa.aborted);
+    card.classList.toggle("is-waiting", !!sa.waiting && !sa.done);
+    const progress = WB.rail.todoProgress(sa.todos);
+    const open = row.open ?? (!sa.done || !!sa.aborted);
+    const count = progress.total ? `${progress.done}/${progress.total}` : "";
+    status.textContent = sa.done ? (sa.aborted ? "未完成" : "✓ 已完成") : sa.waiting ? "等待操作" : "";
+    toggle.hidden = !progress.total;
+    toggle.setAttribute("aria-label", `${open ? "收起" : "展开"}${name}的待办 ${count}`);
+    toggle.setAttribute("aria-expanded", String(!!open));
+    toggle.textContent = open ? "▾" : `${count} ▸`;
+    meta.hidden = sa.done && !open;
+    meta.textContent = [sa.model && modelDisplayName(sa.model), !sa.done && !sa.waiting && sa.activity.textContent].filter(Boolean).join(" · ");
+    body.hidden = !open || !progress.total;
+    if (row.snapshot !== sa.todos) {
+      row.snapshot = sa.todos;
+      body.replaceChildren();
+      appendTodoList(body, sa.todos);
+    }
+    const children = Object.values(rail.childTurn.subagents);
+    const running = children.filter(child => !child.done).length;
+    heading.textContent = `子代理 · ${children.length}` + (running ? `　${running} 个进行中` : "");
+  }
+
   function renderTodoPanel() {
     const box = els.wbTodoBody;
-    box.textContent = "";
+    box.querySelectorAll(":scope > .wb-todo-head, :scope > .wb-todo-list, :scope > .wb-empty").forEach(node => node.remove());
     hideTodoTip();
     if (!state.convId) {
       box.appendChild(railNote("进入会话后，Agent 规划的待办会实时显示在这里。"));
       return;
     }
-    const items = WB.rail.todoItems(rail.todo);
+    if (rail.todo.length) {
+      const fragment = document.createDocumentFragment();
+      appendTodoList(fragment, rail.todo);
+      box.prepend(fragment);
+    } else if (!box.querySelector(".wb-subagent")) {
+      box.appendChild(railNote("还没有待办。Agent 规划多步任务时会在这里实时更新。"));
+    }
+  }
+
+  function appendTodoList(box, data) {
+    const items = WB.rail.todoItems(data);
     if (items.length) {
-      const progress = WB.rail.todoProgress(rail.todo);
+      const progress = WB.rail.todoProgress(data);
       const head = el("div", "wb-todo-head");
       const bar = el("span", "wb-todo-bar");
       bar.setAttribute("role", "progressbar");
@@ -9992,13 +10273,12 @@
         segment.dataset.status = status;
         bar.appendChild(segment);
       });
-      head.append(el("span", "wb-todo-label", "已完结"), bar, el("span", "wb-todo-count", progress.done + "/" + progress.total));
+      const label = progress.done === progress.total ? "已完结" : "待办进度";
+      head.append(el("span", "wb-todo-label", label), bar, el("span", "wb-todo-count", progress.done + "/" + progress.total));
       box.appendChild(head);
       const list = el("ul", "todo-list wb-todo-list");
       items.forEach((it, index) => list.appendChild(buildTodoItem(it, index)));
       box.appendChild(list);
-    } else {
-      box.appendChild(railNote("还没有待办。Agent 规划多步任务时会在这里实时更新。"));
     }
   }
 
@@ -10988,6 +11268,7 @@
     turn.epoch = state.epoch;
     turn.controller = controller;
     state.activeTurn = turn;
+    setChildTurn(turn);
     turn.detailView = chatDetailProjection.bind(turn);
     return turn;
   }
@@ -11404,6 +11685,13 @@
     q.card.classList.add("answered");
     q.card.appendChild(el("div", "question-answer", "↳ " + (answer == null ? "已回答" : answer)));
     const root = q.turn && (q.turn.parentTurn || q.turn);
+    const child = q.turn?.subagentRecord;
+    if (child?.waiting) {
+      child.waiting = false;
+      child.toggle.disabled = false;
+      if (!child.userExpanded) setChildExpanded(child, false);
+      updateChildStatus(child);
+    }
     if (root && ownsTurn(root) && !root.replaying) {
       state.waiting = Object.values(root.questions || {}).some((item) => item.enabled && !item.answered);
       syncSkyRun();
@@ -11873,15 +12161,19 @@
        只认“用户意图”事件，不看 scroll 事件的方向：程序性滚动、内容收缩导致的
        scrollTop 被钳制都会触发 scroll，但都不应取消。 */
     const releaseFollow = () => { if (state.followBottom) setFollowBottom(false); };
+    const insideChildScroll = (e) => {
+      const pane = e.target.closest?.(".subagent-scroll");
+      return pane && pane.clientHeight && pane.scrollHeight > pane.clientHeight;
+    };
     els.thread.addEventListener("wheel", (e) => {
-      if (e.deltaY < 0) {
+      if (e.deltaY < 0 && !insideChildScroll(e)) {
         releaseFollow();
         olderHistoryGesture();
       }
     }, { passive: true });
     let touchY = null;
     els.thread.addEventListener("touchstart", (e) => {
-      touchY = e.touches.length ? e.touches[0].clientY : null;
+      touchY = e.touches.length && !insideChildScroll(e) ? e.touches[0].clientY : null;
     }, { passive: true });
     els.thread.addEventListener("touchmove", (e) => {
       if (touchY === null || !e.touches.length) return;
@@ -11903,7 +12195,7 @@
       }
     });
     els.thread.addEventListener("keydown", (e) => {
-      if (["ArrowUp", "PageUp", "Home"].includes(e.key)) {
+      if (["ArrowUp", "PageUp", "Home"].includes(e.key) && !insideChildScroll(e)) {
         releaseFollow();
         if (!e.target.closest || !e.target.closest("input, textarea, select, [contenteditable]")) olderHistoryGesture();
       }

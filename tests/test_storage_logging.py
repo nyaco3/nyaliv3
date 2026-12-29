@@ -73,6 +73,25 @@ class StorageLoggingTests(unittest.TestCase):
                 self.store(settings.SettingsStore)
         self.assertEqual(self.events('storage.init.failed')[0]['kind'], 'settings')
 
+    def test_deferred_subagent_history_keeps_group_and_latest_todos(self):
+        store, cid = self.conversation()
+        todos = [{'key': 't1', 'value': {'title': 'test', 'status': 'completed'}}]
+        old = {'type': 'state', 'namespace': 'todo', 'data': [{'key': 'old'}]}
+        events = [old, {**old, 'data': todos}, {'type': 'content', 'content': PRIVATE},
+                  {'type': 'state', 'namespace': 'other', 'data': []}]
+        record = {'id': 'child', 'group_id': 'batch', 'group_size': 2, 'events': events}
+        cleared = {'id': 'second', 'events': [old, {**old, 'data': []}]}
+        store.save_messages(cid, [{'role': 'subagent', 'content': json.dumps(item)}
+                                  for item in (record, cleared, {'id': 'legacy', 'events': []})])
+        page = store.get_history_page(cid)
+        first, second, legacy = page['messages']
+        self.assertTrue(first['detail_deferred'])
+        self.assertEqual(json.loads(first['content']), {**record, 'events': [], 'todos': todos})
+        self.assertEqual(json.loads(second['content'])['todos'], [])
+        self.assertEqual(json.loads(legacy['content']), {'id': 'legacy', 'events': []})
+        detail = store.get_history_message(cid, 0, page['history_revision'])
+        self.assertEqual(json.loads(detail['content']), record)
+
     def test_lock_and_slow_thresholds_emit_once_after_transaction(self):
         store, cid = self.conversation()
         self.records.clear()

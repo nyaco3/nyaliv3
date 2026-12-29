@@ -1693,7 +1693,7 @@ def _finish_pending_child(seq: MessageSeq, call: dict, meta: dict,
         seq, call, child, meta['id'], meta.get('task', ''),
         meta.get('tokens', 0), meta.get('events', []), error=error,
         billing=meta.get('billing'), result_start=meta.get('fork_base', 0),
-        agent_type=meta.get('agent_type', SUBAGENT_TYPE_WORK),
+        agent_type=meta.get('agent_type', SUBAGENT_TYPE_WORK), ui_group=meta.get('ui_group'),
         notes=meta.get('notes', []), conversation_store=store,
         conversation_id=conversation_id, namespaces=set(meta.get('namespaces', [])),
         resume_config=meta, replace=replace, conclusion_start=meta.get('conclusion_start'),
@@ -2189,6 +2189,7 @@ def _resume_subagent_pending(
     """
     meta = data['subagent']
     sub_id = meta['id']
+    ui_group = meta.get('ui_group') or {}
     task = meta.get('task') or ''
     agent_type = meta.get('agent_type') or SUBAGENT_TYPE_WORK
     sub_cwd = meta.get('cwd') or data.get('cwd') or None
@@ -2220,6 +2221,7 @@ def _resume_subagent_pending(
         'billing': billing,
         'result_start': fork_base,
         'agent_type': agent_type,
+        'ui_group': ui_group,
         'notes': notes,
         'conversation_store': conversation_store,
         'conversation_id': conversation_id,
@@ -2287,6 +2289,7 @@ def _resume_subagent_pending(
         if answer is None:
             yield {
                 'type': 'subagent', 'state': 'start', 'id': sub_id, 'resumed': True,
+                **ui_group,
                 'task': task, 'agent_type': agent_type, 'model': sub_model, 'effort': sub_effort,
                 'cost': billing['cost'], 'cost_complete': billing['cost_complete'],
                 'unknown_cost_attempts': billing['unknown_cost_attempts'],
@@ -2389,7 +2392,7 @@ def _resume_subagent_pending(
         error=stats['error'],
         **finish_kwargs,
     )
-    yield _subagent_done_event(sub_id, result, tokens, aborted, billing, agent_type)
+    yield _subagent_done_event(sub_id, result, tokens, aborted, billing, agent_type, ui_group)
     if data.get('subagent_resume'):
         return  # 用户只继续了这个子代理，不运行旧主代理或同批工具。
 
@@ -2936,6 +2939,9 @@ def _run_parallel_group(
     异常优先级：子调用内部异常 > 取消（RunCancelled）；都在并入结果之后抛出。
     """
     n = len(calls)
+    # 仅按调度器划出的并行段分组，不把普通工具计入，也不改写模型的 tool_calls。
+    child_count = kinds.count(_PARALLEL_SUBAGENT)
+    ui_group = {'group_id': uuid.uuid4().hex, 'group_size': child_count} if child_count >= 2 else None
     group_start = time.monotonic()
     sid = getattr(seq, '_subagent_id', None)
     group_fields = dict(conversation_id=tool_kwargs.get('conversation_id'), scope_id=sid,
@@ -2955,7 +2961,8 @@ def _run_parallel_group(
 
         def factory() -> Generator:
             return _execute_one_tool(
-                stage, prompt, call, cancel_event=stop, fork_parent_seq=seq, **tool_kwargs,
+                stage, prompt, call, cancel_event=stop, fork_parent_seq=seq,
+                ui_group=ui_group, **tool_kwargs,
             )
 
         thread = threading.Thread(
@@ -3112,6 +3119,7 @@ def _execute_one_tool(
     max_rounds: int | None = None,
     cancel_event: threading.Event | None = None,
     fork_parent_seq: MessageSeq | None = None,
+    ui_group: dict | None = None,
 ) -> Generator[dict, None, dict | None]:
     """执行单个工具调用，结果以 tool 消息写回 seq（与 cli_test.py 一致）。
 
@@ -3201,6 +3209,7 @@ def _execute_one_tool(
             conversation_store=conversation_store,
             cancel_event=cancel_event,
             fork_parent_seq=fork_parent_seq,
+            ui_group=ui_group,
         ))
     # Web 挂起式交互工具：不阻塞执行，产出挂起段并结束本轮
     if getattr(tool, 'web_interactive', False):
@@ -3417,6 +3426,7 @@ def _subagent_done_event(
     aborted: bool,
     billing: dict | None,
     agent_type: str | None = None,
+    ui_group: dict | None = None,
 ) -> dict:
     """子代理完成段：带上类型、真实模型与已知费用（未知费用不伪装成 0 元）。"""
     stats = billing or {}
@@ -3424,6 +3434,7 @@ def _subagent_done_event(
         'type': 'subagent',
         'id': sub_id,
         'state': 'done',
+        **(ui_group or {}),
         'result': result,
         'tokens': tokens,
         # 前端可据此把卡片标成未完成；旧前端忽略该字段，渲染行为不变。
@@ -3509,6 +3520,7 @@ def _execute_subagent_stream(
     conversation_store: ConversationStore | None = None,
     cancel_event: threading.Event | None = None,
     fork_parent_seq: MessageSeq | None = None,
+    ui_group: dict | None = None,
 ) -> Generator[dict, None, dict | None]:
     """启动子代理循环，并把过程包装为 ``subagent`` 流段。
 
@@ -3603,6 +3615,7 @@ def _execute_subagent_stream(
         'billing': billing,
         'result_start': fork_base,
         'agent_type': agent_type,
+        'ui_group': ui_group,
         'notes': spec['notes'],
         'conversation_store': conversation_store,
         'conversation_id': conversation_id,
@@ -3622,6 +3635,7 @@ def _execute_subagent_stream(
             'type': 'subagent',
             'id': sub_id,
             'state': 'start',
+            **(ui_group or {}),
             'task': task,
             'agent_type': agent_type,
             # 前端据此在卡片上展示真实子模型与实时累计费用
@@ -3666,7 +3680,7 @@ def _execute_subagent_stream(
             seq, call, sub_seq, sub_id, task, stats['tokens'], sub_events,
             error=CHILD_STOP_ERROR, **finish_kwargs,
         )
-        yield _subagent_done_event(sub_id, result, stats['tokens'], aborted, billing, agent_type)
+        yield _subagent_done_event(sub_id, result, stats['tokens'], aborted, billing, agent_type, ui_group)
         return None
     except RunCancelled:
         # 取消：保存子代理进展并闭合父调用，但不产出 done 段、不继续父循环。
@@ -3700,6 +3714,7 @@ def _execute_subagent_stream(
                 'id': sub_id,
                 'task': task,
                 'agent_type': agent_type,
+                'ui_group': ui_group,
                 'system': system_override,
                 'model': sub_model,
                 'effort': sub_effort,
@@ -3726,7 +3741,7 @@ def _execute_subagent_stream(
         seq, call, sub_seq, sub_id, task, tokens, sub_events,
         error=stats['error'], **finish_kwargs,
     )
-    yield _subagent_done_event(sub_id, result, tokens, aborted, billing, agent_type)
+    yield _subagent_done_event(sub_id, result, tokens, aborted, billing, agent_type, ui_group)
     return None
 
 
@@ -3818,6 +3833,7 @@ def _finish_subagent(
     *,
     result_start: int = 0,
     agent_type: str = SUBAGENT_TYPE_WORK,
+    ui_group: dict | None = None,
     notes: list[str] | tuple = (),
     conversation_store: ConversationStore | None = None,
     conversation_id: str | None = None,
@@ -3871,6 +3887,7 @@ def _finish_subagent(
         control = config.get('control')
         checkpoint = {
             'id': sub_id, 'parent_call_id': parent_call['id'], 'task': task, 'agent_type': agent_type,
+            'ui_group': ui_group,
             'system': config.get('system'), 'cwd': config.get('cwd'), 'fork_base': result_start,
             'model': control.model if control is not None else config['model'],
             'effort': control.effort if control is not None else config['effort'],
@@ -3893,6 +3910,7 @@ def _finish_subagent(
         'id': sub_id,
         'task': task,
         'agent_type': agent_type,
+        **(ui_group or {}),
         'result': result,
         'tokens': tokens,
         'events': sub_events,
