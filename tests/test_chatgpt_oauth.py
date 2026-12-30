@@ -847,7 +847,7 @@ with patch.object(a, '_request', request), patch.object(a.time, 'time', return_v
         self.assertEqual(items[-2]['namespace'], 'nyaliv3')
         self.assertEqual(items[-1]['call_id'], 'c')
 
-    def test_persistent_clock_and_replay(self):
+    def test_persistent_disabled_and_replay(self):
         self.configure()
         seq = MessageSeq()
         seq.system('rules')
@@ -861,9 +861,9 @@ with patch.object(a, '_request', request), patch.object(a.time, 'time', return_v
             result = list(client.stream_responses(seq, tools=[tool], model=self.model,
                           effort='persistent', sampling={'reasoning_deadline': '45m'}))
         payload = stream.call_args.kwargs['json']
-        self.assertEqual(payload['reasoning']['experimental']['persistent'], {'deadline': '45m'})
-        self.assertNotIn('effort', payload['reasoning'])
-        self.assertEqual([t['type'] for t in payload['tools']], ['namespace', 'clock'])
+        self.assertEqual(payload['reasoning'], {'effort': 'disabled', 'summary': 'detailed'})
+        self.assertNotIn('reasoning_deadline', payload)
+        self.assertEqual([t['type'] for t in payload['tools']], ['namespace'])
         self.assertEqual(payload['input'][0], {'role': 'developer', 'content': 'rules'})
         self.assertFalse(any(e['type'] == 'tool' for e in result))
         saved = next(e['items'] for e in result if e['type'] == '_response_items')
@@ -872,9 +872,9 @@ with patch.object(a, '_request', request), patch.object(a.time, 'time', return_v
         with self.stream(events) as follow:
             list(client.stream_responses(seq, model=self.model, effort='persistent'))
         payload = follow.call_args.kwargs['json']
-        self.assertEqual(payload['tools'], [{'type': 'clock'}])
+        self.assertNotIn('tools', payload)
         self.assertEqual(payload['input'][-len(items):], items)
-        self.assertEqual(payload['reasoning']['experimental']['persistent']['deadline'], '24h')
+        self.assertEqual(payload['reasoning'], {'effort': 'disabled', 'summary': 'detailed'})
 
     def test_persistent_plain_responses_and_legacy_effort(self):
         self.configure()

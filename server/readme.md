@@ -521,7 +521,7 @@ POST /api/chat ──提交──▶ RunManager worker ──▶ run_agent()
 
 `model` 必填，取值见 `GET /api/models`。`effort` 默认 `high`，可选 `none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `persistent`（兼容旧值 `fast`、`turbo`，旧 `ultra` 转为 `max`）；`thinking` 默认 `true`，`none` 强制关闭、`persistent` 强制开启。已保存会话也可传 `temperature`、`top_p`、`service_tier`、`reasoning_deadline`，随已接受回合更新会话设置。
 
-**持续推理（`persistent`）**：Responses 请求使用 `reasoning.experimental.persistent.deadline`，不发送 `reasoning.effort`，在顶层 `tools` 添加由上游执行的 `clock`。`reasoning_deadline` 为时限字符串，去除首尾空白后最多 64 字符，空串或 `null` 恢复 `24h`。其他档位保留该设置但不下发。不检查上游支持的时长，不自动续期。DeepSeek 风格 Chat Completions 仍直传 `reasoning_effort`，通用 Chat Completions 不下发强度；均不追加系统提示词。
+**持续推理（`persistent`）**：ChatGPT 套餐（SIWC）使用实验性兼容映射 `reasoning.effort: "disabled"`，不发送 `experimental.persistent` 或托管 `clock`，保存的时限不生效。其他 Responses 请求使用 `reasoning.experimental.persistent.deadline`，不发送 `reasoning.effort`，在顶层 `tools` 添加由上游执行的 `clock`。`reasoning_deadline` 为时限字符串，去除首尾空白后最多 64 字符，空串或 `null` 恢复 `24h`。其他档位保留该设置但不下发。不检查上游支持的时长，不自动续期。DeepSeek 风格 Chat Completions 仍直传 `reasoning_effort`，通用 Chat Completions 不下发强度；均不追加系统提示词。
 
 `follow: true` 令后台 Run 的同一条流跨挂起与恢复，并提供 `run_start` / `run_wait` / `run_end`。默认 `false`，流在挂起时结束，`POST /api/answer` 可另开一条流。
 

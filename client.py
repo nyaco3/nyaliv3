@@ -1531,10 +1531,15 @@ def _stream_responses_once(
     message_seq.repair_unanswered_tool_calls()
     cfg = model_config(model)
     effort = normalize_effort(effort)
+    plan = is_chatgpt(cfg)
     if effort == 'persistent':
         thinking = True
-        deadline = (sampling or {}).get('reasoning_deadline') or '24h'
-        reasoning = {'experimental': {'persistent': {'deadline': deadline}}}
+        if plan:
+            # SIWC 拒绝原生 Persistent 必需的托管 clock。
+            reasoning = {'effort': 'disabled'}
+        else:
+            deadline = (sampling or {}).get('reasoning_deadline') or '24h'
+            reasoning = {'experimental': {'persistent': {'deadline': deadline}}}
     else:
         reasoning = {'effort': effort if thinking else 'none'}
     reasoning['summary'] = 'detailed' if thinking else 'auto'
@@ -1562,12 +1567,10 @@ def _stream_responses_once(
     max_output = cfg.get('max_output_tokens')
     if max_output:
         payload['max_output_tokens'] = int(max_output)
-    plan = is_chatgpt(cfg)
     if plan:
         payload = _chatgpt_payload(payload)
-    if effort == 'persistent':
-        # 托管工具必须在本地 function 转换及 OAuth namespace 包装之后加入。
-        payload.setdefault('tools', []).append({'type': 'clock'})
+    elif effort == 'persistent':
+        payload['tools'].append({'type': 'clock'})
     url = build_endpoint(cfg['endpoint'], 'responses')
     headers = _auth_headers(cfg, 'text/event-stream')
     if plan:
