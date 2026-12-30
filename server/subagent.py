@@ -141,7 +141,9 @@ def _is_forbidden_subagent_tool(tool: Tool, *, allow_pending: bool = False) -> b
     return False
 
 
-def _gate_model_capabilities(tools: list[Tool], model: str | None) -> list[Tool]:
+def _gate_model_capabilities(
+    tools: list[Tool], model: str | None, *, restore_image_generation: bool = False,
+) -> list[Tool]:
     """按**子代理模型**的能力裁剪工具：非视觉模型不给 read_image，不支持生图的不给 generate_image。
 
     主 Prompt 是按主模型准备的；子代理换了模型后必须重新判定，否则非视觉子模型
@@ -158,6 +160,8 @@ def _gate_model_capabilities(tools: list[Tool], model: str | None) -> list[Tool]
         drop.add(READ_IMAGE_TOOL.name)
     if not cfg.get('supports_image_generation', False):
         drop.add(GENERATE_IMAGE_TOOL.name)
+    elif restore_image_generation and not any(t.name == GENERATE_IMAGE_TOOL.name for t in tools):
+        tools.append(GENERATE_IMAGE_TOOL)
     return [t for t in tools if t.name not in drop]
 
 
@@ -175,7 +179,11 @@ def subagent_tools(
     ]
     if agent_type == SUBAGENT_TYPE_READ:
         tools = [t for t in tools if getattr(t, 'read_only', False)]
-    return _gate_model_capabilities(tools, model)
+    return _gate_model_capabilities(
+        tools, model,
+        restore_image_generation=(agent_type == SUBAGENT_TYPE_WORK
+                                  and getattr(parent, '_image_generation_limited_by_model', False)),
+    )
 
 
 class _SubagentPrompt(ScenarioPrompt):

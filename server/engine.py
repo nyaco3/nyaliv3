@@ -1321,7 +1321,9 @@ def prepare_prompt(
         prompt.enable_read_video = video_enabled(cfg)
         if not cfg.get('supports_vision', True):
             prompt.enable_read_image = False
-        if not cfg.get('supports_image_generation', False):
+        # 主模型的能力限制不应覆盖角色授予 work 子代理的生图权限。
+        if prompt.enable_image_generation and not cfg.get('supports_image_generation', False):
+            prompt._image_generation_limited_by_model = True
             prompt.enable_image_generation = False
     return prompt
 

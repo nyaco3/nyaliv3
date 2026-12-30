@@ -671,8 +671,8 @@ Artifact：Responses 使用 `input_text` / `input_image`，Chat Completions 使�
   （fold_context / schedule）、CLI `interactive=True` 阻塞工具——read / work 直接从工具集
   与 system 描述中移除；fork 为了缓存保留 schema，调用时由 `_ForkPrompt` 返回拒绝桩，
   写回一条失败的工具结果（不产生任何副作用）。
-- **按子模型裁剪能力**：read / work 换了模型后，非视觉模型不给 `read_image`，不支持生图的
-  不给 `generate_image`。
+- **按子模型分配能力**：非视觉子模型不给 `read_image`。角色允许生图时，支持生图的 work
+  子模型可使用 `generate_image`，不要求主模型支持生图。read 始终不能生图，fork 沿用主模型工具集。
 - **参数校验**：缺 `type` / `task`、`type` 非法、`model` 不在列表中时**不启动子代理**，
   直接写回 `子代理未启动：<原因>` 的失败结果，主模型可修正后重试。
 

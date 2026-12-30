@@ -1,7 +1,29 @@
 from unittest import TestCase
 from unittest.mock import patch
 
-from server import subagent
+from prompt.base_prompt import ScenarioPrompt
+from server import engine, subagent
+
+
+class SubagentImageTest(TestCase):
+    def test_work_image_generation_depends_on_role_and_child_model(self):
+        for enabled in (False, True):
+            for main in (False, True):
+                parent = ScenarioPrompt()
+                parent.enable_image_generation = enabled
+                parent.enable_subagent = False
+                with patch.object(engine, 'model_config', return_value={'supports_image_generation': main}):
+                    engine.prepare_prompt(parent, 'parent')
+                for kind in ('work', 'read'):
+                    for child in (False, True):
+                        with self.subTest(enabled=enabled, main=main, kind=kind, child=child):
+                            with patch.object(subagent, 'model_config', return_value={'supports_image_generation': child}):
+                                prompt = subagent.make_subagent_prompt(parent, 'test', agent_type=kind, model='child')
+                            expected = enabled and child and kind == 'work'
+                            names = [tool.name for tool in prompt._effective_tools()]
+                            self.assertEqual(names.count('generate_image'), int(expected))
+                            self.assertEqual('generate_image' in prompt.build(), expected)
+                            self.assertEqual(bool(parent.get_tool_by_name('generate_image')), enabled and main)
 
 
 class SubagentModelsTest(TestCase):
